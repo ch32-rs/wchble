@@ -31,7 +31,8 @@ Letter namespaces collide — always qualify them:
   both the nRF sniffer and a macOS scan. DMA buffers must stay in SRAM
   `@0x20004000..0x20008000` (pointer registers keep the low 14 bits).
   `ch573-rx-isr` / `ch573-adv` / `ch573-txpower` / `ch573-observer` landed:
-  ISR RX, legacy broadcaster, TX power init-only, passive Observer.
+  ISR RX (`Done` carries the vendor `BB+0x38` bit5 CRC verdict), legacy
+  broadcaster, TX power init-only, passive Observer.
 - **Blocking experiment closed (2026-11-29):** same-board vendor vs ours
   (vendor library linked into Rust, passive GAP Observer vs `ch573-observer`,
   Android Advertiser + nRF sniffer). Initial verdict showed a **driver gap**
