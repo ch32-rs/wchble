@@ -44,6 +44,10 @@ Letter namespaces collide — always qualify them:
   P3a exit still open: a post-fix ≥10 min observation whose per-advertiser
   counts line up with a simultaneous sniffer, and a second A/B inside one
   phone session (the paired runs restarted the Advertiser, so its RPA moved).
+  Count ratios also vary >2× between identical 60 s runs, so no count verdict
+  without a sniffer window. Also open: the multi-frame window/interleaving
+  cases in the observer README, and the rare skipped TX PDU when the bit9 kick
+  misses its 500 µs window (`ch573-adv`, a few per thousand).
 - P2 scannable advertising has independent on-air validation.
 - P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
   run. After the nominal-clock and RX-completion fixes, a separate three-cycle

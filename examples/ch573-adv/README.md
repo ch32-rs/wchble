@@ -63,9 +63,12 @@ Silicon readback after init (`probe-rs read b32 0x4000c100 1`, RFCTRL
 
 | build | code | RFCTRL |
 | --- | --- | --- |
-| `-20` | `0x01` | `0x10000127` |
-| `0` | `0x14` | `0x10001427` |
-| `5` | `0x32` | `0x10003227` |
+| `-20` | `0x01` | `0x110081A7` |
+| `0` | `0x14` | `0x110094A7` |
+| `5` | `0x32` | `0x1100B2A7` |
+
+Bit24|bit15 come from `BB_DevInit`; bit7 stays set (see
+`program_channel`), so an older table showing `0x1000xx27` is stale.
 
 On air, every level decodes with the same PDU structure and 3-channel
 rotation (nRF sniffer captures at 0 / +5 / -20 dBm: 2434 / 1922 / 1938 frames;

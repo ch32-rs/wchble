@@ -60,16 +60,19 @@ calibrated against a reference receiver.
 - Duplicate detections are possible at window boundaries, and the log has no
   receive timestamps yet; comparisons with a sniffer are per-device counts,
   not per-frame identity.
-- **Receive deficit vs a simultaneous sniffer** (2026-11-28, see below): the
-  board hears ~1% of what an nRF Sniffer logs, and its RSSI reads 20–45 dB
-  below the sniffer's median for the same advertisers. Per channel the board
-  listens 15 ms of every ~64 ms round (~24%; ~71% of wall time summed over the
-  three channels), so it should capture far more than it does. Window length is
-  not the cause (`win_dt_us` shows the armed window really is ~15 ms and
-  `rx_basic` returns in microseconds), and the RSSI field is read the way the
-  vendor `ll_scan_rx` reads it, so the level difference itself is the open
-  question (antenna/placement vs RX gain). Tracked with the CH573 RSSI/CRC
-  verification, not fixed here.
+- **Receive deficit vs a simultaneous sniffer** (2026-11-28): the board hears
+  ~1–2% of what an nRF Sniffer logs. Per channel the board listens 15 ms of
+  every ~64 ms round (~24%; ~71% of wall time summed over the three channels),
+  so it should capture more than it does. Window length is not the cause
+  (`win_dt_us` shows the armed window really is ~15 ms and `rx_basic` returns
+  in microseconds).
+- The RSSI half of that deficit was a driver bug, fixed 2026-11-29: clearing
+  `RFCTRL` bit7 in `program_channel` and the wrong `BB_DevInit` OR immediate
+  kept the receiver ~27 dB deaf (focus AdvA ≈ −89 dBm). Preserving bit7 and
+  OR-ing `0x0100_8000` puts focus RSSI at −60 dBm against vendor −62 and
+  sniffer −61 on the same board. The count ratio (~2% over a 60 s window)
+  survives that fix and is still unexplained; single 60 s runs also vary by
+  more than 2×, so pair every count comparison with a sniffer window.
 - `early=` and `to_dt_us` cover Timeout results only; `late=` (> 30 ms
   arm→result) covers every result path. Early windows are ~15–20%.
 - A **stalled `probe-rs run` session** is a probe failure, not a firmware hang.

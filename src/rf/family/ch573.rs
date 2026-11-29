@@ -446,6 +446,8 @@ impl Ch573Radio {
             regs::write(BB_BASE, bb::AUTOCFG, 0x0001_0e78);
             regs::rmw(BB_BASE, bb::RXCFG18, 0, 0x8000);
             regs::rmw(BB_BASE, bb::RXCFG18, 0x7f80, 0x3500);
+            // Vendor's latch also has RXCFG18 bit0 set, but no vendor site ORs
+            // it (cal side effect). Ours stays 0; arming preserves whatever it is.
             regs::write(
                 BB_BASE,
                 BB_DEV_INIT.cfg34.offset as usize,
@@ -487,9 +489,9 @@ impl Ch573Radio {
             // BLE channel-number mode: clear FREQMODE bits[1:0] (`ll_advertise_tx`).
             regs::rmw(RFEND_BASE, rfend::FREQMODE, 0x3, 0);
             // ADV RXCFG18 (`ll_advertise_tx`): clear bits[26:24], set bit25,
-            // low = (low & ~0x7d) | 0x18.
+            // low: vendor `andi -0x7d` clears bits[6:2] and keeps bits[1:0].
             regs::rmw(BB_BASE, bb::RXCFG18, 0x0700_0000, 0x0200_0000);
-            regs::rmw(BB_BASE, bb::RXCFG18, 0x7d, 0x18);
+            regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
             let rfctrl_v = regs::read(BB_BASE, bb::RFCTRL);
             // EVT `ble_ll_hw_api_rx` uses `andi -128`: clear bits[6:0], keep bit7.
             // Clearing bit7 here cost ~27 dB of RX level (2026-11-29 same-board A/B).
@@ -1389,7 +1391,7 @@ impl Radio for Ch573Radio {
             regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
             // RX PHY cfg: clear bits[26:25]/[23:16], keep bit24, set bit29.
             regs::rmw(BB_BASE, bb::RXCFG18, 0xf900_0000, 0x2000_0000);
-            regs::rmw(BB_BASE, bb::RXCFG18, 0x7d, 0x18);
+            regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
             // BLE RX runs in channel-number mode.
             regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
             // Vendor BLE RX uses TX's 0x1f AA/CRC cfg, not `RF_Rx`'s 0x1e.
