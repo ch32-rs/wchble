@@ -25,62 +25,25 @@ Letter namespaces collide — always qualify them:
 
 ## Current baseline
 
-- **In progress:** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
+- **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
   37/38/39 (AdvA `c1:ff:ee:00:00:73`, name `wch573`) **passes on air** with
   both the nRF sniffer and a macOS scan. DMA buffers must stay in SRAM
   `@0x20004000..0x20008000` (pointer registers keep the low 14 bits).
-  `ch573-rx-isr`: single-window RX delivers PDUs via `DMA+0x18`, verified
-  byte-exact against the `ch585-rf-smoke` transmitter plus reported RSSI
-  (`examples/ch573-rx-smoke`). The real LLE interrupt works: `install_ble_irq`
-  routes IRQ 20/21 through PFIC fast-interrupt slots 2/3 (VTF, RAM entry) and
-  the ISR masks the line when the window ends. `Done` carries a conservative
-  CRC gate, and `RFEND_RXFilter` now replays the vendor `CFG0C` sequence.
-  `ch573-adv`: legacy broadcaster (`ADV_IND` 37/38/39, 20 ms interval plus
-  0–10 ms advDelay, name `wch573`), on air via nRF sniffer and macOS scan.
-  TX is polling-only — after the GUARD/COUNT arm it mirrors the vendor bit9
-  kick and treats the window drain as completion; the arm flags are cleared
-  *before* the GUARD writes so the new bit9 is not eaten. An ISR-driven TX
-  path was tried and removed: back-to-back channel TX kept the level-held
-  BB/LLE lines asserted and stalled the caller for tens of ms. Scope is
-  advertising only: no post-TX listen, `CONNECT_IND` unanswered.
-  `ch573-txpower`: `TxPower` enum plus `Ch573Radio::set_tx_power` mapping the
-  EVT codes (`0x01` -20 dBm … `0x32` +5 dBm) into `RFCTRL[13:8]` with the
-  vendor `AUX_POWER_ADJ` rule and the conditional `RFEND+0x10` mirror. The
-  level is applied by `init()`; changing it on a running radio is not
-  supported (the PA tune is bound to the init level — a post-init switch to
-  a lower level left the output inaudible at 20 cm). RFCTRL readback on
-  silicon: `0x1400`/`0x0100`/`0x3200` for 0/-20/+5 dBm. The PHY/DIR
-  read-modify-writes that shared bits 12–13 with the power field are gone.
-  `ch573-observer`: passive Observer (`examples/ch573-observer`) hopping
-  37/38/39 with one 15 ms RX window per channel, ISR completion, defmt
-  counters plus a bounded per-AdvA table, no TX call. A 600 s run logged
-  683 `Done` over 29,533 windows (367 parseable, 20 advertisers, 0
-  `bad_len`/`mismatch`).
-  Paired with a simultaneous nRF Sniffer (~128 AdvA-bearing records/s) it
-  exposed a **receive deficit**: the board hears 0.07–1.2% of what the
-  sniffer logs and reports RSSI 20–45 dB lower for the same advertisers,
-  with ~46% of received frames failing CRC. The cleanest datum is the
-  adjacent CH585 board left advertising on ch37 only: the sniffer logged
-  16,651 of its frames, the observer 149 (0.9%), at −96 dBm vs the sniffer's
-  −58. Window length is not the cause
-  (`win_dt_us` avg 14.5 ms; `rx_basic` returns in µs). The RSSI/CRC
-  verification then ruled out the RSSI field (board matches the vendor
-  `ll_scan_rx` byte in 82/82 sampled `Done`) and the RFEND/BB init (three
-  mask typos fixed, RSSI unchanged). A controlled CH585 source at 0 dBm read
-  −91…−99 dBm on the board (median −95) against −39 on the sniffer and was
-  caught in 16 of the ~60 events whose windows it overlapped (~27%) — near
-  the sensitivity floor, consistent with the received level being far below
-  the sniffer's. The 55 dB sniffer-vs-board level gap is unresolved: it
-  cannot be split into antenna/placement loss vs RX gain without co-located
-  receivers or vendor firmware on the same board. `RFEND_SetSensitivity`
-  exists in the EVT but is never called by `libCH57xBLE.a`. Decisive next
-  test: flash the WCH EVT Observer on this board at the same position.
-  Still open: quantitative RSSI-vs-level (both receivers saturate at bench
-  distance), the receive-level gap above, per-event CRC truth (the field is
-  verified; only small paired samples exist), the RX interleavings listed in
-  the example README, and the rare (few per thousand) skipped PDU when the
-  bit9 kick misses its 500 µs window. Not Trouble/GATT; not Phase 1 closure.
+  `ch573-rx-isr` / `ch573-adv` / `ch573-txpower` / `ch573-observer` landed:
+  ISR RX, legacy broadcaster, TX power init-only, passive Observer.
+- **Blocking experiment closed (2026-11-29):** same-board vendor vs ours
+  (vendor library linked into Rust, passive GAP Observer vs `ch573-observer`,
+  Android Advertiser + nRF sniffer). Initial verdict showed a **driver gap**
+  (vendor/sniffer ~−62 dBm, ours ~−89 dBm), then Hypothesis 1 closed it:
+  preserve `RFCTRL.SHUT` while programming the channel and fix `BB_DevInit`
+  OR immediate to `0x0100_8000`. Re-A/B focus RSSI now ours **−60 dBm**,
+  vendor **−62**, sniffer **−61**. Evidence:
+  `local-docs/tmp/ch573-rx-verdict.md`,
+  `local-docs/tmp/ch573-rx-verdict-h1.md`.
+  P3a exit still open: a post-fix ≥10 min observation whose per-advertiser
+  counts line up with a simultaneous sniffer, and a second A/B inside one
+  phone session (the paired runs restarted the Advertiser, so its RPA moved).
 - P2 scannable advertising has independent on-air validation.
 - P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
   run. After the nominal-clock and RX-completion fixes, a separate three-cycle

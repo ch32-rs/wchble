@@ -308,7 +308,9 @@ impl Ch573Radio {
         const AUX_POWER_ADJ: usize = 0x4000_1022;
         let code = u32::from(self.tx_power.code() & 0x3f);
         unsafe {
-            let v = (regs::read(BB_BASE, bb::RFCTRL) | 0x1008_0000) & !0x0000_3f00 | (code << 8);
+            // `BB_DevInit` does `lui 0x1008` → `0x0100_8000` (bit24|bit15);
+            // the old `0x1008_0000` (bit28|bit19) was the same digits shifted.
+            let v = (regs::read(BB_BASE, bb::RFCTRL) | 0x0100_8000) & !0x0000_3f00 | (code << 8);
             regs::write(BB_BASE, bb::RFCTRL, v);
 
             // SAFE_ACCESS window: aux rail boost only above 0 dBm.
@@ -489,10 +491,9 @@ impl Ch573Radio {
             regs::rmw(BB_BASE, bb::RXCFG18, 0x0700_0000, 0x0200_0000);
             regs::rmw(BB_BASE, bb::RXCFG18, 0x7d, 0x18);
             let rfctrl_v = regs::read(BB_BASE, bb::RFCTRL);
-            // Clear low 7 (channel + whiten) and SHUT; set channel.
-            let v = (rfctrl_v & !(0x7f | rfctrl::SHUT))
-                | (u32::from(channel) & rfctrl::CH_MASK)
-                | whiten;
+            // EVT `ble_ll_hw_api_rx` uses `andi -128`: clear bits[6:0], keep bit7.
+            // Clearing bit7 here cost ~27 dB of RX level (2026-11-29 same-board A/B).
+            let v = (rfctrl_v & !0x7f) | (u32::from(channel) & rfctrl::CH_MASK) | whiten;
             regs::write(BB_BASE, bb::RFCTRL, v);
         }
         self.channel = channel;
