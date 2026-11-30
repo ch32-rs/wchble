@@ -235,6 +235,17 @@ These readings predate the 2026-11-29 driver fix: clearing `RFCTRL` bit7 in
 vendor −62 and sniffer −61 (PR #45). What remains is the count ratio, not the
 level.
 
+### Post-fix re-run (2026-11-30, after #45)
+
+Same CH585 `adv-ch37` source at 0 dBm, same board, receiver now fixed:
+board RSSI `-49` dBm against the sniffer's `-39` (delta `-10.0` dB, sd
+`0.33`, 16 paired events) versus a ~55 dB delta before. The level loss that
+the driver bug caused is gone; the remaining offset is not explained here and
+is probably geometry/antenna. `compare_rssi_crc.py` also shows CRC
+disagreement at this SNR: 5 of 16 sniffer-accepted pairs were rejected by the
+board, plus 24 board-only and 1444 sniffer-only records. `Radio::rssi` /
+`crc_ok` matched the `Done` path in 78/78 sampled events.
+
 ### CH573 ↔ CH585 interop (both directions)
 
 Run `ch585-rf-smoke` (probe `F93D…`) and this example (probe `5CED…`) at the
