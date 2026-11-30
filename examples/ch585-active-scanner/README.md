@@ -155,7 +155,7 @@ python3 tools/run.py --out /absolute/new/evidence-directory
 2. builds the APK if missing, installs it, grants the advertising permissions;
 3. for each phase: starts (or force-stops) the Android source and waits for its
    `advertising` event, then flashes with the single-session
-   `tools/ch585-preflight` helper (fixed probe `1a86:8010:F93D8F067E10`), waits
+   `tools/ch5xx-preflight` helper (fixed probe `1a86:8010:F93D8F067E10`), waits
    `RUN_SECONDS + 3`, stops the app, and only then reads `STATS`/rings with
    `probe-rs`;
 4. phases: two positive `scannable` rounds, `negative-nonconn`,

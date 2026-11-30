@@ -107,7 +107,7 @@ python3 tools/run.py --out /absolute/new/evidence-directory
 1. archives and hashes the ELF, checks symbols and the embedded `RUN_SECONDS`
    / `TARGET_SRC` values, and compiles `advertise.swift`;
 2. starts the Mac advertiser and waits for its `advertising` event;
-3. flashes with the single-session `tools/ch585-preflight` helper (fixed probe
+3. flashes with the single-session `tools/ch5xx-preflight` helper (fixed probe
    `1a86:8010:F93D8F067E10`), waits `RUN_SECONDS + 3`, and only then reads
    `STATS`/`SAMPLE`/`MATCH` with `probe-rs`;
 4. stops the advertiser, waits 5 s, and repeats the same image with no source

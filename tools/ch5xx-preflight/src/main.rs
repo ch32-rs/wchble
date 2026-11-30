@@ -173,6 +173,18 @@ fn erase_dataflash_range(
     Ok(())
 }
 
+fn print_usage() {
+    println!(
+        "ch5xx-preflight: one probe session (halt, engine stop, download, verify).\n\
+         \n\
+         usage: ch5xx-preflight --probe <selector> --chip <name> [--family ch585|ch573]\n\
+         \x20              [--verify] [--no-run] [--reset] <elf>\n\
+         \n\
+         The family defaults to ch573 when --chip contains 573, else ch585.\n\
+         <elf> is downloaded only after two zero CMD acknowledgements."
+    );
+}
+
 fn run() -> Result<(), (u8, String)> {
     let mut args = std::env::args().skip(1);
     let mut selector = None;
@@ -188,17 +200,21 @@ fn run() -> Result<(), (u8, String)> {
     let mut dataflash_address = 0x0007_7E00u64;
     let mut dataflash_length = 0x200usize;
     let mut erase_dataflash = false;
-    let mut family = Family::Ch585;
+    let mut family = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
             "--probe" => selector = args.next(),
             "--chip" => target = args.next(),
             "--family" => {
-                family = match args.next().as_deref() {
+                family = Some(match args.next().as_deref() {
                     Some("ch585") => Family::Ch585,
                     Some("ch573") => Family::Ch573,
                     other => return Err((2, format!("unsupported --family {other:?}"))),
-                };
+                });
             }
             "--protocol" => protocol = args.next(),
             "--verify" => verify = true,
@@ -228,8 +244,17 @@ fn run() -> Result<(), (u8, String)> {
             other => image = Some(other.to_owned()),
         }
     }
-    let selector = selector.ok_or((2, "missing --probe".into()))?;
-    let target = target.ok_or((2, "missing --chip".into()))?;
+    let selector = selector.ok_or((2, "missing --probe (try --help)".into()))?;
+    let target = target.ok_or((2, "missing --chip (try --help)".into()))?;
+    // The stop sequence differs per family; derive it from the chip name when
+    // `--family` is absent so `--chip CH573` alone cannot run the CH585 stop.
+    let family = family.unwrap_or_else(|| {
+        if target.to_ascii_lowercase().contains("573") {
+            Family::Ch573
+        } else {
+            Family::Ch585
+        }
+    });
     let action = match (reset, dump, image, write_raw) {
         (true, None, None, None) => Action::Reset,
         (false, Some(path), None, None) => Action::Dump {
@@ -453,7 +478,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, message)) => {
-            eprintln!("ch585-preflight: {message}");
+            eprintln!("ch5xx-preflight: {message}");
             ExitCode::from(code)
         }
     }

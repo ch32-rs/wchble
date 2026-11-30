@@ -43,7 +43,7 @@ cd ../..
 python3 examples/ch585-entropy/tools/run.py --out local-docs/results/s0-entropy-01
 ```
 
-`run.py` archives the ELF, hashes it, flashes through `tools/ch585-preflight`
+`run.py` archives the ELF, hashes it, flashes through `tools/ch5xx-preflight`
 (halt → engine stop → two zero acknowledgements → verified download), waits,
 reads `LOG` and `STATS`, and writes `console.txt`, `result.json`,
 `stats.words.txt` and `symbols.txt`. The probe is fixed to

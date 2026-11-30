@@ -407,7 +407,7 @@ the store hardening and the bond-identity/CCCD work below are fixed on the
 
 ## Resolved: safe pre-flash stop
 
-- [x] **Single-session preflight (`tools/ch585-preflight`).** Standalone
+- [x] **Single-session preflight (`tools/ch5xx-preflight`).** Standalone
   `probe-rs read` resumes all cores, so the old separate stop/idle reads could
   rearm RF. The helper halts once, performs engine shutdown, requires two zero
   CMD acknowledgements, then verifies the download and starts the image; any

@@ -1,5 +1,5 @@
 [package]
-name = "ch585-preflight"
+name = "ch5xx-preflight"
 version = "0.1.0"
 edition = "2021"
 publish = false

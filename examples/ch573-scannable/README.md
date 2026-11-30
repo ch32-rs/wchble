@@ -28,13 +28,13 @@ addressed to this device.
 
 ```
 cargo build --release
-probe-rs erase   --chip CH573 --probe 1a86:8010:5CED8F06E1D2
-probe-rs download --chip CH573 --probe 1a86:8010:5CED8F06E1D2 <elf>
-probe-rs verify  --chip CH573 --probe 1a86:8010:5CED8F06E1D2 <elf>
+tools/ch5xx-preflight/target/release/ch5xx-preflight \
+    --probe 1a86:8010:5CED8F06E1D2 --chip CH573 --verify <elf>
 ```
 
-Erase first: a stale page survives a plain download on this part (`--verify`
-fails at 0xed0 otherwise). Never flash the CH573 with the CH585 probe.
+The preflight helper halts once, stops the BLE engine (a halted core does not
+stop the DMA), downloads, verifies and starts the image. `--family` defaults
+to `ch573` from the chip name. Never flash the CH573 with the CH585 probe.
 
 ## Reading STATS
 
