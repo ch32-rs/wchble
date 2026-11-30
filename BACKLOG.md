@@ -31,7 +31,8 @@ Letter namespaces collide — always qualify them:
   both the nRF sniffer and a macOS scan. DMA buffers must stay in SRAM
   `@0x20004000..0x20008000` (pointer registers keep the low 14 bits).
   `ch573-rx-isr` / `ch573-adv` / `ch573-txpower` / `ch573-observer` landed:
-  ISR RX, legacy broadcaster, TX power init-only, passive Observer.
+  ISR RX (`Done` carries the vendor `BB+0x38` bit5 CRC verdict), legacy
+  broadcaster, TX power init-only, passive Observer.
 - **Blocking experiment closed (2026-11-29):** same-board vendor vs ours
   (vendor library linked into Rust, passive GAP Observer vs `ch573-observer`,
   Android Advertiser + nRF sniffer). Initial verdict showed a **driver gap**
@@ -45,9 +46,15 @@ Letter namespaces collide — always qualify them:
   counts line up with a simultaneous sniffer, and a second A/B inside one
   phone session (the paired runs restarted the Advertiser, so its RPA moved).
   Count ratios also vary >2× between identical 60 s runs, so no count verdict
-  without a sniffer window. Also open: the multi-frame window/interleaving
-  cases in the observer README, and the rare skipped TX PDU when the bit9 kick
-  misses its 500 µs window (`ch573-adv`, a few per thousand).
+  without a sniffer window. The 2026-11-30 vendor control (same board/source:
+  vendor 20 frames per 60 s at RSSI −49…−48, our observer at −49 and at its
+  duty-cycle count) rules out a driver-level RX deficit; the low absolute count
+  is scan-window duty. Still open: ~25% of known-good `crcgood` frames fail the
+  `Done` CRC bit5 (clear at the payload event, asserting by `Done`) with window,
+  abort, COUNT-reload and truncation ruled out; next is PHY
+  demod/clock-offset. Also open: the multi-frame
+  window/interleaving cases in the observer README, and the rare skipped TX PDU
+  when the bit9 kick misses its 500 µs window (`ch573-adv`, a few per thousand).
 - P2 scannable advertising has independent on-air validation.
 - P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
   run. After the nominal-clock and RX-completion fixes, a separate three-cycle

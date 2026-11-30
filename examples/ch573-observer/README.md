@@ -75,26 +75,20 @@ calibrated against a reference receiver.
   more than 2×, so pair every count comparison with a sniffer window.
 - `early=` and `to_dt_us` cover Timeout results only; `late=` (> 30 ms
   arm→result) covers every result path. Early windows are ~15–20%.
-- A **stalled `probe-rs run` session** is a probe failure, not a firmware hang.
-  In some sessions the flash completes (`Finished in …`) yet no RTT output
-  appears at all — not even `boot`. The same ELF then boots and finishes its
-  full run on a later attempt: in this session's batches one image both
-  succeeded (2/3, 2/4, and 20/20 for the pre-instrumentation build) and stayed
-  silent (0/20 in a batch whose sessions were torn down with SIGKILL). An
-  earlier run also stopped right after `sysclk`; that half-log was not
-  reproduced in the later batches and is kept as an observation only.
-  `disable_debug_module: could not clear sw-breakpoint state:
-  DtmOperationFailed` is common around a stalled session, but it also appears
-  when a session ends normally, so it is not a signature by itself. An earlier
-  revision of this file called the stall an "ISR/arming race"; that was wrong.
-  Follow-up debug sessions in that state report a bogus PC, `mcause=2` at a
-  legal instruction, and scrambled CodeFlash read-back — the CH5xx flash
-  algorithm documents that a halted debug read of CodeFlash returns a
-  scrambled placeholder — so none of that is firmware evidence. Workaround:
-  re-run the same ELF; if repeated re-runs stay silent, `probe-rs reset` or
-  re-plug the WCH-LinkE. Firmware side was hardened anyway: `ble_clock_on`
-  and `apply_tx_power` now run their SAFE_ACCESS windows with `mstatus.MIE`
-  masked, matching `ch585`.
+- A **silent session after a completed flash** is usually flash integrity, not
+  a probe failure. On 2026-11-30 a download reported success yet left small
+  windows (0xfe0/0x2fe0 regions) holding bytes from an older image; the image
+  then faulted in `DefaultExceptionHandler` (`mcause=2` illegal instruction /
+  `4` load misaligned) with no RTT. A CPU-side self-read copied into RAM
+  matched the probe read word-for-word, so the content really was stale — not
+  the documented debug-read placeholder. `probe-rs erase` plus a verified
+  download produced a byte-perfect 95 KB image and the firmware ran.
+  Earlier batches saw the same images succeed on a later attempt; a small
+  image can tolerate a stale window, so re-running can hide a bad write.
+  Gate every flash with `--verify` (`download`/`run`) and chip-erase on
+  failure. `DtmOperationFailed` on detach is not a signature by itself. The
+  firmware side was still hardened: `ble_clock_on` and `apply_tx_power` run
+  their SAFE_ACCESS windows with `mstatus.MIE` masked, matching `ch585`.
 
 ## Acceptance (2026-11-28, probe `5CED…`)
 
