@@ -1,4 +1,4 @@
-//! One probe session for CH585 preflight shutdown and verified download.
+//! One probe session for CH585/CH573 preflight shutdown and verified download.
 //!
 //! Standalone `probe-rs read` resumes the core after each access, so separate
 //! register reads cannot establish that RF stays stopped. This helper halts
@@ -33,9 +33,24 @@ fn write(core: &mut probe_rs::Core<'_>, address: u64, value: u32) -> Result<(), 
     core.inner_mut().write_word_32(address, value)
 }
 
+/// Chip-specific engine-stop policy. Both families expose the same registers
+/// at LLE/BB/RFEND, but the MODE/BB encodings differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Ch585,
+    Ch573,
+}
+
+fn shut_down(core: &mut probe_rs::Core<'_>, family: Family) -> Result<(), String> {
+    match family {
+        Family::Ch585 => shut_down_ch585(core),
+        Family::Ch573 => shut_down_ch573(core),
+    }
+}
+
 /// Stop the known CH585 engine. Returns `Err` unless both acknowledgements are
 /// zero; the caller must not download in that case.
-fn shut_down(core: &mut probe_rs::Core<'_>) -> Result<(), String> {
+fn shut_down_ch585(core: &mut probe_rs::Core<'_>) -> Result<(), String> {
     let cmd = read(core, CMD).map_err(|e| e.to_string())?;
     let mode = read(core, MODE).map_err(|e| e.to_string())?;
     let bb = read(core, BB).map_err(|e| e.to_string())?;
@@ -56,6 +71,44 @@ fn shut_down(core: &mut probe_rs::Core<'_>) -> Result<(), String> {
         if value & 3 != 0 {
             return Err(format!(
                 "RF did not acknowledge stop; refusing flash ({value:08x})"
+            ));
+        }
+        sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Stop the CH573 engine. A halted core does not stop the BLE IP: an armed
+/// RX window's DMA keeps writing SRAM, which lands in the flash algorithm's
+/// page buffer and corrupts verified downloads around `0xfe0..0x1017`.
+fn shut_down_ch573(core: &mut probe_rs::Core<'_>) -> Result<(), String> {
+    let cmd = read(core, CMD).map_err(|e| e.to_string())?;
+    let mode = read(core, MODE).map_err(|e| e.to_string())?;
+    let bb = read(core, BB).map_err(|e| e.to_string())?;
+    let rf = read(core, RF).map_err(|e| e.to_string())?;
+    println!("preflight stop (ch573): cmd={cmd:08x} mode={mode:08x} bb={bb:08x} rf={rf:08x}");
+
+    // Mirrors `Ch573Radio::engine_stop`: drop mode direction, force stop, wait.
+    write(core, MODE, mode & !0x07).map_err(|e| e.to_string())?;
+    write(core, CMD, cmd | 8).map_err(|e| e.to_string())?;
+    for _ in 0..100 {
+        if read(core, CMD).map_err(|e| e.to_string())? & 0xb == 0 {
+            break;
+        }
+        sleep(Duration::from_millis(1));
+    }
+    // Mirrors `Ch573Radio::shut`: RFCTRL.SHUT and the RFEND shut mask.
+    write(core, BB, bb | 0x80).map_err(|e| e.to_string())?;
+    write(core, RF, rf & 0xffcd_ffff).map_err(|e| e.to_string())?;
+    write(core, MODE, 0).map_err(|e| e.to_string())?;
+
+    for index in 0..2 {
+        let cmd = read(core, CMD).map_err(|e| e.to_string())?;
+        let mode = read(core, MODE).map_err(|e| e.to_string())?;
+        println!("preflight idle acknowledgement {index}: cmd={cmd:08x} mode={mode:08x}");
+        if cmd & 3 != 0 || mode & 7 != 0 {
+            return Err(format!(
+                "RF did not acknowledge stop; refusing flash (cmd={cmd:08x} mode={mode:08x})"
             ));
         }
         sleep(Duration::from_millis(20));
@@ -135,10 +188,18 @@ fn run() -> Result<(), (u8, String)> {
     let mut dataflash_address = 0x0007_7E00u64;
     let mut dataflash_length = 0x200usize;
     let mut erase_dataflash = false;
+    let mut family = Family::Ch585;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--probe" => selector = args.next(),
             "--chip" => target = args.next(),
+            "--family" => {
+                family = match args.next().as_deref() {
+                    Some("ch585") => Family::Ch585,
+                    Some("ch573") => Family::Ch573,
+                    other => return Err((2, format!("unsupported --family {other:?}"))),
+                };
+            }
             "--protocol" => protocol = args.next(),
             "--verify" => verify = true,
             "--no-run" => no_run = true,
@@ -224,7 +285,7 @@ fn run() -> Result<(), (u8, String)> {
             .halt(Duration::from_secs(2))
             .map_err(|e| (3, format!("halt: {e}")))?;
         println!("preflight halted at pc={:#x}", info.pc);
-        shut_down(&mut core).map_err(|e| (3, e))?;
+        shut_down(&mut core, family).map_err(|e| (3, e))?;
     }
 
     if let Action::Dump {
