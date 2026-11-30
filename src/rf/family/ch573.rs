@@ -533,6 +533,16 @@ impl Ch573Radio {
         air.max(0x200)
     }
 
+    /// `ll_advertise_tx` count window: airtime plus a short margin, so the
+    /// completion lands close to the real end of the advertisement.
+    ///
+    /// `0x118` is air (`0xA0`) plus the vendor's 60 us margin; the responder
+    /// needs the RX arm to follow the advertisement sooner, so it uses `0xF0`
+    /// (40 us).
+    fn tx_window_half_us_adv(payload_len: u8) -> u32 {
+        (u32::from(payload_len) << 4).saturating_add(0x0f0)
+    }
+
     /// `RFEND_TXCtune` — bands `0xC0/0xE7/0xD3` (2401/2480/2440 order).
     fn rf_txctune<T: InstantUs>(&mut self, clock: &T) -> Result<()> {
         /// EVT band codes written to `RFEND+0x38[15:8]`.
@@ -737,12 +747,14 @@ impl Ch573Radio {
     /// event reloads `LLE+0x60`; without that reload the engine never DMAs the
     /// PDU, so this must run repeatedly while a window is open.
     unsafe fn service_window(buf: *mut u8, buf_len: usize, reloaded: &mut bool) -> RxPoll {
+        // Free-running listens have no `LLE+0x60` countdown to reload or wait on.
+        let free_run = isr::FREE_RUN.load(core::sync::atomic::Ordering::Relaxed);
         unsafe {
             // LLE first, then BB: if a frame completes between the two reads,
             // the BB sample still carries that frame's final CRC bit.
             let st = regs::read(LLE_BASE, lle::IRQSTAT);
             let bb = regs::read(BB_BASE, bb::IRQSTAT);
-            if st & lle_irq::RX_DONE != 0 {
+            if st & (lle_irq::RX_DONE | lle_irq::RX_PKT) != 0 {
                 // Read the PDU before clearing: once RX_DONE drops the engine
                 // may start writing the next frame into the same buffer.
                 let (len, rssi) = if buf.is_null() {
@@ -779,7 +791,7 @@ impl Ch573Radio {
                 // bit at RX_DONE, and a snapshot-based write could clear a
                 // CRC error that asserts before the write lands.
                 regs::write(BB_BASE, bb::IRQSTAT, !BB_PAYLOAD_EVENT);
-                if !*reloaded {
+                if !free_run && !*reloaded {
                     regs::write(LLE_BASE, LLE_COUNT, Self::rx_reload_count(buf_len));
                     *reloaded = true;
                 }
@@ -797,11 +809,73 @@ impl Ch573Radio {
                 regs::write(LLE_BASE, lle::MODE, 0);
             }
 
-            if regs::read(LLE_BASE, LLE_COUNT) == 0 {
+            if !free_run && regs::read(LLE_BASE, LLE_COUNT) == 0 {
                 return RxPoll::Timeout;
             }
         }
         RxPoll::Armed
+    }
+
+    /// Arm a free-running listen immediately after
+    /// [`tx_basic`](Radio::tx_basic) (vendor `ble_ll_hw_api_rx` order).
+    ///
+    /// Unlike [`rx_basic`](Radio::rx_basic) there is no guarded countdown, so
+    /// the engine listens as soon as the writes land; the window then has no
+    /// hardware end, and the caller must [`shut`](Radio::shut) after its own
+    /// timeout. Channel, AA and CRC are kept from the preceding TX.
+    ///
+    /// # Safety
+    /// Same thread-context contract as `rx_basic`: not from an ISR, and only
+    /// when the previous window's result has been consumed.
+    pub unsafe fn rx_arm_now(&mut self, rxbuf: &mut [u8]) -> Result<()> {
+        if rxbuf.is_empty() || rxbuf.as_mut_ptr() as usize & 0x3 != 0 {
+            return Err(Error::InvalidState);
+        }
+        if !CAPS.contains_dma(rxbuf.as_mut_ptr() as usize, rxbuf.len()) {
+            return Err(Error::InvalidState);
+        }
+        if self.channel > 39 {
+            return Err(Error::InvalidState);
+        }
+        // `tx_basic` leaves the lines masked; keep them out while re-arming.
+        unsafe {
+            mask_ble_lines();
+            regs::write(PFIC_BASE, PFIC_IPRR, (1 << 21) | (1 << 20));
+        }
+        // Only stop an engine that is still busy: the post-TX path must not
+        // pay for a stop when TX_DONE already left it idle.
+        if unsafe { regs::read(LLE_BASE, lle::CMD) } & lle_cmd::BUSY_MASK != 0 {
+            self.engine_stop();
+            if unsafe { regs::read(LLE_BASE, lle::CMD) } & lle_cmd::BUSY_MASK != 0 {
+                return Err(Error::Busy);
+            }
+        }
+        Self::clear_lle_irq(0xffff);
+        unsafe {
+            regs::write(BB_BASE, bb::IRQSTAT, !(BB_PAYLOAD_EVENT | BB_CRC_ERR));
+            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0x2);
+            regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
+            let rx_ptr = rxbuf.as_mut_ptr();
+            self.rx_buf = rx_ptr;
+            self.rx_buf_len = rxbuf.len();
+            self.rx_reloaded = true;
+            isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
+            isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
+            isr::RELOADED.store(true, core::sync::atomic::Ordering::Release);
+            isr::DONE.store(false, core::sync::atomic::Ordering::Release);
+            isr::TIMEOUT.store(false, core::sync::atomic::Ordering::Release);
+            isr::FREE_RUN.store(true, core::sync::atomic::Ordering::Release);
+            isr::armed_store(true);
+            regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
+            // Vendor `ble_ll_hw_api_rx` order: CMD=1 then MODE=0x59.
+            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+        }
+        if isr::INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
+            isr::MODE.store(isr::RX, core::sync::atomic::Ordering::Release);
+            unsafe { unmask_ble_lines() };
+        }
+        Ok(())
     }
 
     /// Poll variant of [`Self::service_window`] for the window armed last.
@@ -815,6 +889,247 @@ impl Ch573Radio {
             isr::armed_store(false);
         }
         state
+    }
+
+    /// TX one PDU and arm a free-running listen immediately after it ends.
+    ///
+    /// The listen opens right after the TX count window, before the SCAN_REQ
+    /// of a T_IFS responder can arrive. The vendor arm's stop waits only for
+    /// `FORCE_STOP`; waiting on the busy bits costs the margin.
+    ///
+    /// # Safety
+    /// Same thread-context contract as [`Radio::tx_basic`].
+    pub unsafe fn tx_then_listen<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start_cputime: Option<u32>,
+        rxbuf: &mut [u8],
+    ) -> Result<()> {
+        if rxbuf.is_empty() || rxbuf.as_mut_ptr() as usize & 0x3 != 0 {
+            return Err(Error::InvalidState);
+        }
+        if !CAPS.contains_dma(rxbuf.as_mut_ptr() as usize, rxbuf.len()) {
+            return Err(Error::InvalidState);
+        }
+        // The kick window that follows the TX writes straight into the DMA
+        // buffer, so point it (and the published state) there first, like
+        // vendor `ble_ll_hw_api_rx` running before the advertisement TX.
+        unsafe {
+            let rx_ptr = rxbuf.as_mut_ptr();
+            self.rx_buf = rx_ptr;
+            self.rx_buf_len = rxbuf.len();
+            self.rx_reloaded = true;
+            isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
+            isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
+            regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
+        }
+        // SAFETY: same contract as `tx_window`; ADV count window.
+        let rc = unsafe { self.tx_window(clock, frame, start_cputime, true) };
+        match rc {
+            Ok(()) => {
+                // SAFETY: the lines are masked by `tx_window`; single-threaded.
+                unsafe { self.finish_chained_rx(rxbuf) }
+            }
+            Err(e) => {
+                isr::armed_store(false);
+                self.engine_stop();
+                unsafe {
+                    regs::write(LLE_BASE, lle::MODE, 0);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// TX one PDU through completion, without the post-TX stop/cleanup.
+    ///
+    /// Shared by [`Radio::tx_basic`] (adds the cleanup tail) and
+    /// [`Self::tx_then_listen`] (arms RX instead). The BLE lines are masked
+    /// on success and stay masked.
+    unsafe fn tx_window<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start_cputime: Option<u32>,
+        adv_timing: bool,
+    ) -> Result<()> {
+        if !tx_frame_valid(frame) {
+            return Err(Error::InvalidState);
+        }
+        if self.channel > 39 {
+            return Err(Error::InvalidState);
+        }
+        // The engine may still be finishing an RX window; stop it first.
+        self.engine_stop();
+        if unsafe { regs::read(LLE_BASE, lle::CMD) & lle_cmd::BUSY_MASK } != 0 {
+            return Err(Error::Busy);
+        }
+
+        // Prefer an aligned in-window frame; else bounce through the caller's
+        // RX scratch, which `new` already proved to be DMA-visible. A local
+        // bounce buffer would inherit `Ch573Radio`'s (possibly low) address.
+        let mut tx_ptr = frame.as_ptr();
+        if tx_ptr as usize & 0x3 != 0 || !CAPS.contains_dma(tx_ptr as usize, frame.len()) {
+            if frame.len() > self.rx_dma_len {
+                return Err(Error::InvalidState);
+            }
+            // SAFETY: owned scratch, sized `RX_DMA_MIN`, word-aligned; TX
+            // stops the engine first, so RX is not writing it.
+            unsafe {
+                core::ptr::copy_nonoverlapping(frame.as_ptr(), self.rx_dma, frame.len());
+            }
+            tx_ptr = self.rx_dma;
+        }
+
+        // Clear stale completion/arm flags *before* arming; the new window
+        // raises bit9 itself and clearing it after the GUARD writes would
+        // eat the kick request (intermittent 500 µs timeouts). Bit0 counts
+        // too: it is the completion flag the loop below watches.
+        Self::clear_lle_irq(
+            lle_irq::RX_DONE | lle_irq::TX_DONE | lle_irq::CLEAR_ARM | TX_ARM_EVENT,
+        );
+
+        self.program_channel(self.channel);
+        self.apply_aa_crc_regs();
+
+        // EVT `RF_Tx` / `ll_hw_api_tx_direct_test` arm:
+        // MODE=0x5a → DMA+0x10 → wait COUNT==0 → GUARD=0x8303 →
+        // COUNT=airtime → GUARD=0xc303 (fires). No CMD/TX_TRIG.
+        let hw_window = if adv_timing {
+            Self::tx_window_half_us_adv(frame[1])
+        } else {
+            Self::tx_window_half_us(frame[1])
+        };
+        unsafe {
+            // EVT only ever sets FECTRL bit17 (0x20000) for RF-on; the wider
+            // `FECTRL_RF_ON` mask is a CH585 constant and can gate the PA off.
+            regs::rmw(RFEND_BASE, rfend::FECTRL, 0, 0x2_0000);
+            regs::write(LLE_BASE, lle::MODE, lle_mode::TX);
+            // `ll_advertise_tx` pre-arm settle countdown.
+            regs::write(LLE_BASE, LLE_COUNT, 0xa0);
+            // `ll_advertise_tx` stores ADV TXCFG `0x1f` at LLE+0x04.
+            regs::write(LLE_BASE, lle::CRC_AA_CFG, 0x1f);
+            // Clear AUTOCFG arm bits and RFCTRL bit28 like the ADV path.
+            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
+            regs::rmw(BB_BASE, bb::RFCTRL, 0x1000_0000, 0);
+            regs::write(DMA_BASE, dma_reg::TXBUFPTR, Self::dma_off(tx_ptr as usize));
+        }
+
+        if let Some(start) = start_cputime {
+            loop {
+                let now = clock.now_us();
+                if now.wrapping_sub(start) as i32 >= 0 {
+                    if now.wrapping_sub(start) > 10 {
+                        return Err(Error::Late);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Wait for the pre-arm countdown, then GUARD/COUNT fire.
+        let drain_deadline = clock.now_us().wrapping_add(2_000);
+        while unsafe { regs::read(LLE_BASE, LLE_COUNT) } != 0 {
+            if clock.now_us().wrapping_sub(drain_deadline) as i32 >= 0 {
+                break;
+            }
+        }
+        unsafe {
+            regs::write(LLE_BASE, lle::GUARD, 0x0000_8303);
+            regs::write(LLE_BASE, LLE_COUNT, hw_window);
+            regs::write(LLE_BASE, lle::GUARD, 0x0000_c303);
+        }
+        unsafe {
+            // EVT `ll_tx_set_wait_finish` pokes CMD=2 to start the TX.
+            regs::write(LLE_BASE, lle::CMD, 0x2);
+            isr::TX_START_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
+        }
+
+        // TX is polling-only: a level-held BB/LLE event during the window
+        // would otherwise re-enter `ble_isr` and fight the poll loop.
+        unsafe { mask_ble_lines() };
+
+        // `LLE_IRQLibHandler` kicks the baseband on LLE IRQ bit9 (`0x200`)
+        // with COUNT=0x190, AUTOCFG bit1 and RFCTRL bit28. Mirror that from
+        // a tight poll; give up after 500 µs.
+        let kick_deadline = clock.now_us().wrapping_add(500);
+        let mut kicked = false;
+        loop {
+            if unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & TX_ARM_EVENT != 0 {
+                unsafe { tx_kick() };
+                Self::clear_lle_irq(TX_ARM_EVENT);
+                isr::TX_KICK_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
+                isr::TX_KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                kicked = true;
+                break;
+            }
+            if clock.now_us().wrapping_sub(kick_deadline) as i32 >= 0 {
+                break;
+            }
+        }
+        if !kicked {
+            self.engine_stop();
+            return Err(Error::Timeout);
+        }
+
+        // bit9 is the TX-done signal (`LLE_IRQLibHandler` also kicks the BB
+        // on it). Return at once so the stop+arm starts on air end, not after
+        // the kicked 200 µs count window: the LLE stays in TX mode there and
+        // never reports the frame as received.
+        isr::TX_EXIT_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
+        let _ = (self.phy_tx, hw_window);
+        Ok(())
+    }
+
+    /// Free-running RX arm for the post-TX state (vendor `ble_ll_hw_api_rx`).
+    ///
+    /// The lines are already masked by [`Self::tx_window`]. Only a still-busy
+    /// engine is force-stopped, and that wait ends when the LLE acknowledges
+    /// `FORCE_STOP` — not when `CMD` busy bits clear, which trail the TX count
+    /// window. No countdown: the caller owns the timeout.
+    unsafe fn finish_chained_rx(&mut self, rxbuf: &mut [u8]) -> Result<()> {
+        // `CMD=1` is dropped while the TX command is still engaged, so the
+        // stop handshake is required; wait only for `FORCE_STOP` to clear —
+        // the busy bits trail the count window and would cost the T_IFS.
+        unsafe {
+            if regs::read(LLE_BASE, lle::CMD) & lle_cmd::BUSY_MASK != 0 {
+                regs::rmw(LLE_BASE, lle::MODE, lle_mode::DIR_MASK, 0);
+                regs::rmw(LLE_BASE, lle::CMD, 0, lle_cmd::FORCE_STOP);
+                for _ in 0..10_000 {
+                    if regs::read(LLE_BASE, lle::CMD) & lle_cmd::FORCE_STOP == 0 {
+                        break;
+                    }
+                }
+            }
+            Self::clear_lle_irq(0xffff);
+            regs::write(BB_BASE, bb::IRQSTAT, !(BB_PAYLOAD_EVENT | BB_CRC_ERR));
+            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0x2);
+            regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
+        }
+        let rx_ptr = rxbuf.as_mut_ptr();
+        self.rx_buf = rx_ptr;
+        self.rx_buf_len = rxbuf.len();
+        self.rx_reloaded = true;
+        isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
+        isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
+        isr::RELOADED.store(true, core::sync::atomic::Ordering::Release);
+        isr::DONE.store(false, core::sync::atomic::Ordering::Release);
+        isr::TIMEOUT.store(false, core::sync::atomic::Ordering::Release);
+        isr::FREE_RUN.store(true, core::sync::atomic::Ordering::Release);
+        isr::armed_store(true);
+        unsafe {
+            regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
+            // Vendor `ble_ll_hw_api_rx` order: CMD=1 then MODE=0x59.
+            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+        }
+        if isr::INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
+            isr::MODE.store(isr::RX, core::sync::atomic::Ordering::Release);
+            unsafe { unmask_ble_lines() };
+        }
+        isr::ARM_END_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -837,6 +1152,8 @@ mod isr {
     pub static BUF: AtomicUsize = AtomicUsize::new(0);
     pub static BUF_LEN: AtomicUsize = AtomicUsize::new(0);
     pub static RELOADED: AtomicBool = AtomicBool::new(false);
+    /// Window armed by `rx_arm_now`: no countdown to reload or wait on.
+    pub static FREE_RUN: AtomicBool = AtomicBool::new(false);
     /// CRC status sampled at RX_DONE.
     pub static CRC_OK: AtomicBool = AtomicBool::new(false);
     pub static DONE: AtomicBool = AtomicBool::new(false);
@@ -851,6 +1168,12 @@ mod isr {
     /// Raw SysTick counts: RX done observed, and the TX bit9 kick.
     pub static RX_DONE_TICKS: AtomicU32 = AtomicU32::new(0);
     pub static TX_KICK_TICKS: AtomicU32 = AtomicU32::new(0);
+    /// SysTick count sampled when the TX window reports `TX_DONE`.
+    pub static TX_DONE_TICKS: AtomicU32 = AtomicU32::new(0);
+    /// SysTick at the `CMD=2` trigger, window exit, and arm completion.
+    pub static TX_START_TICKS: AtomicU32 = AtomicU32::new(0);
+    pub static TX_EXIT_TICKS: AtomicU32 = AtomicU32::new(0);
+    pub static ARM_END_TICKS: AtomicU32 = AtomicU32::new(0);
     /// Every `ble_isr` entry, including ones that find no window armed.
     pub static ENTRIES: AtomicU32 = AtomicU32::new(0);
 
@@ -938,8 +1261,8 @@ pub fn ble_isr() {
         let state = Ch573Radio::service_window(buf, buf_len, &mut reloaded);
         if state == RxPoll::Armed {
             // The LLE line is level-held by every low flag, and RX windows
-            // leave engine bits (e.g. 0x200) set; keep only RX_DONE pending.
-            Ch573Radio::clear_lle_irq(0xfffe);
+            // leave engine bits (e.g. 0x200) set; keep RX completions pending.
+            Ch573Radio::clear_lle_irq(0xfefe);
         }
         state
     };
@@ -1069,6 +1392,22 @@ pub fn tx_kick_ticks() -> u32 {
 /// Number of bit9 TX kicks performed by `tx_basic` so far (diagnostics; wraps).
 pub fn tx_kick_count() -> u32 {
     isr::TX_KICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// SysTick count sampled at the last TX window's `TX_DONE` (diagnostics).
+pub fn tx_done_ticks() -> u32 {
+    isr::TX_DONE_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// SysTick at the TX trigger / window exit / chained-arm end (diagnostics).
+pub fn tx_start_ticks() -> u32 {
+    isr::TX_START_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+pub fn tx_exit_ticks() -> u32 {
+    isr::TX_EXIT_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+pub fn arm_end_ticks() -> u32 {
+    isr::ARM_END_TICKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Take a result produced by [`ble_isr`], clearing it.
@@ -1204,156 +1543,15 @@ impl Radio for Ch573Radio {
         _timeout_half_us: u32,
         start_cputime: Option<u32>,
     ) -> Result<()> {
-        if !tx_frame_valid(frame) {
-            return Err(Error::InvalidState);
-        }
-        if self.channel > 39 {
-            return Err(Error::InvalidState);
-        }
-        // The engine may still be finishing an RX window; stop it first.
-        self.engine_stop();
-        if unsafe { regs::read(LLE_BASE, lle::CMD) & lle_cmd::BUSY_MASK } != 0 {
-            return Err(Error::Busy);
-        }
-
-        // Prefer an aligned in-window frame; else bounce through the caller's
-        // RX scratch, which `new` already proved to be DMA-visible. A local
-        // bounce buffer would inherit `Ch573Radio`'s (possibly low) address.
-        let mut tx_ptr = frame.as_ptr();
-        if tx_ptr as usize & 0x3 != 0 || !CAPS.contains_dma(tx_ptr as usize, frame.len()) {
-            if frame.len() > self.rx_dma_len {
-                return Err(Error::InvalidState);
-            }
-            // SAFETY: owned scratch, sized `RX_DMA_MIN`, word-aligned; TX
-            // stops the engine first, so RX is not writing it.
+        // SAFETY: same contract as `tx_window`; RF_Tx count window.
+        let rc = unsafe { self.tx_window(clock, frame, start_cputime, false) };
+        if rc.is_ok() || matches!(rc, Err(Error::Timeout)) {
+            self.engine_stop();
+            Self::clear_lle_irq(lle_irq::TX_DONE | lle_irq::CLEAR_ARM);
             unsafe {
-                core::ptr::copy_nonoverlapping(frame.as_ptr(), self.rx_dma, frame.len());
-            }
-            tx_ptr = self.rx_dma;
-        }
-
-        // Clear stale completion/arm flags *before* arming; the new window
-        // raises bit9 itself and clearing it after the GUARD writes would
-        // eat the kick request (intermittent 500 µs timeouts).
-        Self::clear_lle_irq(lle_irq::TX_DONE | lle_irq::CLEAR_ARM | TX_ARM_EVENT);
-
-        self.program_channel(self.channel);
-        self.apply_aa_crc_regs();
-
-        // EVT `RF_Tx` / `ll_hw_api_tx_direct_test` arm:
-        // MODE=0x5a → DMA+0x10 → wait COUNT==0 → GUARD=0x8303 →
-        // COUNT=airtime → GUARD=0xc303 (fires). No CMD/TX_TRIG.
-        let hw_window = Self::tx_window_half_us(frame[1]);
-        unsafe {
-            // EVT only ever sets FECTRL bit17 (0x20000) for RF-on; the wider
-            // `FECTRL_RF_ON` mask is a CH585 constant and can gate the PA off.
-            regs::rmw(RFEND_BASE, rfend::FECTRL, 0, 0x2_0000);
-            regs::write(LLE_BASE, lle::MODE, lle_mode::TX);
-            // `ll_advertise_tx` pre-arm settle countdown.
-            regs::write(LLE_BASE, LLE_COUNT, 0xa0);
-            // `ll_advertise_tx` stores ADV TXCFG `0x1f` at LLE+0x04.
-            regs::write(LLE_BASE, lle::CRC_AA_CFG, 0x1f);
-            // Clear AUTOCFG arm bits and RFCTRL bit28 like the ADV path.
-            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
-            regs::rmw(BB_BASE, bb::RFCTRL, 0x1000_0000, 0);
-            regs::write(DMA_BASE, dma_reg::TXBUFPTR, Self::dma_off(tx_ptr as usize));
-        }
-
-        if let Some(start) = start_cputime {
-            loop {
-                let now = clock.now_us();
-                if now.wrapping_sub(start) as i32 >= 0 {
-                    if now.wrapping_sub(start) > 10 {
-                        return Err(Error::Late);
-                    }
-                    break;
-                }
+                regs::write(LLE_BASE, lle::MODE, 0);
             }
         }
-
-        // Wait for the pre-arm countdown, then GUARD/COUNT fire.
-        let drain_deadline = clock.now_us().wrapping_add(2_000);
-        while unsafe { regs::read(LLE_BASE, LLE_COUNT) } != 0 {
-            if clock.now_us().wrapping_sub(drain_deadline) as i32 >= 0 {
-                break;
-            }
-        }
-        unsafe {
-            regs::write(LLE_BASE, lle::GUARD, 0x0000_8303);
-            regs::write(LLE_BASE, LLE_COUNT, hw_window);
-            regs::write(LLE_BASE, lle::GUARD, 0x0000_c303);
-        }
-        unsafe {
-            // EVT `ll_tx_set_wait_finish` pokes CMD=2 to start the TX.
-            regs::write(LLE_BASE, lle::CMD, 0x2);
-        }
-
-        // TX is polling-only: a level-held BB/LLE event during the window
-        // would otherwise re-enter `ble_isr` and fight the poll loop.
-        unsafe { mask_ble_lines() };
-
-        // `LLE_IRQLibHandler` kicks the baseband on LLE IRQ bit9 (`0x200`)
-        // with COUNT=0x190, AUTOCFG bit1 and RFCTRL bit28. Mirror that from
-        // a tight poll; give up after 500 µs.
-        let kick_deadline = clock.now_us().wrapping_add(500);
-        let mut kicked = false;
-        loop {
-            if unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & TX_ARM_EVENT != 0 {
-                unsafe { tx_kick() };
-                Self::clear_lle_irq(TX_ARM_EVENT);
-                isr::TX_KICK_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
-                isr::TX_KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                kicked = true;
-                break;
-            }
-            if clock.now_us().wrapping_sub(kick_deadline) as i32 >= 0 {
-                break;
-            }
-        }
-        if !kicked {
-            self.engine_stop();
-            return Err(Error::Timeout);
-        }
-
-        let armed = unsafe { regs::read(LLE_BASE, LLE_COUNT) };
-        if armed == 0 {
-            // COUNT must latch non-zero; otherwise we never armed.
-            self.engine_stop();
-            return Err(Error::InvalidState);
-        }
-
-        let started = clock.now_us();
-        // Need real wall time for the countdown to run; half-µs units ≈ µs/2.
-        let deadline = started.wrapping_add((hw_window / 2).saturating_add(1_000));
-        let mut saw_tx_done = false;
-        let mut last_count;
-        loop {
-            let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
-            last_count = unsafe { regs::read(LLE_BASE, LLE_COUNT) };
-            if st & lle_irq::TX_DONE != 0 {
-                saw_tx_done = true;
-                break;
-            }
-            if last_count == 0 {
-                break;
-            }
-            if clock.now_us().wrapping_sub(deadline) as i32 >= 0 {
-                break;
-            }
-        }
-
-        let rc = if saw_tx_done || last_count == 0 {
-            Ok(())
-        } else {
-            Err(Error::Timeout)
-        };
-
-        self.engine_stop();
-        Self::clear_lle_irq(lle_irq::TX_DONE | lle_irq::CLEAR_ARM);
-        unsafe {
-            regs::write(LLE_BASE, lle::MODE, 0);
-        }
-        let _ = (self.phy_tx, armed);
         rc
     }
 
