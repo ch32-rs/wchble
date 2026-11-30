@@ -179,8 +179,13 @@ it as an unrelated/legacy helper, not the packet-RSSI formula. The example logs
 `Radio::rssi()` / `Radio::crc_ok()` as `trssi=` / `tcrc=`; both return the last
 completed packet and track `state=2` lines exactly.
 
-`probe-rs run` occasionally attaches RTT late and shows only the boot lines —
-re-run the same ELF before suspecting a firmware hang.
+If RTT stays silent after a flash, or the image faults in the trap handler
+(`mcause=2` illegal instruction / `4` load misaligned), check flash integrity
+before suspecting firmware or the probe: `probe-rs download --verify` (or
+`run --verify`). A failed verify means some windows still hold an older image —
+`probe-rs erase` the chip and re-flash. `probe-rs run` can also attach RTT
+after the boot lines have been produced, so a silent start is not by itself a
+hang.
 
 ### RSSI/CRC cross-check vs the nRF Sniffer
 
@@ -240,11 +245,33 @@ level.
 Same CH585 `adv-ch37` source at 0 dBm, same board, receiver now fixed:
 board RSSI `-49` dBm against the sniffer's `-39` (delta `-10.0` dB, sd
 `0.33`, 16 paired events) versus a ~55 dB delta before. The level loss that
-the driver bug caused is gone; the remaining offset is not explained here and
-is probably geometry/antenna. `compare_rssi_crc.py` also shows CRC
-disagreement at this SNR: 5 of 16 sniffer-accepted pairs were rejected by the
-board, plus 24 board-only and 1444 sniffer-only records. `Radio::rssi` /
-`crc_ok` matched the `Done` path in 78/78 sampled events.
+the driver bug caused is gone. The vendor stack reads the same level on this
+board (below), so the remaining sniffer offset is not a CH573 RX deficiency;
+it is not separated between geometry/antenna and the two receivers' gains.
+`compare_rssi_crc.py` also shows CRC disagreement at this SNR: 5 of 16
+sniffer-accepted pairs were rejected by the board, plus 24 board-only and 1444
+sniffer-only records. `Radio::rssi` / `crc_ok` matched the `Done` path in
+78/78 sampled events.
+
+### Known-answer CRC and vendor control (2026-11-30)
+
+Passive RX against the CH585 `crc-test` source (`crcgood`, correct init)
+returns `crc=false` for ~25% of frames whose payload bytes are correct (22/29
+at 18 B, 24/34 at 25 B); the sniffer accepted 1435/1435 of the same long
+frames. Ruled out on hardware: a ~1 ms window, aborting on `Done` with a
+payload-time `BB+0x38` latch (`pbbd` bit5 is clear at payload time for both
+good and bad frames), folding the `LLE_COUNT` reload into the arm value, and a
+100k-count window. The engine's payload-time verdict is false; it is not
+window pollution, a stale CRC bit, a mid-frame COUNT rewrite, or window
+truncation.
+
+The vendor GAP Observer on the same board and source (60 s passive scan)
+reported 20 focus frames at RSSI −49…−48 (mean −48.9), against 12 frames in
+30 s at −49 for the observer example, whose window duty predicts 12.5. The
+receiver catches every frame while a window is open and its RX level matches
+the vendor stack. The remaining CRC rejects are therefore a PHY-level
+(demod/clock-offset) question; the vendor GAP API hides CRC status, so it
+cannot settle the rate directly.
 
 ### CH573 ↔ CH585 interop (both directions)
 
