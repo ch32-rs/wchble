@@ -227,8 +227,13 @@ matches the EVT disassembly (CFG54 bit16, RXADC TUNE bit16, CFG38 mask
 `0x00f8_0000`, RXCFG18 mask `0x7c`), with no measured RSSI change. Open:
 `RFEND_SetSensitivity` is exported but never called by `libCH57xBLE.a`, and
 the vendor scan path does not touch `FECTRL` while `shut()` clears bits
-17/20/21. Next check is the WCH EVT Observer on the same board and position.
+17/20/21.
 
+These readings predate the 2026-11-29 driver fix: clearing `RFCTRL` bit7 in
+`program_channel` and the wrong `BB_DevInit` OR immediate kept the receiver
+~27 dB deaf. With both fixed, the same board reads focus RSSI −60 dBm against
+vendor −62 and sniffer −61 (PR #45). What remains is the count ratio, not the
+level.
 
 ### CH573 ↔ CH585 interop (both directions)
 
