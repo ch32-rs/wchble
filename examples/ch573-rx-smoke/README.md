@@ -261,9 +261,9 @@ at 18 B, 24/34 at 25 B); the sniffer accepted 1435/1435 of the same long
 frames. Ruled out on hardware: a ~1 ms window, aborting on `Done` with a
 payload-time `BB+0x38` latch (`pbbd` bit5 is clear at payload time for both
 good and bad frames), folding the `LLE_COUNT` reload into the arm value, and a
-100k-count window. The engine's payload-time verdict is false; it is not
-window pollution, a stale CRC bit, a mid-frame COUNT rewrite, or window
-truncation.
+100k-count window. The CRC verdict only asserts by `Done`: bit5 is clear at the
+payload event for both good and bad frames, and the rejects are not window
+pollution, a stale CRC bit, a mid-frame COUNT rewrite, or window truncation.
 
 The vendor GAP Observer on the same board and source (60 s passive scan)
 reported 20 focus frames at RSSI −49…−48 (mean −48.9), against 12 frames in

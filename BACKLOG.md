@@ -49,9 +49,10 @@ Letter namespaces collide — always qualify them:
   without a sniffer window. The 2026-11-30 vendor control (same board/source:
   vendor 20 frames per 60 s at RSSI −49…−48, our observer at −49 and at its
   duty-cycle count) rules out a driver-level RX deficit; the low absolute count
-  is scan-window duty. Still open: ~25% of known-good `crcgood` frames are
-  rejected at payload time with window, abort, COUNT-reload and truncation
-  ruled out; next is PHY demod/clock-offset. Also open: the multi-frame
+  is scan-window duty. Still open: ~25% of known-good `crcgood` frames fail the
+  `Done` CRC bit5 (clear at the payload event, asserting by `Done`) with window,
+  abort, COUNT-reload and truncation ruled out; next is PHY
+  demod/clock-offset. Also open: the multi-frame
   window/interleaving cases in the observer README, and the rare skipped TX PDU
   when the bit9 kick misses its 500 µs window (`ch573-adv`, a few per thousand).
 - P2 scannable advertising has independent on-air validation.
