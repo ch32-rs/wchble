@@ -142,7 +142,7 @@ attribution relies on the user's separate UI observations. This is one manual
 session per platform, not the planned three isolated acceptance rounds or
 wireless capture evidence; sustained reliability remains unverified.
 
-The preflight defect is fixed in `tools/ch585-preflight`: one retained probe
+The preflight defect is fixed in `tools/ch5xx-preflight`: one retained probe
 session halts, stops the engine, requires two zero acknowledgements, verifies
 the download and starts the image. Two clean three-cycle macOS acceptance runs
 then passed with exactly three connections/disconnects, fifteen reads, thirty-

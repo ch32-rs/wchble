@@ -56,6 +56,14 @@ Letter namespaces collide — always qualify them:
   window/interleaving cases in the observer README, and the rare skipped TX PDU
   when the bit9 kick misses its 500 µs window (`ch573-adv`, a few per thousand).
 - P2 scannable advertising has independent on-air validation.
+- **P3b (PR #46, 2026-12-02):** CH573 `SCAN_REQ` responder and active scanner
+  landed. The responder's `SCAN_RSP` air start is ~198 us after the request
+  ends, ~48 us outside the 150 us T_IFS, and the scanner's own `SCAN_REQ` air
+  start is not captured; both examples are bring-up exchanges, not
+  scan-window/scan-interval implementations. Follow-up: T_IFS calibration —
+  first measure `RX_DONE` → request air end, then move the software offset and
+  verify with nRF sniffer captures of ADV→SCAN_REQ and SCAN_REQ→SCAN_RSP
+  (target 150 us ±ε, ≥2 sessions with ≥20 clean intervals each).
 - P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
   run. After the nominal-clock and RX-completion fixes, a separate three-cycle
   3-second-hold regression passed with smoke restoration/discovery.
@@ -407,7 +415,7 @@ the store hardening and the bond-identity/CCCD work below are fixed on the
 
 ## Resolved: safe pre-flash stop
 
-- [x] **Single-session preflight (`tools/ch585-preflight`).** Standalone
+- [x] **Single-session preflight (`tools/ch5xx-preflight`).** Standalone
   `probe-rs read` resumes all cores, so the old separate stop/idle reads could
   rearm RF. The helper halts once, performs engine shutdown, requires two zero
   CMD acknowledgements, then verifies the download and starts the image; any

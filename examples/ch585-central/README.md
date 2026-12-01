@@ -86,7 +86,7 @@ python3 -I tools/run.py --source android --phase all \
 
 The runner checks the image identity (name, AA, CRCInit, service UUID, run
 length, bogus flag), flashes through the single-session
-`tools/ch585-preflight`, never reads the probe before `RUN_SECONDS + 5`, and
+`tools/ch5xx-preflight`, never reads the probe before `RUN_SECONDS + 5`, and
 restores `ch585-rf-smoke` afterwards, requiring macOS to discover `wch585`.
 
 Phases: `positive` (3 connect/GATT/disconnect cycles, both sides checked),

@@ -125,6 +125,9 @@ pub mod lle {
 /// LLE IRQSTAT bits.
 pub mod lle_irq {
     pub const RX_DONE: u32 = 0x0000_0001;
+    /// Packet-received on CH573: the only RX event seen in a window whose DMA
+    /// buffer holds a PDU (`LLE_IRQLibHandler` also tests `0x102`).
+    pub const RX_PKT: u32 = 0x0000_0100;
     pub const TX_DONE: u32 = 0x0000_0002;
     pub const CLEAR_ARM: u32 = 0x0000_2000;
     pub const TICK_CLR: u32 = 0x0000_4000;

@@ -1,5 +1,5 @@
 /target
-/tools/ch585-preflight/target/
+/tools/ch5xx-preflight/target/
 /local-docs/
 __pycache__/
 **/*.rs.bk

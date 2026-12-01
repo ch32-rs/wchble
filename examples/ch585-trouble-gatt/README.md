@@ -47,7 +47,7 @@ remain unverified.
 **Preflight fix (2026-11-10).** The installed `probe-rs read` resumes CPU
 execution after each access, so the old separate stop/idle reads could let smoke
 rearm RF; an unrelated phone launch was refused before download (CMD
-acknowledgements 0 then 2). `tools/ch585-preflight` now performs halt, engine
+acknowledgements 0 then 2). `tools/ch5xx-preflight` now performs halt, engine
 shutdown, two zero acknowledgements, verified download and start in one retained
 session, and refuses to download on any nonzero or missing acknowledgement. The
 runners use it for test and recovery flashes. The previously successful direct
@@ -453,7 +453,7 @@ The secure image keeps its bonds across resets and power loss.
 - The CH585 backend (`Ch585DataFlash`) uses the DataFlash command path
   (`0x81` erase, `0x02` program, `0x0B` read) from `.highcode` RAM with
   interrupts masked; the safe-access window is only a few system clocks.
-  DataFlash is not memory-mapped: `ch585-preflight --dump-dataflash` reads it
+  DataFlash is not memory-mapped: `ch5xx-preflight --dump-dataflash` reads it
   through the target's `ch5xx-data-flash` algorithm, never `probe-rs read`.
 - The Host restores bonds before advertising and answers the controller's LTK
   request from the bond table. A new bond is saved from `PairingComplete` in

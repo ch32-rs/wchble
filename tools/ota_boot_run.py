@@ -13,8 +13,8 @@ from pathlib import Path
 import ota_image
 
 DEFAULT_PROBE = "1a86:8010:F93D8F067E10"
-DEFAULT_PREFLIGHT = Path(__file__).with_name("ch585-preflight") / \
-    "target" / "release" / "ch585-preflight"
+DEFAULT_PREFLIGHT = Path(__file__).with_name("ch5xx-preflight") / \
+    "target" / "release" / "ch5xx-preflight"
 SCAN_TOOL = Path(__file__).resolve().parent.parent / "examples" / \
     "ch585-rf-smoke" / "tools" / "scan_ch585.swift"
 
