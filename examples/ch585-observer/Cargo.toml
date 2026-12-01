@@ -11,6 +11,10 @@ default = []
 # Test only: match a fixed controlled source name and record its PDUs. The RX
 # path is identical; this only adds a comparison and a second ring.
 target-src = []
+# Test only: after a scannable advertisement from TRACE_ADV_A, chain-capture
+# the SCAN_REQ and SCAN_RSP with the same detection timestamps. This is the
+# P3b air-timing instrument; the default image is unchanged.
+exchange-trace = []
 
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch585", "rt", "memory-x"], default-features = false }

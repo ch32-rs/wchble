@@ -30,6 +30,12 @@ const RX_RAW: usize = 40;
 const SAMPLE_ROWS: usize = 32;
 const MATCH_ROWS: usize = 4;
 const ROW_WORDS: usize = 13;
+#[cfg(feature = "exchange-trace")]
+const TRACE_ADV_A: [u8; 6] = [0x73, 0x00, 0x00, 0xee, 0xff, 0xc1];
+#[cfg(feature = "exchange-trace")]
+const TRACE_ROWS: usize = 96;
+#[cfg(feature = "exchange-trace")]
+const TRACE_WORDS: usize = 7;
 
 // Test-only controlled source: `wchble-obs-src` plus manufacturer data
 // 0xFFFF + "O1" + version 1. Never part of the default image.
@@ -51,6 +57,9 @@ pub static TARGET_SRC: u32 = cfg!(feature = "target-src") as u32;
 static mut STATS: [u32; 48] = [0; 48];
 #[no_mangle]
 static mut SAMPLE: [u32; SAMPLE_ROWS * ROW_WORDS] = [0; SAMPLE_ROWS * ROW_WORDS];
+#[cfg(feature = "exchange-trace")]
+#[no_mangle]
+static mut TRACE: [u32; TRACE_ROWS * TRACE_WORDS] = [0; TRACE_ROWS * TRACE_WORDS];
 #[cfg(feature = "target-src")]
 #[no_mangle]
 static mut MATCH: [u32; MATCH_ROWS * ROW_WORDS] = [0; MATCH_ROWS * ROW_WORDS];
@@ -96,6 +105,12 @@ const FINAL_CMD: usize = 42;
 const FINAL_MODE: usize = 43;
 const CLOCK_HZ: usize = 44;
 const TARGET_SRC_STAT: usize = 45;
+/// `exchange-trace` build: published trace rows / exchanges started.
+#[cfg(feature = "exchange-trace")]
+const TRACE_COUNT: usize = 46;
+#[cfg(feature = "exchange-trace")]
+const TRACE_SEQ: usize = 47;
+#[cfg(not(feature = "exchange-trace"))]
 const RESERVED: usize = 46;
 
 const STAGE_INIT: u32 = 1;
@@ -382,6 +397,86 @@ fn classify(raw: &[u8], ticks: u32, rssi: u8, channel: u8) {
     record_sample(ticks, meta, rssi, &raw[..len + 2]);
 }
 
+/// True for a scannable advertisement from [`TRACE_ADV_A`]. Header-only, so
+/// it costs little between the polled `RX_DONE` and the chained re-arm.
+#[cfg(feature = "exchange-trace")]
+fn trace_is_target_adv(raw: &[u8]) -> bool {
+    let kind = raw[0] & 0x0f;
+    (kind == 0 || kind == 6) && raw[1] >= 6 && raw[2..8] == TRACE_ADV_A
+}
+
+#[cfg(feature = "exchange-trace")]
+fn trace_push(seq: u32, end_us: u32, channel: u8, raw: &[u8]) {
+    let count = get(TRACE_COUNT);
+    let slot = count as usize % TRACE_ROWS;
+    let base = unsafe {
+        core::ptr::addr_of_mut!(TRACE)
+            .cast::<u32>()
+            .add(slot * TRACE_WORDS)
+    };
+    // Bits 24+ publish the row after its contents are in place.
+    let meta = u32::from(channel)
+        | (u32::from(raw[1]) << 8)
+        | (u32::from(raw[0] & 0x0f) << 16)
+        | (1 << 24);
+    unsafe {
+        base.add(0).write_volatile(seq);
+        base.add(1).write_volatile(end_us);
+        base.add(2).write_volatile(meta);
+        for word in 0..4 {
+            let mut bytes = [0u8; 4];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = raw.get(word * 4 + i).copied().unwrap_or(0);
+            }
+            base.add(3 + word).write_volatile(u32::from_le_bytes(bytes));
+        }
+    }
+    put(TRACE_COUNT, count.wrapping_add(1));
+}
+
+/// Record the ADV/REQ/RSP triple on one channel. Every packet is timestamped
+/// at its polled `RX_DONE`, so the shared detection delay cancels in the
+/// differences; the reader subtracts the PDU airtime from the raw length.
+#[cfg(feature = "exchange-trace")]
+fn trace_exchange(
+    radio: &mut Ch585Radio,
+    clock: &Clock,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    channel: u8,
+    adv: &[u8],
+    adv_end_us: u32,
+) {
+    let mut pdus = [[0u8; 16]; 3];
+    let mut times = [0u32; 3];
+    pdus[0].copy_from_slice(&adv[..16]);
+    times[0] = adv_end_us;
+    for hop in 1..3 {
+        let Some(window) = read_window(radio, clock, rx, channel) else {
+            return;
+        };
+        if !window.completed || !window.crc_ok {
+            return;
+        }
+        pdus[hop].copy_from_slice(&rx.0[..16]);
+        times[hop] = window.end_us;
+    }
+    // Keep only complete exchanges addressed to this advertisement; the ring
+    // then holds many triplets instead of ambient traffic.
+    let kind = pdus[0][0] & 0x0f;
+    if (kind != 0 && kind != 6) || pdus[1][0] & 0x0f != 3 || pdus[2][0] & 0x0f != 4 {
+        return;
+    }
+    let adv_a = &pdus[0][2..8];
+    if &pdus[1][8..14] != adv_a || &pdus[2][2..8] != adv_a {
+        return;
+    }
+    let seq = get(TRACE_SEQ);
+    put(TRACE_SEQ, seq.wrapping_add(1));
+    for hop in 0..3 {
+        trace_push(seq, times[hop], channel, &pdus[hop]);
+    }
+}
+
 #[entry]
 fn main() -> ! {
     let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
@@ -413,6 +508,15 @@ fn main() -> ! {
                 .write_volatile(0);
         }
     }
+    #[cfg(feature = "exchange-trace")]
+    for i in 0..TRACE_ROWS * TRACE_WORDS {
+        unsafe {
+            core::ptr::addr_of_mut!(TRACE)
+                .cast::<u32>()
+                .add(i)
+                .write_volatile(0);
+        }
+    }
     // Read through black_box so the file-backed symbols survive LTO and
     // linker GC; the runner uses them to reject a mismatched image offline.
     let run_seconds = *core::hint::black_box(&RUN_SECONDS_SYM);
@@ -424,8 +528,16 @@ fn main() -> ! {
     put(RUN_SECONDS_STAT, run_seconds);
     put(CLOCK_HZ, hz);
     put(TARGET_SRC_STAT, target_src);
-    put(RESERVED, 0);
-    put(RESERVED + 1, 0);
+    #[cfg(feature = "exchange-trace")]
+    {
+        put(TRACE_COUNT, 0);
+        put(TRACE_SEQ, 0);
+    }
+    #[cfg(not(feature = "exchange-trace"))]
+    {
+        put(RESERVED, 0);
+        put(RESERVED + 1, 0);
+    }
 
     let scratch = SCRATCH.init(DmaBuf::zeroed());
     let rx = RX.init(DmaBuf::zeroed());
@@ -481,6 +593,18 @@ fn main() -> ! {
         inc(CRC_OK);
         inc(CH_CRC_OK + usize::from(channel - 37));
         put(LAST_LEN, u32::from(rx.0[1]));
+        #[cfg(feature = "exchange-trace")]
+        {
+            let mut adv = [0u8; RX_RAW];
+            adv.copy_from_slice(&rx.0[..RX_RAW]);
+            if trace_is_target_adv(&adv) {
+                trace_exchange(&mut radio, &clock, rx, channel, &adv, window.end_us);
+                // `rx` now holds the last chained PDU; classify the ADV copy.
+                classify(&adv, window.end_us, window.rssi, channel);
+                channel_index = (channel_index + 1) % CHANNELS.len();
+                continue;
+            }
+        }
         classify(&rx.0, window.end_us, window.rssi, channel);
         channel_index = (channel_index + 1) % CHANNELS.len();
     }
