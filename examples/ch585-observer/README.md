@@ -79,6 +79,7 @@ the sniffer capture, not `scan_ch585.swift`.
 | 37..39 | last channel, last payload length, last raw RSSI |
 | 40..43 | last LLE/BB status, final `CMD`, final `MODE` |
 | 44, 45 | clock Hz, target-src selector present |
+| 46, 47 | exchange-trace rows written, exchanges (zero without the feature) |
 
 `SAMPLE` holds the last 32 CRC-valid PDUs in 13-word rows: timestamp,
 metadata word (channel, length, CRC, PDU type, AD presence, valid bit), raw
@@ -87,6 +88,33 @@ row layout for up to 4 controlled-source matches.
 
 `RUN_SECONDS_SYM` and `TARGET_SRC` are file-backed ELF symbols so the runner
 can reject a mismatched image before touching the probe.
+
+## Test-only exchange trace (`--features exchange-trace`)
+
+The default image is unchanged. This build adds a chained-capture instrument
+for legacy scan exchanges: after a scannable advertisement from the fixed
+address `C1:FF:EE:00:00:73` (air order `73 00 00 ee ff c1`), it reads two more
+windows on the same channel and keeps the triple only when the PDUs are
+`ADV_SCAN_IND/ADV_IND` -> `SCAN_REQ` -> `SCAN_RSP`, both addressed to that
+advertisement.
+
+- `TRACE: [u32; 96 * 7]`, a ring of 7-word rows: `seq`, `end_us`, `meta`
+  (channel | len << 8 | type << 16 | valid bit 24), then the first 16 raw PDU
+  bytes in four words. `end_us` is the same polled `RX_DONE` sample for every
+  row, so subtracting the PDU airtime from a pair of timestamps cancels the
+  shared detection delay.
+- `STATS[46]` counts rows written, `STATS[47]` counts complete exchanges;
+  both are reserved zero in the default build.
+
+`tools/read_trace.py <elf>` reads the ring and prints the per-exchange
+`ADV end -> SCAN_REQ start` and `SCAN_REQ end -> SCAN_RSP start` intervals.
+It must only read after the run parks (`stage == 3`). The ring may wrap; the
+reader decodes the most recent 96 rows.
+
+On 2026-12-02 image `ed40b14a…`, against the CH573 scannable responder
+`7076efb3…` and the macOS active scan as requester: two runs of 20 and 31
+clean triples; `REQ end -> RSP start` 149–152 and 147–152 us (median 150
+both), `ADV end -> REQ start` 148–152 us (median 151).
 
 RSSI is the raw `BB.RSSICFO` field. It is **uncalibrated** and is not reported
 in dBm.

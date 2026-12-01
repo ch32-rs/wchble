@@ -1,6 +1,6 @@
 # CH585 BLE bring-up backlog
 
-Updated 2026-11-25. These are open defects, evidence gaps and acceptance work,
+Updated 2026-12-02. These are open defects, evidence gaps and acceptance work,
 not features implicitly promised by the current example. Keep functional,
 capture, recovery, platform and compliance results separate. Do not retry away
 failures or retroactively change archived results. Stage status follows merged
@@ -56,14 +56,18 @@ Letter namespaces collide — always qualify them:
   window/interleaving cases in the observer README, and the rare skipped TX PDU
   when the bit9 kick misses its 500 µs window (`ch573-adv`, a few per thousand).
 - P2 scannable advertising has independent on-air validation.
-- **P3b (PR #46, 2026-12-02):** CH573 `SCAN_REQ` responder and active scanner
-  landed. The responder's `SCAN_RSP` air start is ~198 us after the request
-  ends, ~48 us outside the 150 us T_IFS, and the scanner's own `SCAN_REQ` air
-  start is not captured; both examples are bring-up exchanges, not
-  scan-window/scan-interval implementations. Follow-up: T_IFS calibration —
-  first measure `RX_DONE` → request air end, then move the software offset and
-  verify with nRF sniffer captures of ADV→SCAN_REQ and SCAN_REQ→SCAN_RSP
-  (target 150 us ±ε, ≥2 sessions with ≥20 clean intervals each).
+- **P3b closed (PR #46 + close-out, 2026-12-02):** CH573 `SCAN_REQ` responder
+  and active scanner. Root cause of the old lateness was the advertising
+  `0xa0` pre-arm on the scheduled TX path; the driver now applies it only when
+  there is no absolute deadline, and both examples use a `Done + 108 us`
+  deadline. On air, the CH585 `exchange-trace` observer chains
+  ADV→REQ→RSP with shared detection timestamps: two sessions with 20 and 31
+  clean triples, `REQ end -> RSP start` 149–152 and 147–152 us (median 150
+  both), `ADV end -> REQ start` 148–152 us (median 151). The nRF sniffer paired
+  145 of the scanner's 161 requests at 146–155 us (median 151) with the peer's
+  response 146–154 us after the request. The earlier ~198 us claim was a
+  receiver-side polled-`RX_DONE` artifact and is withdrawn. Both examples
+  remain bring-up exchanges, not scan-window/scan-interval implementations.
 - P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
   run. After the nominal-clock and RX-completion fixes, a separate three-cycle
   3-second-hold regression passed with smoke restoration/discovery.
