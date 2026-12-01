@@ -1138,11 +1138,12 @@ impl Ch573Radio {
 
     /// RX arm for the post-TX state (vendor `ble_ll_hw_api_rx`).
     ///
-    /// The lines are already masked by [`Self::tx_window`]. Only a still-busy
-    /// engine is force-stopped, and that wait ends when the LLE acknowledges
-    /// `FORCE_STOP` — not when `CMD` busy bits clear, which trail the TX count
-    /// window. `window_half_us` arms a counted listen; `None` keeps the
-    /// free-running form, where the leftover TX-kick count is the only window.
+    /// The lines are already masked by [`Self::tx_window`]. A still-busy
+    /// engine gets the vendor stop request and a handful of cycles, not an
+    /// acknowledgement wait: the busy bits trail the TX count window, and the
+    /// queued `CMD=1` takes over once the hardware releases the TX command.
+    /// `window_half_us` arms a counted listen; `None` keeps the free-running
+    /// form, where the leftover TX-kick count is the only window.
     unsafe fn finish_chained_rx(
         &mut self,
         rxbuf: &mut [u8],

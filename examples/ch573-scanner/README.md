@@ -21,7 +21,8 @@ generic scanner (it will then request every scannable advertisement).
 - Passive window: `rx_basic(30_000)` (15 ms counted window) on one channel,
   then `rx_poll` until `Done`/`Timeout`; `shut` and a 5 ms rest after every
   path, otherwise the next window is deaf.
-- `SCAN_REQ`: software deadline `Done + 114 us`, `tx_then_listen`. The same
+- `SCAN_REQ`: software deadline `Done + 114 us`, then
+  `tx_then_listen_counted`. The same
   starting point as the CH585 scanner and the CH573 responder; the air start
   lands later than the deadline (measured ~198 us after the advertisement
   ends on the responder side), so the peer must still be listening — it is,
