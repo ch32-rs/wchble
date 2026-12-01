@@ -33,7 +33,7 @@ const STOP_DELAY_US: u32 = 5_000;
 /// point as the CH585 scanner and the CH573 responder; the air start lands
 /// later than this deadline, which is why the request still needs an open
 /// peer window rather than an exact T_IFS.
-const SCAN_REQ_OFFSET_US: u32 = 114;
+const SCAN_REQ_OFFSET_US: u32 = 108;
 /// Post-request listen: counted window chained onto the TX air end.
 const RSP_WINDOW_HALF_US: u32 = 4_000;
 const RSP_WINDOW_US: u32 = 2_000;

@@ -1043,8 +1043,11 @@ impl Ch573Radio {
             // `FECTRL_RF_ON` mask is a CH585 constant and can gate the PA off.
             regs::rmw(RFEND_BASE, rfend::FECTRL, 0, 0x2_0000);
             regs::write(LLE_BASE, lle::MODE, lle_mode::TX);
-            // `ll_advertise_tx` pre-arm settle countdown.
-            regs::write(LLE_BASE, LLE_COUNT, 0xa0);
+            // Advertising keeps the `ll_advertise_tx` pre-arm settle countdown.
+            // A scheduled response has an absolute deadline instead; a
+            // pre-arm on top of it pushed the air start ~80 us past it.
+            let prearm = if start_cputime.is_some() { 0 } else { 0xa0 };
+            regs::write(LLE_BASE, LLE_COUNT, prearm);
             // `ll_advertise_tx` stores ADV TXCFG `0x1f` at LLE+0x04.
             regs::write(LLE_BASE, lle::CRC_AA_CFG, 0x1f);
             // Clear AUTOCFG arm bits and RFCTRL bit28 like the ADV path.

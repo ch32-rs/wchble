@@ -30,9 +30,9 @@ const RX_WINDOW_HALF_US: u32 = 20_000;
 const RX_SLICE: usize = 272;
 /// Poll watchdog, independent of the LLE window.
 const WATCHDOG_US: u32 = 15_000;
-/// Software TX deadline measured from the polled RX `Done`. Calibrated on air
-/// with the CH585 active scanner; not the 150 µs T_IFS claim.
-const RSP_OFFSET_US: u32 = 114;
+/// Software TX deadline measured from the polled RX `Done`. Calibrated with
+/// the CH585 exchange-trace observer: 147-152 us REQ end -> RSP start.
+const RSP_OFFSET_US: u32 = 108;
 const ADV_AA: u32 = 0x8e89_bed6;
 const ADV_CRC_INIT: u32 = 0x55_5555;
 /// Diagnostic switches for the RX-only / post-TX-state experiment.
