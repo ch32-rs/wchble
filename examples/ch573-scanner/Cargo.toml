@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "ch573-scanner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = [
+    "ch573",
+    "rt",
+    "memory-x",
+    "highcode",
+], default-features = false }
+wchble = { path = "../..", features = ["ch573", "controller"] }
+qingke-rt = "0.8.4"
+panic-halt = "1.0"
+static_cell = "2.1"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+
+[profile.release]
+strip = false
+debug = 2
+lto = true
+opt-level = "s"
