@@ -219,6 +219,10 @@ const BB_TIMER1_EVENT: u32 = 0x02;
 const BB_TIMER2_EVENT: u32 = 0x10;
 /// Sticky CRC-error flag; `ble_ll_chkcrc` tests `(BB+0x38 >> 5) & 1`.
 const BB_CRC_ERR: u32 = 0x20;
+/// Stale BB events a fresh arm must drop. A TX window's GUARD/COUNT leaves
+/// TIMER1 asserted; the first poll of the next window would then park it
+/// (`MODE=0x45`) and the whole listen stays deaf.
+const BB_STALE_EVENTS: u32 = BB_PAYLOAD_EVENT | BB_CRC_ERR | BB_TIMER1_EVENT | BB_TIMER2_EVENT;
 
 // Soft state only; MMIO runs through fixed bases.
 unsafe impl Send for Ch573Radio {}
@@ -852,7 +856,7 @@ impl Ch573Radio {
         }
         Self::clear_lle_irq(0xffff);
         unsafe {
-            regs::write(BB_BASE, bb::IRQSTAT, !(BB_PAYLOAD_EVENT | BB_CRC_ERR));
+            regs::write(BB_BASE, bb::IRQSTAT, !BB_STALE_EVENTS);
             regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0x2);
             regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
             let rx_ptr = rxbuf.as_mut_ptr();
@@ -906,6 +910,39 @@ impl Ch573Radio {
         start_cputime: Option<u32>,
         rxbuf: &mut [u8],
     ) -> Result<()> {
+        unsafe { self.tx_then_listen_inner(clock, frame, start_cputime, rxbuf, None) }
+    }
+
+    /// [`Self::tx_then_listen`] with a counted listen instead of the leftover
+    /// TX-kick window.
+    ///
+    /// The free-running form ends with the TX kick (~200 us after the TX), so
+    /// a responder that sends its reply later than that is never heard. A
+    /// scanner uses this form for the post-`SCAN_REQ` window.
+    ///
+    /// # Safety
+    /// Same thread-context contract as [`Self::tx_then_listen`].
+    pub unsafe fn tx_then_listen_counted<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start_cputime: Option<u32>,
+        rxbuf: &mut [u8],
+        window_half_us: u32,
+    ) -> Result<()> {
+        unsafe {
+            self.tx_then_listen_inner(clock, frame, start_cputime, rxbuf, Some(window_half_us))
+        }
+    }
+
+    unsafe fn tx_then_listen_inner<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start_cputime: Option<u32>,
+        rxbuf: &mut [u8],
+        window_half_us: Option<u32>,
+    ) -> Result<()> {
         if rxbuf.is_empty() || rxbuf.as_mut_ptr() as usize & 0x3 != 0 {
             return Err(Error::InvalidState);
         }
@@ -929,7 +966,7 @@ impl Ch573Radio {
         match rc {
             Ok(()) => {
                 // SAFETY: the lines are masked by `tx_window`; single-threaded.
-                unsafe { self.finish_chained_rx(rxbuf) }
+                unsafe { self.finish_chained_rx(rxbuf, window_half_us) }
             }
             Err(e) => {
                 isr::armed_store(false);
@@ -1078,51 +1115,97 @@ impl Ch573Radio {
         // the kicked 200 µs count window: the LLE stays in TX mode there and
         // never reports the frame as received.
         isr::TX_EXIT_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
+        // Vendor `ll_rx_wait_tx_dma_finish`: the LLE TX DMA keeps tearing
+        // down after bit9 (IRQSTAT[21:16] holds a progress code in 17..25).
+        // Arming RX over that window leaves the receiver deaf for the whole
+        // listen, so wait it out (bounded by the count and a wall clock).
+        let drain = clock.now_us().wrapping_add(2_000);
+        loop {
+            let code = (unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } >> 16) & 0x3f;
+            if !(17..=25).contains(&code) {
+                break;
+            }
+            if unsafe { regs::read(LLE_BASE, LLE_COUNT) } == 0 {
+                break;
+            }
+            if clock.now_us().wrapping_sub(drain) as i32 >= 0 {
+                break;
+            }
+        }
         let _ = (self.phy_tx, hw_window);
         Ok(())
     }
 
-    /// Free-running RX arm for the post-TX state (vendor `ble_ll_hw_api_rx`).
+    /// RX arm for the post-TX state (vendor `ble_ll_hw_api_rx`).
     ///
     /// The lines are already masked by [`Self::tx_window`]. Only a still-busy
     /// engine is force-stopped, and that wait ends when the LLE acknowledges
     /// `FORCE_STOP` — not when `CMD` busy bits clear, which trail the TX count
-    /// window. No countdown: the caller owns the timeout.
-    unsafe fn finish_chained_rx(&mut self, rxbuf: &mut [u8]) -> Result<()> {
-        // `CMD=1` is dropped while the TX command is still engaged, so the
-        // stop handshake is required; wait only for `FORCE_STOP` to clear —
-        // the busy bits trail the count window and would cost the T_IFS.
+    /// window. `window_half_us` arms a counted listen; `None` keeps the
+    /// free-running form, where the leftover TX-kick count is the only window.
+    unsafe fn finish_chained_rx(
+        &mut self,
+        rxbuf: &mut [u8],
+        window_half_us: Option<u32>,
+    ) -> Result<()> {
+        // Vendor `ble_ll_hw_api_rx`: drop the direction bits, request the stop
+        // and continue after a handful of cycles; it never waits for the
+        // acknowledgement. The queued `CMD=1` below takes over once the
+        // hardware releases the TX command.
         unsafe {
-            if regs::read(LLE_BASE, lle::CMD) & lle_cmd::BUSY_MASK != 0 {
+            let cmd = regs::read(LLE_BASE, lle::CMD);
+            if cmd & lle_cmd::BUSY_MASK != 0 {
                 regs::rmw(LLE_BASE, lle::MODE, lle_mode::DIR_MASK, 0);
                 regs::rmw(LLE_BASE, lle::CMD, 0, lle_cmd::FORCE_STOP);
-                for _ in 0..10_000 {
-                    if regs::read(LLE_BASE, lle::CMD) & lle_cmd::FORCE_STOP == 0 {
-                        break;
-                    }
+                for _ in 0..4 {
+                    core::hint::spin_loop();
                 }
             }
             Self::clear_lle_irq(0xffff);
-            regs::write(BB_BASE, bb::IRQSTAT, !(BB_PAYLOAD_EVENT | BB_CRC_ERR));
+            regs::write(BB_BASE, bb::IRQSTAT, !BB_STALE_EVENTS);
             regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0x2);
             regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
+            if window_half_us.is_some() {
+                // Same RX PHY setup `rx_basic` applies, plus the AA/CRC the
+                // vendor writes from its arm arguments.
+                regs::rmw(RFEND_BASE, rfend::FECTRL, 0, 0x2_0000);
+                regs::rmw(BB_BASE, bb::RXCFG18, 0xf900_0000, 0x2000_0000);
+                regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
+                regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
+                regs::write(LLE_BASE, lle::CRC_AA_CFG, 0x1f);
+                regs::write(BB_BASE, bb::ACCESSADDR, self.access_address);
+                regs::write(BB_BASE, bb::CRCINIT, self.crc_init & 0x00ff_ffff);
+            }
         }
         let rx_ptr = rxbuf.as_mut_ptr();
         self.rx_buf = rx_ptr;
         self.rx_buf_len = rxbuf.len();
-        self.rx_reloaded = true;
+        self.rx_reloaded = window_half_us.is_none();
         isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
         isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
-        isr::RELOADED.store(true, core::sync::atomic::Ordering::Release);
+        isr::RELOADED.store(
+            window_half_us.is_none(),
+            core::sync::atomic::Ordering::Release,
+        );
         isr::DONE.store(false, core::sync::atomic::Ordering::Release);
         isr::TIMEOUT.store(false, core::sync::atomic::Ordering::Release);
-        isr::FREE_RUN.store(true, core::sync::atomic::Ordering::Release);
+        isr::FREE_RUN.store(
+            window_half_us.is_none(),
+            core::sync::atomic::Ordering::Release,
+        );
         isr::armed_store(true);
         unsafe {
             regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
             // Vendor `ble_ll_hw_api_rx` order: CMD=1 then MODE=0x59.
             regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
             regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+            // Same guarded countdown `rx_basic` uses; without it the listen
+            // ends with the leftover TX-kick window (200 us).
+            if let Some(window) = window_half_us {
+                regs::write(LLE_BASE, lle::GUARD, 0x0000_8303);
+                regs::write(LLE_BASE, LLE_COUNT, window.max(1));
+                regs::write(LLE_BASE, lle::GUARD, 0x0000_c303);
+            }
         }
         if isr::INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
             isr::MODE.store(isr::RX, core::sync::atomic::Ordering::Release);
@@ -1603,7 +1686,7 @@ impl Radio for Ch573Radio {
         // Drop per-frame BB bits too; a CRC error left by a window that ended
         // without RX_DONE would otherwise mark the next frame bad. Ones leave
         // the other bits alone (vendor `~mask` style).
-        unsafe { regs::write(BB_BASE, bb::IRQSTAT, !(BB_PAYLOAD_EVENT | BB_CRC_ERR)) };
+        unsafe { regs::write(BB_BASE, bb::IRQSTAT, !BB_STALE_EVENTS) };
         self.program_channel(self.channel);
         self.apply_aa_crc_regs();
 
@@ -1630,6 +1713,10 @@ impl Radio for Ch573Radio {
             isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
             isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
             isr::RELOADED.store(false, core::sync::atomic::Ordering::Release);
+            // This is a counted window: a previous `tx_then_listen` left the
+            // free-running flag set, which would disable the countdown and the
+            // payload-event reload for this window.
+            isr::FREE_RUN.store(false, core::sync::atomic::Ordering::Release);
             // Keep RSSI/CRC_OK until the next `Done` so the trait accessors
             // report the last completed packet; `DONE` alone gates results.
             // A late Done from the previous window must not leak into this one.
