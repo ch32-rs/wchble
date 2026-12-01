@@ -43,3 +43,12 @@ to `ch573` from the chip name. Never flash the CH573 with the CH585 probe.
 `tools/read_stats.py` resolves the `STATS` symbol from the ELF, so a stale
 build cannot be read by mistake. Key fields: `req_accepted`, `rsp_sent`,
 `crc_ok/crc_err`, `bad_length`, `ch_req_mask`, `last_margin_us`.
+
+## Non-claims
+
+- The `SCAN_RSP` air start is ~198 us after the request ends, **not** the
+  150 us T_IFS. A peer tolerating it is not protocol conformance.
+- The 114 us constant is a software offset from the polled `RX_DONE`, not a
+  measured air interval.
+- One advertisement per channel window with a 5 ms rest is a bring-up
+  schedule, not the specification's scan-window/scan-interval behavior.
