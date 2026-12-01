@@ -22,7 +22,9 @@ addressed to this device.
   the ADV and the effective RX start must beat it.
 - Response: software deadline `Done + 114 us`, `tx_basic`. Measured on an
   independent receiver: the `SCAN_RSP` starts ~198 us after the request ends
-  (T_IFS is 150 us), RSSI ~-45 dBm.
+  (T_IFS is 150 us), RSSI ~-45 dBm. The ~48 us overrun is the TX pre-arm
+  count on top of the software deadline; this is a bring-up exchange, not a
+  conformant T_IFS responder.
 
 ## Build / flash
 

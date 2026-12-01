@@ -22,11 +22,13 @@ generic scanner (it will then request every scannable advertisement).
   then `rx_poll` until `Done`/`Timeout`; `shut` and a 5 ms rest after every
   path, otherwise the next window is deaf.
 - `SCAN_REQ`: software deadline `Done + 114 us`, then
-  `tx_then_listen_counted`. The same
-  starting point as the CH585 scanner and the CH573 responder; the air start
-  lands later than the deadline (measured ~198 us after the advertisement
-  ends on the responder side), so the peer must still be listening — it is,
-  for 500 us after its advertisement.
+  `tx_then_listen_counted`. The deadline is a software offset from the
+  polled `RX_DONE`, not a T_IFS: the air start lands later. The CH585
+  scanner schedules from the same offset and was captured sending
+  `SCAN_REQ` 150-152 us after the advertisement ends (see
+  `../ch573-scannable/README.md`); this board's own air start is not
+  captured yet. The peer listens for 500 us after its advertisement, so
+  the exchange still completes.
 - Response: `tx_then_listen_counted(.., 4_000)` stops the TX engine at its
   bit9 (air end), arms a counted 2 ms listen (`CMD=1`, `MODE=0x59`, guarded
   `COUNT`), and returns; `rx_poll` ends on the count, with a 3 ms host bound.
@@ -87,6 +89,9 @@ CH573 scanner `b24c87d0…` against `ch585-scannable` `7e37dd94…`, peer starte
 
 - `sent` is a TX completion, not air evidence by itself; acceptance needs the
   response classification above.
-- The software deadline is not the 150 us air T_IFS. The request leaves late
-  by design; air timing is only established with a capture or the peer's
-  side.
+- The 114 us constant is a software offset from the polled `RX_DONE`, not a
+  measured air T_IFS. This example's `SCAN_REQ` air start has not been
+  captured; no T_IFS conformance is claimed.
+- Not a scan-window/scan-interval implementation: one advertisement per
+  15 ms window and a 5 ms rest is a bring-up schedule, not the scanning
+  behavior of the specification.
