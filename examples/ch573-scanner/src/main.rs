@@ -29,11 +29,11 @@ const WINDOW_US: u32 = 15_000;
 const WATCHDOG_US: u32 = WINDOW_US + 5_000;
 /// Engine settle after `shut()` before a buffer is reused.
 const STOP_DELAY_US: u32 = 5_000;
-/// Software deadline from the polled RX `Done` to the `SCAN_REQ`. Same starting
-/// point as the CH585 scanner and the CH573 responder; the air start lands
-/// later than this deadline, which is why the request still needs an open
-/// peer window rather than an exact T_IFS.
-const SCAN_REQ_OFFSET_US: u32 = 114;
+/// Software deadline from the polled RX `Done` to the `SCAN_REQ`. With no
+/// advertising pre-arm the air starts at the deadline plus the TX ramp; the
+/// peer's 500 us listen window still provides margin, so the request does not
+/// need an exact T_IFS.
+const SCAN_REQ_OFFSET_US: u32 = 108;
 /// Post-request listen: counted window chained onto the TX air end.
 const RSP_WINDOW_HALF_US: u32 = 4_000;
 const RSP_WINDOW_US: u32 = 2_000;

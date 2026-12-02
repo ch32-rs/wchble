@@ -21,14 +21,15 @@ generic scanner (it will then request every scannable advertisement).
 - Passive window: `rx_basic(30_000)` (15 ms counted window) on one channel,
   then `rx_poll` until `Done`/`Timeout`; `shut` and a 5 ms rest after every
   path, otherwise the next window is deaf.
-- `SCAN_REQ`: software deadline `Done + 114 us`, then
+- `SCAN_REQ`: software deadline `Done + 108 us`, then
   `tx_then_listen_counted`. The deadline is a software offset from the
-  polled `RX_DONE`, not a T_IFS: the air start lands later. The CH585
-  scanner schedules from the same offset and was captured sending
-  `SCAN_REQ` 150-152 us after the advertisement ends (see
-  `../ch573-scannable/README.md`); this board's own air start is not
-  captured yet. The peer listens for 500 us after its advertisement, so
-  the exchange still completes.
+  polled `RX_DONE`, not a T_IFS. With no advertising pre-arm on the
+  scheduled path, the air start lands at the deadline plus the TX ramp.
+  An nRF sniffer following the CH585 peer captured this board's requests
+  (ScanA `31:00:00:ee:ff:c1`): 145 of 161 sent were paired, with
+  `ADV_SCAN_IND` end -> `SCAN_REQ` start 146–155 us (median 151). The peer
+  listens for 500 us after its advertisement, so the exchange still
+  completes.
 - Response: `tx_then_listen_counted(.., 4_000)` stops the TX engine at its
   bit9 (air end), arms a counted 2 ms listen (`CMD=1`, `MODE=0x59`, guarded
   `COUNT`), and returns; `rx_poll` ends on the count, with a 3 ms host bound.
@@ -68,10 +69,25 @@ Key fields: `windows`, `parsed`, `pdu_adv_scan_ind`, `adv_a_target`,
 `rsp_name_match`, `rsp_watchdog`, `last_tx_entry_us`, `last_margin_us`,
 `last_arm_us`, `last_rsp_latency_us`, `ch_adv_mask`, `ch_rsp_mask`.
 
+## Acceptance (2026-12-02)
+
+CH573 scanner `a58709c8…` (offset 108) against `ch585-scannable`
+`7e37dd94…`, both images flashed with verify. Counters after the 30 s run
+parked: `adv_a_target`/`attempts`/`sent` 161, `late` 0, `req_err` 0,
+`rsp_accepted`/`rsp_name_match` 105, `rsp_crc_ok` 105, `rsp_watchdog` 0,
+`ch_adv_mask` = `ch_rsp_mask` = 7, `last_arm_us`/`max_arm_us` 14.
+`rsp_timeouts` 55 are windows after the peer's 8 s run ended.
+
+On air (nRF sniffer following the CH585 peer): 145 requests from this
+board's ScanA were paired, `ADV_SCAN_IND` end -> `SCAN_REQ` start 146–155 us
+(median 151, n=145); the peer's `SCAN_RSP` followed 146–154 us after the
+request end (median 150, n=144).
+
 ## Acceptance (2026-12-01)
 
 CH573 scanner `b24c87d0…` against `ch585-scannable` `7e37dd94…`, peer started
-3 s into the 30 s run, both images flashed with verify.
+3 s into the 30 s run, both images flashed with verify. This was the
+offset-114 run; its request air start was not captured.
 
 - Run A (clean): `adv_a_target`/`sent` 154, `late` 0, `rsp_accepted` 106,
   `rsp_name_match` 106. Every accepted frame is a `SCAN_RSP` from the
@@ -88,10 +104,10 @@ CH573 scanner `b24c87d0…` against `ch585-scannable` `7e37dd94…`, peer starte
 ## Non-claims
 
 - `sent` is a TX completion, not air evidence by itself; acceptance needs the
-  response classification above.
-- The 114 us constant is a software offset from the polled `RX_DONE`, not a
-  measured air T_IFS. This example's `SCAN_REQ` air start has not been
-  captured; no T_IFS conformance is claimed.
+  on-air capture above.
+- The 108 us constant is a software offset from the polled `RX_DONE`, not a
+  measured air T_IFS. The captured 146–155 us distribution is the evidence;
+  it includes sniffer timestamp granularity and ambient timing.
 - Not a scan-window/scan-interval implementation: one advertisement per
   15 ms window and a 5 ms rest is a bring-up schedule, not the scanning
   behavior of the specification.
