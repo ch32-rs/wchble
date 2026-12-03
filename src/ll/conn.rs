@@ -575,6 +575,7 @@ impl PeripheralConnection {
     pub fn channel(&self) -> u8 {
         self.channel
     }
+
     pub fn channel_selection_algorithm(&self) -> ChannelSelectionAlgorithm {
         self.csa.algorithm()
     }

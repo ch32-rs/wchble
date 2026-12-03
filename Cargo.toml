@@ -61,6 +61,8 @@ default = []
 ch32v208 = []
 ch572 = []
 ch573 = []
+# Test-only CH573 first-RX-window register timestamps.
+ch573-window-diag = ["ch573"]
 ch583 = ["dep:critical-section"]
 ch585 = []
 ch592 = []

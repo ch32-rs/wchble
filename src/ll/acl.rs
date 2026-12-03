@@ -90,7 +90,10 @@ pub struct RxOutcome {
 pub struct LinkSequence {
     expected_rx_sn: bool,
     tx_sn: bool,
-    outstanding: Option<DataPdu>,
+    // Reuse the PDU storage across acknowledgements. Clearing a maximum-size
+    // frame for every empty reply consumes a substantial part of the IFS.
+    outstanding: DataPdu,
+    outstanding_valid: bool,
     transmitted: bool,
     tx_max_payload: u16,
     rx_max_payload: u16,
@@ -108,7 +111,10 @@ impl LinkSequence {
         Self {
             expected_rx_sn: false,
             tx_sn: false,
-            outstanding: None,
+            outstanding: DataPdu {
+                bytes: [0; MAX_LEGACY_PAYLOAD + 2],
+            },
+            outstanding_valid: false,
             transmitted: false,
             tx_max_payload: LL_LEGACY_PAYLOAD,
             rx_max_payload: LL_DEFAULT_RX_PAYLOAD,
@@ -144,17 +150,23 @@ impl LinkSequence {
         self.tx_sn
     }
     pub fn has_outstanding(&self) -> bool {
-        self.outstanding.is_some()
+        self.outstanding_valid
     }
 
     pub fn queue(&mut self, llid: u8, payload: &[u8]) -> Result<(), TxError> {
-        if self.outstanding.is_some() {
+        if self.outstanding_valid {
             return Err(TxError::Busy);
         }
         if payload.len() > usize::from(self.tx_max_payload) {
             return Err(TxError::Length);
         }
-        self.outstanding = Some(DataPdu::new(llid, payload)?);
+        if !(1..=3).contains(&llid) || (llid != 1 && payload.is_empty()) {
+            return Err(TxError::Llid);
+        }
+        self.outstanding.bytes[0] = llid;
+        self.outstanding.bytes[1] = payload.len() as u8;
+        self.outstanding.bytes[2..payload.len() + 2].copy_from_slice(payload);
+        self.outstanding_valid = true;
         self.transmitted = false;
         Ok(())
     }
@@ -164,18 +176,46 @@ impl LinkSequence {
     /// this marks it as sent. The SN and payload survive all retries; NESN is
     /// refreshed to acknowledge the newest accepted peer packet.
     pub fn tx_pdu(&mut self) -> DataPdu {
-        let pdu = self.outstanding.get_or_insert(DataPdu {
-            bytes: [0; MAX_LEGACY_PAYLOAD + 2],
-        });
-        if pdu.bytes[0] & 3 == 0 {
-            pdu.bytes[0] = 1;
+        if !self.outstanding_valid {
+            self.outstanding.bytes[0] = 1;
+            self.outstanding.bytes[1] = 0;
+            self.outstanding_valid = true;
         }
+        let pdu = &mut self.outstanding;
         pdu.bytes[0] = (pdu.bytes[0] & 3)
             | (u8::from(self.expected_rx_sn) << 2)
             | (u8::from(self.tx_sn) << 3)
             | (u8::from(self.more_data) << 4);
         self.transmitted = true;
-        *pdu
+        // Preserve the value-returning API's zeroed unused bytes even when
+        // the retained backing store previously held a longer packet.
+        let mut result = DataPdu {
+            bytes: [0; MAX_LEGACY_PAYLOAD + 2],
+        };
+        let len = usize::from(pdu.bytes[1]) + 2;
+        result.bytes[..len].copy_from_slice(&pdu.bytes[..len]);
+        result
+    }
+
+    /// Prepare the outstanding PDU directly in the radio buffer.
+    /// Only the on-air bytes are copied, including for empty retransmissions.
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
+        if !self.outstanding_valid {
+            self.outstanding.bytes[0] = 1;
+            self.outstanding.bytes[1] = 0;
+            self.outstanding_valid = true;
+        }
+        let pdu = &mut self.outstanding;
+        pdu.bytes[0] = (pdu.bytes[0] & 3)
+            | (u8::from(self.expected_rx_sn) << 2)
+            | (u8::from(self.tx_sn) << 3)
+            | (u8::from(self.more_data) << 4);
+        self.transmitted = true;
+        let frame = pdu.as_bytes();
+        out[..frame.len()].copy_from_slice(frame);
+        frame.len()
     }
 
     /// Process only a fully received PDU whose declared length matches
@@ -200,9 +240,9 @@ impl LinkSequence {
             };
         }
         let peer_nesn = header & 4 != 0;
-        let tx_acked = self.outstanding.is_some() && self.transmitted && peer_nesn != self.tx_sn;
+        let tx_acked = self.outstanding_valid && self.transmitted && peer_nesn != self.tx_sn;
         if tx_acked {
-            self.outstanding = None;
+            self.outstanding_valid = false;
             self.transmitted = false;
             self.tx_sn = !self.tx_sn;
         }
@@ -220,6 +260,34 @@ impl LinkSequence {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_tx_preserves_empty_retransmission_and_payload() {
+        let mut link = super::LinkSequence::new();
+        let mut out = [0u8; super::MAX_LEGACY_PAYLOAD + 2];
+        let len = link.write_tx_pdu(&mut out);
+        assert_eq!(&out[..len], &[1, 0]);
+        assert_eq!(link.write_tx_pdu(&mut out), len);
+        assert_eq!(&out[..len], &[1, 0]);
+        let _ = link.on_rx(0x05, &[], true, true);
+        link.queue(2, &[0xaa, 0xbb]).unwrap();
+        let len = link.write_tx_pdu(&mut out);
+        assert_eq!(&out[2..len], &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn acknowledged_payload_is_not_reused_by_empty_packet() {
+        let mut link = super::LinkSequence::new();
+        let mut out = [0u8; super::MAX_LEGACY_PAYLOAD + 2];
+        link.queue(2, &[0xaa, 0xbb, 0xcc]).unwrap();
+        assert_eq!(link.write_tx_pdu(&mut out), 5);
+        assert!(link.on_rx(0x05, &[], true, true).tx_acked);
+        let len = link.write_tx_pdu(&mut out);
+        assert_eq!(len, 2);
+        assert_eq!(out[0] & 3, 1);
+        assert_eq!(out[1], 0);
+        let value = link.tx_pdu();
+        assert_eq!(value.bytes[2], 0);
+    }
     use super::*;
 
     #[test]

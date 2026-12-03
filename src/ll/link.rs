@@ -13,7 +13,7 @@ use crate::crypto::engine::AesEngine;
 use crate::crypto::BLE_MIC_LEN;
 use crate::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxTag};
 use crate::hci::runner::LtkReply;
-use crate::ll::acl::{DataPdu, LinkSequence, RxStatus};
+use crate::ll::acl::{LinkSequence, RxStatus};
 use crate::ll::conn::{ChannelSelectionAlgorithm, ConnError, ConnectParams, PeripheralConnection};
 use crate::ll::ctrl::{
     termination_reason, ControlAction, ControlPdu, ControlState, EncReq, LocalVersion,
@@ -497,7 +497,7 @@ pub struct Session<E: AesEngine> {
     conn: PeripheralConnection,
     link: LinkSequence,
     control: ControlState,
-    pending_control: Option<DataPdu>,
+    pending_control: Option<ControlPdu>,
     /// Same-event reply captured from `LinkHost::acl_reply`.
     pending_acl_reply: Option<AclReply>,
     acl_tag: Option<TxTag>,
@@ -897,7 +897,7 @@ pub fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     end: u32,
 ) -> TxResult {
     host.stat_put(STAT_TX_PRE_LATENCY, clock.now_us().wrapping_sub(end));
-    // Preserve the P3 command deadline; it is not calibrated air IFS.
+    // The command deadline is platform-specific and must be calibrated on air.
     // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
     // the engine on a failed send; `frame` only has to live for the call.
     let result = unsafe { radio.tx_basic(clock, frame, 0, Some(end.wrapping_add(120))) };
@@ -1083,16 +1083,14 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             let retry = s.link.has_outstanding();
             s.link
                 .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
-            let pdu = s.link.tx_pdu();
-            let frame = pdu.as_bytes();
-            tx.0[..frame.len()].copy_from_slice(frame);
-            let sent = match transmit(radio, clock, host, &tx.0[..frame.len()], packet.end) {
+            let frame_len = s.link.write_tx_pdu(&mut tx.0);
+            let sent = match transmit(radio, clock, host, &tx.0[..frame_len], packet.end) {
                 TxResult::Sent => true,
                 TxResult::NotSent => false,
                 TxResult::Stopped => return EventEnd::Stopped,
             };
             if sent {
-                note_tx_pdu(s, frame.len() - 2);
+                note_tx_pdu(s, frame_len - 2);
             }
             if retry {
                 host.stat_inc(STAT_RETRANSMIT);
@@ -1260,8 +1258,7 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
                                                 if pdu.as_bytes().first() == Some(&0x15) {
                                                     s.length_rsp_tx += 1;
                                                 }
-                                                s.pending_control =
-                                                    Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+                                                s.pending_control = Some(pdu);
                                             }
                                             ControlAction::Terminate(reason) => {
                                                 // A closing link must not send
@@ -1362,7 +1359,7 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             } else if s.enc_rsp_queued {
                 // The prebuilt LL_ENC_RSP owns this event.
                 let pdu = s.pending_control.take().unwrap();
-                s.link.queue(3, pdu.payload()).unwrap();
+                s.link.queue(3, pdu.as_bytes()).unwrap();
                 s.enc_rsp_queued = false;
                 s.enc_rsp_sent = true;
                 if let Some(reason) = s.terminate_after_control.take() {
@@ -1392,7 +1389,7 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             } else if let Some(pdu) = s.pending_control.take() {
                 // Ordinary control replies wait for the encryption procedure
                 // to finish; only Empty/TERMINATE PDUs may share that window.
-                s.link.queue(3, pdu.payload()).unwrap();
+                s.link.queue(3, pdu.as_bytes()).unwrap();
                 if let Some(reason) = s.terminate_after_control.take() {
                     s.terminating = Some(reason);
                 }
@@ -1410,16 +1407,14 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
         // open instead of closing it after a single exchange.
         s.link
             .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
-        let pdu = s.link.tx_pdu();
-        let frame = pdu.as_bytes();
-        tx.0[..frame.len()].copy_from_slice(frame);
-        let sent = match transmit(radio, clock, host, &tx.0[..frame.len()], packet.end) {
+        let frame_len = s.link.write_tx_pdu(&mut tx.0);
+        let sent = match transmit(radio, clock, host, &tx.0[..frame_len], packet.end) {
             TxResult::Sent => true,
             TxResult::NotSent => false,
             TxResult::Stopped => return EventEnd::Stopped,
         };
         if sent {
-            note_tx_pdu(s, frame.len() - 2);
+            note_tx_pdu(s, frame_len - 2);
         }
         host.stat_put(STAT_SEQUENCE_US, sequence_us);
         host.stat_put(STAT_HANDLED_US, handled_us);
@@ -1434,7 +1429,7 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             header,
             payload.len() as u8,
             packet.end,
-            u32::from(pdu.header()),
+            u32::from(tx.0[0]),
         );
         if first_exchange {
             host.trace(
@@ -1627,8 +1622,7 @@ pub fn service_encryption<E: AesEngine, H: LinkHost<Aes = E>>(
             s.start.abort();
             s.enc_rsp_at = 0;
             s.enc_rsp_queued = false;
-            s.pending_control =
-                Some(DataPdu::new(3, ControlPdu::reject_ind(0x06).as_bytes()).expect("fits"));
+            s.pending_control = Some(ControlPdu::reject_ind(0x06));
             // End the link only once this PDU is queued and acknowledged.
             s.terminate_after_control = Some(0x06);
             return None;
@@ -1676,7 +1670,7 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
                     if pdu.as_bytes().first() == Some(&0x15) {
                         s.length_rsp_tx += 1;
                     }
-                    s.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+                    s.pending_control = Some(pdu);
                 }
                 ControlAction::Terminate(reason) => return Some(reason),
                 ControlAction::None => {}
@@ -1708,19 +1702,19 @@ pub fn service_dle<E: AesEngine, H: LinkHost<Aes = E>>(
     if let Some((octets, time)) = requested {
         s.control.data_length.set_local_tx(octets, time);
         let pdu = s.control.length_request();
-        s.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+        s.pending_control = Some(pdu);
         s.length_req_tx += 1;
         return None;
     }
     if !s.control.data_length.requested() {
         if let Some(pdu) = s.control.request_length_if_supported() {
-            s.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+            s.pending_control = Some(pdu);
             s.length_req_tx += 1;
             return None;
         }
         if host.allows_feature_request() {
             if let Some(pdu) = s.control.feature_request(true) {
-                s.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+                s.pending_control = Some(pdu);
             }
         }
     }
@@ -1757,7 +1751,7 @@ pub fn service_phy<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     let (tx, rx) = host.take_phy_request()?;
     if let Some(pdu) = s.control.start_phy_request(tx, rx) {
-        s.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+        s.pending_control = Some(pdu);
     }
     None
 }
@@ -1783,7 +1777,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         let prepared = if let Some(reason) = s.terminate_requested.take() {
             Some((enc.encrypt(3, &[2, reason], &mut out), Some(reason)))
         } else if let Some(pdu) = s.pending_control.take() {
-            Some((enc.encrypt(3, pdu.payload(), &mut out), None))
+            Some((enc.encrypt(3, pdu.as_bytes(), &mut out), None))
         } else {
             None
         };
@@ -1948,7 +1942,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             if pdu.as_bytes().first() == Some(&0x15) {
                                 s.length_rsp_tx += 1;
                             }
-                            s.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).unwrap());
+                            s.pending_control = Some(pdu);
                         }
                         ControlAction::Terminate(reason) => {
                             s.request_terminate(host, reason, rx.end)
@@ -2124,7 +2118,7 @@ pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
         && reached(clock.now_us(), s.enc_rsp_at)
     {
         s.enc_rsp_at = 0;
-        s.pending_control = Some(DataPdu::new(3, &s.enc_rsp_payload).unwrap());
+        s.pending_control = Some(ControlPdu::new(&s.enc_rsp_payload));
         s.enc_rsp_queued = true;
         host.sec_inc(SEC_ENC_RSP);
     }

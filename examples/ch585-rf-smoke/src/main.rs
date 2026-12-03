@@ -60,6 +60,30 @@ const BB_CRC_ERR: u32 = 0x20;
 static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RX_LISTEN: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 
+/// Cross-chip RX sweep (`rx-sweep`): per AA slot — windows armed, packets
+/// synced, CRC-good packets, bitmask of the TX slots seen in the payload tag.
+#[cfg(feature = "rx-sweep")]
+#[no_mangle]
+pub static mut RS_WINS: [u32; 6] = [0; 6];
+#[cfg(feature = "rx-sweep")]
+#[no_mangle]
+pub static mut RS_ANY: [u32; 6] = [0; 6];
+#[cfg(feature = "rx-sweep")]
+#[no_mangle]
+pub static mut RS_OK: [u32; 6] = [0; 6];
+#[cfg(feature = "rx-sweep")]
+#[no_mangle]
+pub static mut RS_SRC: [u32; 6] = [0; 6];
+#[cfg(feature = "rx-sweep")]
+const RS_AAS: [(u32, u32); 6] = [
+    (0x8e89_bed6, 0x55_5555), // adv AA, adv CRC init
+    (0x8e89_bed6, 0x5a_1b2c), // adv AA, data CRC init
+    (0x8a3f_1c2d, 0x55_5555), // data AA, adv CRC init
+    (0x8a3f_1c2d, 0x5a_1b2c), // data AA, data CRC init
+    (0x7176_4129, 0x55_5555), // vendor RF_PHY AA, adv CRC init
+    (0x7176_4129, 0x5a_1b2c), // vendor RF_PHY AA, data CRC init
+];
+
 /// RAM console for `wlink dump`.
 ///
 /// Layout: little-endian `u32` byte count at `[0..4]`, UTF-8 text after it.
@@ -672,6 +696,179 @@ fn tx_power_code() -> u8 {
     }
 }
 
+/// Deterministic Central for the CH573 P4 bring-up: sync on the CH573 ADV,
+/// send a CONNECT_IND inside its chained listen window, then one
+/// LL_VERSION_IND per connection event on a fixed CSA #1 schedule.
+///
+/// `FC` is a RAM counter array (`probe-rs read --chip CH585 b32 FC 16`):
+/// 0 syncs, 1 CIs, 2 data PDUs, 3 TX errors, 4 responses, 5 last RX len,
+/// 6 last RX header, 7 last RX CRC bad, 8 last event index.
+#[cfg(any(feature = "fake-central", feature = "fake-data-ch37"))]
+#[no_mangle]
+static mut FC: [u32; 16] = [0; 16];
+
+/// AA candidates for the CH573 data-RX sweep (adv control, FC, preamble
+/// polarity variants, vendor RF-test AAs). LSB of each AA sets the on-air
+/// preamble polarity.
+#[cfg(feature = "fake-data-alt")]
+#[no_mangle]
+// Held for `ALT_BURST` frames each, so an RX that cycles the list per window
+// is guaranteed many aligned windows per AA. One CRC init isolates the AA.
+static AA_SWEEP: [(u32, u32); 6] = [
+    (0x8e89_bed6, 0x55_5555), // adv AA control
+    (0x7176_4129, 0x55_5555), // vendor RF_PHY AA control
+    (0x8a3f_1c2d, 0x55_5555), // FC
+    (0x8e89_bed7, 0x55_5555), // ADV+1
+    (0x1726_7162, 0x55_5555), // LWNS example AA
+    (0x2bb0_a107, 0x55_5555), // Android-chosen AA (s2-run34)
+];
+#[cfg(feature = "fake-data-alt")]
+const ALT_BURST: u32 = 500;
+#[cfg(feature = "fake-data-alt")]
+#[no_mangle]
+static mut TX_SENT: [u32; 6] = [0; 6];
+#[cfg(feature = "fake-data-alt")]
+#[no_mangle]
+static mut TX_ERR: [u32; 6] = [0; 6];
+
+/// CONNECT_IND peer identity and link parameters this fake Central offer.
+#[cfg(any(feature = "fake-central", feature = "fake-data-ch37"))]
+const FC_AA: u32 = 0x8a3f_1c2d;
+#[cfg(any(feature = "fake-central", feature = "fake-data-ch37"))]
+const FC_CRC_INIT: u32 = 0x00_5a_1b_2c;
+#[cfg(feature = "fake-central")]
+const FC_MAP: [u8; 5] = [0x84, 0x10, 0x02, 0x00, 0x00]; // {2, 7, 12, 17}
+#[cfg(feature = "fake-central")]
+const FC_HOP: u8 = 5;
+#[cfg(feature = "fake-central")]
+const FC_INTERVAL: u16 = 24;
+
+/// CSA #1, seed 0 (the CONNECT_IND goes out on channel 37).
+#[cfg(feature = "fake-central")]
+fn fc_channel(event: u32) -> u8 {
+    const USED: [u8; 4] = [2, 7, 12, 17];
+    let unmapped = ((event + 1) * u32::from(FC_HOP)) % 37;
+    if USED.contains(&(unmapped as u8)) {
+        unmapped as u8
+    } else {
+        USED[(unmapped % 4) as usize]
+    }
+}
+
+#[cfg(feature = "fake-central")]
+fn fc_build_ci(out: &mut [u8; 36]) {
+    out[0] = 0x85; // CONNECT_IND, ChSel=0 (CSA#1), TxAdd=0, RxAdd=1
+    out[1] = 34;
+    out[2..8].copy_from_slice(&[0x66, 0x55, 0x44, 0x33, 0x22, 0x11]); // InitA
+    out[8..14].copy_from_slice(&[0x73, 0x00, 0x00, 0xee, 0xff, 0xc1]); // AdvA
+    out[14..18].copy_from_slice(&FC_AA.to_le_bytes());
+    out[18..21].copy_from_slice(&FC_CRC_INIT.to_le_bytes()[..3]);
+    out[21] = 2; // WinSize 2.5 ms
+    out[22..24].copy_from_slice(&4u16.to_le_bytes()); // WinOffset 5 ms
+    out[24..26].copy_from_slice(&FC_INTERVAL.to_le_bytes());
+    out[26..28].copy_from_slice(&0u16.to_le_bytes()); // latency
+    out[28..30].copy_from_slice(&72u16.to_le_bytes()); // 720 ms
+    out[30..35].copy_from_slice(&FC_MAP);
+    out[35] = FC_HOP; // SCA 0
+}
+
+/// Poll one RX window to completion. Returns the CRC-ok flag on a packet.
+#[cfg(feature = "fake-central")]
+fn fc_rx(radio: &mut Ch585Radio, clock: &UsClock, buf: &mut [u8], ch: u8, window_half_us: u32) -> Option<bool> {
+    if radio.set_channel(ch).is_err() {
+        return None;
+    }
+    unsafe { regs::write(BB_BASE, bb::IRQSTAT, BB_CRC_ERR) };
+    if unsafe { radio.rx_basic(clock, buf, window_half_us) }.is_err() {
+        return None;
+    }
+    let started = clock.now_us();
+    let mut hit = None;
+    loop {
+        let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+        if st & RX_DONE != 0 {
+            let crc_ok = mmio(BB_BASE, bb::IRQSTAT) & BB_CRC_ERR == 0;
+            unsafe { regs::write(LLE_BASE, lle::IRQSTAT, RX_DONE) };
+            hit = Some(crc_ok);
+            break;
+        }
+        if st & ARM_CLEAR != 0 || mmio(LLE_BASE, lle::WINDOW) == 0 {
+            unsafe { regs::write(LLE_BASE, lle::IRQSTAT, ARM_CLEAR) };
+            break;
+        }
+        if clock.now_us().wrapping_sub(started) > 5_000 {
+            break;
+        }
+    }
+    radio.shut();
+    hit
+}
+
+#[cfg(feature = "fake-central")]
+fn fake_central(radio: &mut Ch585Radio, clock: &UsClock, rxbuf: &mut [u8], out: &mut Log) -> ! {
+    let mut ci = [0u8; 36];
+    fc_build_ci(&mut ci);
+    // LL_VERSION_IND: LLID 3, NESN 1, SN 0; version 5.4, WCH, subversion 0.
+    let data = [0x07u8, 0x06, 0x0c, 0x09, 0x00, 0x00, 0x00, 0x00];
+    let _ = writeln!(out, "fake central up aa={:08x} hop={}", FC_AA, FC_HOP);
+    loop {
+        // 1. Sync on the CH573 ADV_IND (channel 37, random AdvA 73 00 00 ee ff c1).
+        radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+        radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+        if fc_rx(radio, clock, rxbuf, 37, 8_000).is_none() {
+            continue;
+        }
+        // ADV_IND: [hdr][len][AdvA 6][AD data].
+        if rxbuf[0] & 0x0f != 0 || rxbuf[2..8] != [0x73, 0x00, 0x00, 0xee, 0xff, 0xc1] {
+            continue;
+        }
+        unsafe { FC[0] += 1 };
+        // 2. CONNECT_IND inside the CH573 chained listen window.
+        radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+        let _ = radio.set_channel(37);
+        let ci_rc = unsafe { radio.tx_basic(clock, &ci, 0, None) };
+        let ci_end = clock.now_us();
+        if ci_rc.is_err() {
+            unsafe { FC[3] += 1 };
+            continue;
+        }
+        unsafe { FC[1] += 1 };
+        // 3. One LL_VERSION_IND per connection event at the CSA #1 anchor.
+        radio.set_aa_crc(FC_AA, FC_CRC_INIT);
+        let first_anchor = ci_end
+            .wrapping_add(1_250)
+            .wrapping_add(4 * 1_250);
+        for k in 0..8u32 {
+            let anchor = first_anchor.wrapping_add(k * 30_000);
+            let ch = fc_channel(k);
+            if radio.set_channel(ch).is_err() {
+                unsafe { FC[3] += 1 };
+                continue;
+            }
+            // `tx_basic` programs the channel/AA and then waits for the
+            // absolute start, so pass the anchor without waiting here: an
+            // external spin leaves the prepare past its 10 us late limit.
+            if unsafe { radio.tx_basic(clock, &data, 0, Some(anchor)) }.is_err() {
+                unsafe { FC[3] += 1 };
+            } else {
+                unsafe { FC[2] += 1 };
+            }
+            unsafe { FC[8] = k };
+            // 4. Listen where the peripheral must answer (T_IFS after our PDU).
+            if let Some(crc_ok) = fc_rx(radio, clock, rxbuf, ch, 2_000) {
+                unsafe {
+                    FC[4] += 1;
+                    FC[5] = u32::from(rxbuf[1]);
+                    FC[6] = u32::from(rxbuf[0]);
+                    if !crc_ok {
+                        FC[7] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[entry]
 fn main() -> ! {
     let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
@@ -743,6 +940,153 @@ fn main() -> ! {
     dump_regs(&mut out);
     radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+
+    #[cfg(feature = "fc-rx")]
+    {
+        // Cross-chip register diff: arm one long fixed-FC window and park so
+        // the probe can read the armed state at leisure.
+        radio.set_aa_crc(0x8a3f_1c2d, 0x005a_1b2c);
+        let _ = radio.set_channel(7);
+        // SAFETY: bounded window; no servicing is needed for a readback.
+        let _ = unsafe { radio.rx_basic(&clock, &mut rx_listen_buf.0[..], 4_000_000) };
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[cfg(feature = "oracle-tx")]
+    {
+        // One fixed AA the CH573 data path has never matched. Payload byte 2
+        // tags the frame (0xa1) so the scanning receiver can confirm ownership.
+        const ORACLE_AA: u32 = 0x8a3f_1c2d;
+        const ORACLE_CRC: u32 = 0x55_5555;
+        radio.set_aa_crc(ORACLE_AA, ORACLE_CRC);
+        let _ = radio.set_channel(7);
+        let data = [0x07u8, 0x06, 0xa1, 0x09, 0x00, 0x00, 0x00, 0x00];
+        loop {
+            let start = Some(clock.now_us().wrapping_add(500));
+            let _ = unsafe { radio.tx_basic(&clock, &data, 0, start) };
+            clock.delay_us(2_000);
+        }
+    }
+
+    #[cfg(feature = "rx-sweep")]
+    {
+        // Cross-chip check: the CH573 `tx-sweep` transmits the same list.
+        let run_end = clock.now_us().wrapping_add(120_000_000);
+        let mut k = 0usize;
+        while (clock.now_us().wrapping_sub(run_end) as i32) < 0 {
+            radio.set_aa_crc(RS_AAS[k].0, RS_AAS[k].1);
+            unsafe { RS_WINS[k] += 1 };
+            match rx_once(&mut radio, &clock, &mut rx_listen_buf.0[..], 7, 72_000) {
+                Some((len, crc_ok)) => unsafe {
+                    RS_ANY[k] += 1;
+                    if crc_ok {
+                        RS_OK[k] += 1;
+                        if len >= 1 && rx_listen_buf.0.len() > 2 {
+                            RS_SRC[k] |= 1 << (rx_listen_buf.0[2] & 7);
+                        }
+                    }
+                },
+                None => {}
+            }
+            // Hold the slot for 36 ms: the TX cycle is ~29 ms.
+            let end = clock.now_us().wrapping_add(36_000);
+            while (clock.now_us().wrapping_sub(end) as i32) < 0 {
+                core::hint::spin_loop();
+            }
+            k = (k + 1) % RS_AAS.len();
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[cfg(feature = "fake-data-ch37")]
+    {
+        // Loose channel-7 carrier with the same `tx_basic` call the link layer
+        // uses; `fake-data-adv` swaps in the advertising AA for the control.
+        // `crc-swap` crosses the CRC inits to rule out a CRC confound.
+        #[cfg(feature = "crc-swap")]
+        let (adv_crc, fc_crc) = (FC_CRC_INIT, ADV_CRC_INIT);
+        #[cfg(not(feature = "crc-swap"))]
+        let (adv_crc, fc_crc) = (ADV_CRC_INIT, FC_CRC_INIT);
+        #[cfg(feature = "fake-data-adv")]
+        radio.set_aa_crc(ADV_AA, adv_crc);
+        #[cfg(feature = "fake-data-nadv")]
+        radio.set_aa_crc(0x7176_4129, ADV_CRC_INIT);
+        #[cfg(feature = "fake-data-lwns")]
+        radio.set_aa_crc(0x1726_7162, ADV_CRC_INIT);
+        #[cfg(feature = "fake-data-nfc")]
+        radio.set_aa_crc(!FC_AA, ADV_CRC_INIT);
+        #[cfg(not(any(
+            feature = "fake-data-adv",
+            feature = "fake-data-nadv",
+            feature = "fake-data-lwns",
+            feature = "fake-data-nfc"
+        )))]
+        radio.set_aa_crc(FC_AA, fc_crc);
+        radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+        let _ = radio.set_channel(7);
+        #[cfg(feature = "fake-data-alt")]
+        let mut data = [0x07u8, 0x06, 0x0c, 0x09, 0x00, 0x00, 0x00, 0x00];
+        #[cfg(not(feature = "fake-data-alt"))]
+        let data = [0x07u8, 0x06, 0x0c, 0x09, 0x00, 0x00, 0x00, 0x00];
+
+        // A/B: hold each AA for `ALT_BURST` frames so the receiver is bound
+        // by the AA, not by loop-phase aliasing.
+        #[cfg(feature = "fake-data-alt")]
+        let mut k = 0usize;
+        #[cfg(feature = "fake-data-alt")]
+        let mut held = 0u32;
+
+        loop {
+            #[cfg(feature = "fake-data-alt")]
+            {
+                if held >= ALT_BURST {
+                    k = (k + 1) % AA_SWEEP.len();
+                    held = 0;
+                }
+                let slot = k;
+                radio.set_aa_crc(AA_SWEEP[slot].0, AA_SWEEP[slot].1);
+                // Tag the payload with the transmitter slot so the receiver
+                // can tell which AA actually went on air.
+                data[2] = 0xa0 | slot as u8;
+            }
+            #[cfg(feature = "fake-data-sched")]
+            let start = Some(clock.now_us().wrapping_add(500));
+            #[cfg(not(feature = "fake-data-sched"))]
+            let start = None;
+            let ok = unsafe { radio.tx_basic(&clock, &data, 0, start) }.is_ok();
+            #[cfg(feature = "fake-data-alt")]
+            unsafe {
+                let slot = k;
+                TX_SENT[slot] += 1;
+                if !ok {
+                    TX_ERR[slot] += 1;
+                }
+                held += 1;
+            }
+            #[cfg(not(feature = "fake-data-alt"))]
+            if ok {
+                unsafe { FC[2] += 1 };
+            } else {
+                unsafe { FC[3] += 1 };
+            }
+            #[cfg(feature = "fake-data-alt")]
+            clock.delay_us(5_000);
+            #[cfg(not(feature = "fake-data-alt"))]
+            clock.delay_us(10_000);
+        }
+    }
+
+    #[cfg(feature = "fake-central")]
+    fake_central(
+        &mut radio,
+        &clock,
+        &mut rx_listen_buf.0[..],
+        &mut out,
+    );
 
     #[cfg(feature = "crc-test")]
     crc_test_loop(&mut radio, &clock);
