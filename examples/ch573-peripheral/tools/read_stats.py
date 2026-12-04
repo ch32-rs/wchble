@@ -38,18 +38,24 @@ FIELDS = [
 ]
 
 
-def symbol(elf, name, *, required=True):
+def symbol_info(elf, name, *, required=True):
     out = subprocess.run(['objdump', '-t', str(elf)], capture_output=True,
                          text=True, check=True).stdout
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 6 and parts[-1] == name:
-            return int(parts[0], 16)
-        if len(parts) >= 6 and name in parts[-1].split('17h')[0]:
-            return int(parts[0], 16)
+            return int(parts[0], 16), int(parts[-2], 16)
+        if (len(parts) >= 6 and parts[-1].startswith('_ZN') and
+                parts[-1].split('17h')[0].endswith(f'{len(name)}{name}')):
+            return int(parts[0], 16), int(parts[-2], 16)
     if required:
         raise SystemExit(f'symbol {name} not found in {elf}')
     return None
+
+
+def symbol(elf, name, *, required=True):
+    info = symbol_info(elf, name, required=required)
+    return info[0] if info is not None else None
 
 
 def read_word(args, address):
@@ -69,6 +75,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('elf', nargs='?', default=DEFAULT_ELF)
     parser.add_argument('--probe', default=DEFAULT_PROBE)
+    parser.add_argument('--diagnostics', action='store_true',
+                        help='also read raw optional window and clock traces')
     args = parser.parse_args()
 
     address = symbol(args.elf, 'STATS')
@@ -87,23 +95,55 @@ def main():
 
     if words[0] != 0x50343733:
         raise SystemExit(f'bad magic {words[0]:#x}')
+    arm_address = symbol(args.elf, 'LINK_ARM_MAX_US', required=False)
+    samples_address = symbol(args.elf, 'LINK_TX_RX_SAMPLES', required=False)
     for name, index in FIELDS:
-        print(f'{name:24} {words[index]:10} 0x{words[index]:08x}')
+        if (name == 'arm_max_us' and arm_address is None) or (
+                name == 'tx_to_rx_max_us' and samples_address is None):
+            print(f'{name:24} unavailable (window diagnostics disabled)')
+        else:
+            print(f'{name:24} {words[index]:10} 0x{words[index]:08x}')
     if words[2] != 9:
         print('WARNING: stage is not 9 (run did not park cleanly)')
 
     for name in ('LINK_ARM_MAX_US', 'LINK_STOP_MAX_US', 'LINK_RELOADS',
                  'LINK_TX_RX_SAMPLES'):
-        address = symbol(args.elf, name, required=name not in (
-            'LINK_ARM_MAX_US', 'LINK_TX_RX_SAMPLES'))
+        address = symbol(args.elf, name, required=False)
         if address is None:
-            print(f'{name.lower():24} unavailable (window diagnostics disabled)')
+            print(f'{name.lower():24} unavailable in this image')
             continue
         value = read_word(args, address)
         print(f'{name.lower():24} {value:10} 0x{value:08x}')
-    lag = read_word(args, symbol(args.elf, 'LINK_DONE_LAG_TICKS'))
-    hz = words[35] or 1
-    print(f'{"link_done_lag_us":24} {lag * 1_000_000 // hz:10} 0x{lag:08x}')
+    lag_address = symbol(args.elf, 'LINK_DONE_LAG_TICKS', required=False)
+    if lag_address is None:
+        print(f'{"rx_poll_done_lag_us":24} unavailable in this image')
+    else:
+        lag = read_word(args, lag_address)
+        hz = words[35] or 1
+        if lag == 0:
+            print(f'{"rx_poll_done_lag_us":24} unavailable (no nonzero sample)')
+        else:
+            print(f'{"rx_poll_done_lag_us":24} {lag * 1_000_000 // hz:10} 0x{lag:08x}')
+    gate_address = symbol(args.elf, 'GATE_STATS', required=False)
+    if gate_address is not None:
+        for index, name in enumerate(('gate_packets', 'gate_match', 'gate_any')):
+            value = read_word(args, gate_address + 4 * index)
+            print(f'{name:24} {value:10} 0x{value:08x}')
+    if args.diagnostics:
+        for name in ('TX_ARM_US', 'WINDOW_DIAG', 'P4_MISS_SNAPSHOT',
+                     'P4_POLL_GAP', 'FIRST_GATE', 'CLOCK_BENCH'):
+            info = symbol_info(args.elf, name, required=False)
+            if info is None:
+                print(f'{name.lower():24} unavailable in this image')
+                continue
+            address, size = info
+            if not size or size % 4:
+                raise SystemExit(f'{name}: invalid symbol size {size}')
+            out = subprocess.run(
+                ['probe-rs', 'read', '--chip', 'CH573', '--probe', args.probe,
+                 'b32', hex(address), str(size // 4)],
+                capture_output=True, text=True, check=True).stdout
+            print(f'{name.lower()}:\n{out.rstrip()}')
 
 
 if __name__ == '__main__':

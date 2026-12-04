@@ -37,6 +37,9 @@ bit9 event to a subsequent RX arm in the same connection event.
 paired observations; zero samples means the timing was not measured. These
 are software timestamps, not measurements of on-air packet boundaries. The
 default build does not collect these RX-arm timings.
+`rx_poll_done_lag_us` is a polling-path sample, normally from advertising;
+it is not a measurement of connection-event reception via `LinkRadio`.
+Pass `--diagnostics` to `read_stats.py` to print any available raw trace arrays.
 
 ## Timing and evidence
 
@@ -72,3 +75,8 @@ scan-response deadline. `miss-snapshot` and `poll-gap` add measurements in or
 around the receive window, which perturb timing and consume RAM. The RX bit 0
 features force opposing experimental settings; enable at most one. The clock
 features are placement and measurement experiments, not connection fixes.
+The CH573 RAM budget also limits combinations: `window-diag` with `late-diag`,
+`miss-snapshot` or `poll-gap`, and `late-diag` with `miss-snapshot` or
+`poll-gap`, do not fit the stack reservation in the current release build.
+`window-diag,first-gate` fits with only a few bytes of static headroom; a
+successful link does not establish a safe runtime stack margin.

@@ -187,6 +187,8 @@ impl LinkSequence {
 
     /// Prepare the outstanding PDU directly in the radio buffer.
     /// Only the on-air bytes are copied, including for empty retransmissions.
+    /// The returned length and the PDU length octet delimit the valid bytes;
+    /// the retained backing store may contain stale bytes after that boundary.
     #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
     #[inline(never)]
     pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
@@ -248,6 +250,21 @@ impl LinkSequence {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_continuation_acknowledges_but_empty_control_is_invalid() {
+        let mut link = super::LinkSequence::new();
+        link.queue(2, &[0xaa]).unwrap();
+        link.tx_pdu();
+        let invalid = link.on_rx(0x07, &[], true, true);
+        assert_eq!(invalid.status, super::RxStatus::Invalid);
+        assert!(!invalid.tx_acked);
+        assert!(link.has_outstanding());
+        let valid = link.on_rx(0x05, &[], true, true);
+        assert_eq!(valid.status, super::RxStatus::Accepted);
+        assert!(valid.tx_acked);
+        assert!(!link.has_outstanding());
+    }
+
     #[test]
     fn direct_tx_preserves_empty_retransmission_and_payload() {
         let mut link = super::LinkSequence::new();

@@ -74,8 +74,8 @@ const ADV_DATA: [u8; 14] = [
 const P3_FEATURES: [u8; 8] = [0; 8];
 const P3_PAYLOAD_LIMIT: usize = 27;
 
-// STATS slot map. Slots 6..31, 36..44, 51..60, 63 belong to the shared link
-// loop (`src/ll/link.rs`); only free slots are used here.
+// STATS includes shared-link slots and example-specific fields. Gate counters
+// use a separate array so receive latency and link counters cannot overwrite them.
 const MAGIC: usize = 0;
 const VERSION: usize = 1;
 const STAGE: usize = 2;
@@ -121,12 +121,21 @@ pub static mut LATE_TRACE: [[u32; 8]; 4] = [[0; 8]; 4];
 #[used]
 pub static mut LATE_TRACE_COUNT: u32 = 0;
 #[cfg(any(feature = "capture-gate", feature = "data-gate"))]
-const GATE_PACKETS: usize = 53;
+#[no_mangle]
+static mut GATE_STATS: [u32; 3] = [0; 3];
+#[cfg(any(feature = "capture-gate", feature = "data-gate"))]
+const GATE_PACKETS: usize = 0;
 #[cfg(feature = "data-gate")]
-const GATE_MATCH: usize = 60;
-/// Any packet the AA filter accepted, CRC-good or not.
+const GATE_MATCH: usize = 1;
 #[cfg(feature = "data-gate")]
-const GATE_ANY: usize = 54;
+const GATE_ANY: usize = 2;
+#[cfg(any(feature = "capture-gate", feature = "data-gate"))]
+fn gate_inc(index: usize) {
+    unsafe {
+        let slot = core::ptr::addr_of_mut!(GATE_STATS).cast::<u32>().add(index);
+        slot.write_volatile(slot.read_volatile().wrapping_add(1));
+    }
+}
 #[cfg(feature = "data-gate")]
 #[no_mangle]
 #[used]
@@ -1090,26 +1099,37 @@ fn run_data_gate(
     while !reached(clock.now_us(), run_end) {
         radio.set_aa_crc(GATE_AAS[k].0, GATE_AAS[k].1);
         let now = clock.now_us();
-        let result = link::receive(
-            radio,
-            clock,
-            &mut host,
-            rx,
-            now.wrapping_add(10_000),
-            now.wrapping_add(10_000),
-            700,
-            &mut arm_times,
-        );
-        // Keep every window nominally 36 ms long: the transmitter period is
-        // 6 x ~5.2 ms, so each window holds at least one frame of every AA.
-        let end = now.wrapping_add(10_000);
+        let end = now.wrapping_add(36_000);
+        // Split the 36 ms slot into at most 30 ms hardware windows. This
+        // keeps the countdown below 65536 half-us ticks; re-arming leaves a
+        // gap, and a received frame ends the actual listen early.
+        let result = loop {
+            let now = clock.now_us();
+            if reached(now, end) {
+                break RxResult::Missed;
+            }
+            let until = now.wrapping_add(end.wrapping_sub(now).min(30_000));
+            let result = link::receive(
+                radio,
+                clock,
+                &mut host,
+                rx,
+                until,
+                end,
+                700,
+                &mut arm_times,
+            );
+            if !matches!(result, RxResult::Missed) {
+                break result;
+            }
+        };
         while (clock.now_us().wrapping_sub(end) as i32) < 0 {
             core::hint::spin_loop();
         }
         unsafe { ALT_WINS[k] += 1 };
         match result {
             RxResult::Packet(packet) => {
-                inc(GATE_ANY);
+                gate_inc(GATE_ANY);
                 unsafe {
                     ALT_ANY[k] += 1;
                     if packet.crc_ok {
@@ -1133,10 +1153,10 @@ fn run_data_gate(
                 put(LAST_RX_LEN, u32::from(packet.len as u8));
                 put(LAST_HEADER, u32::from(rx.0[0]));
                 if packet.crc_ok {
-                    inc(GATE_PACKETS);
+                    gate_inc(GATE_PACKETS);
                     // Exact fake-transmitter frame: [07 06 0c 09 00 00 00 00].
                     if packet.len == 8 && rx.0[..8] == [0x07, 0x06, 0x0c, 0x09, 0, 0, 0, 0] {
-                        inc(GATE_MATCH);
+                        gate_inc(GATE_MATCH);
                     }
                 }
             }
@@ -1357,7 +1377,7 @@ fn run_capture_gate(
                 RxResult::Packet(packet) => {
                     put(LAST_RX_LEN, packet.len as u32);
                     if packet.crc_ok {
-                        inc(GATE_PACKETS);
+                        gate_inc(GATE_PACKETS);
                     }
                 }
                 _ => radio.shut(),
@@ -1382,7 +1402,7 @@ fn run_capture_gate(
             RxResult::Packet(packet) => {
                 put(LAST_RX_LEN, packet.len as u32);
                 if packet.crc_ok {
-                    inc(GATE_PACKETS);
+                    gate_inc(GATE_PACKETS);
                     // Record only the known CH585 peripheral, so unrelated
                     // nearby advertisers cannot consume the bounded trace.
                     if packet.len >= 8 && rx.0[2..8] == [0x13, 0, 0, 0xee, 0xff, 0xc1] {
@@ -1665,7 +1685,7 @@ fn main() -> ! {
             }
             unsafe {
                 let hz = rcc::clocks().sysclk.0.max(1_000_000);
-                TX_ARM_US = arm_end_ticks().wrapping_sub(tx_exit_ticks()) / (hz / 1_000_000).max(1);
+                TX_ARM_US = tx_exit_ticks().wrapping_sub(arm_end_ticks()) / (hz / 1_000_000).max(1);
             }
             unsafe {
                 CI_DIAG = u32::from(params.hop)

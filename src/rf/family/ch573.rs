@@ -487,6 +487,22 @@ impl Ch573Radio {
         }
     }
 
+    #[inline(always)]
+    fn finish_shutdown(&mut self) {
+        unsafe {
+            // Only SHUT (bit7): bits[13:8] carry the TX power level on CH573.
+            regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::SHUT, rfctrl::SHUT);
+            let fectrl = regs::read(RFEND_BASE, rfend::FECTRL);
+            regs::write(RFEND_BASE, rfend::FECTRL, fectrl & rfend::FECTRL_SHUT_MASK);
+            regs::write(LLE_BASE, lle::MODE, 0);
+        }
+        self.isr.clear_rx_flags();
+        self.rx_buf = core::ptr::null_mut();
+        self.rx_buf_len = 0;
+        self.rx_reloaded = false;
+        isr::armed_store(false);
+    }
+
     /// LLE IRQ flags are plain read/write: clear by writing the bits back as 0.
     fn clear_lle_irq(bits: u32) {
         unsafe {
@@ -1639,18 +1655,7 @@ impl Radio for Ch573Radio {
 
     fn shut(&mut self) {
         self.engine_stop();
-        unsafe {
-            // Only SHUT (bit7): bits[13:8] carry the TX power level on CH573.
-            regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::SHUT, rfctrl::SHUT);
-            let fectrl = regs::read(RFEND_BASE, rfend::FECTRL);
-            regs::write(RFEND_BASE, rfend::FECTRL, fectrl & rfend::FECTRL_SHUT_MASK);
-            regs::write(LLE_BASE, lle::MODE, 0);
-        }
-        self.isr.clear_rx_flags();
-        self.rx_buf = core::ptr::null_mut();
-        self.rx_buf_len = 0;
-        self.rx_reloaded = false;
-        isr::armed_store(false);
+        self.finish_shutdown();
     }
 
     fn set_channel(&mut self, channel: Channel) -> Result<()> {
@@ -1954,8 +1959,8 @@ impl LinkRadio for Ch573Radio {
     #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
     #[inline(never)]
     fn note_capture(&mut self, _now_us: u32) {
-        // Payload event is W1C-style like `service_window`: ones leave the
-        // other flags alone. Reload once; a second call is a no-op.
+        // BB IRQ status is write-zero-to-clear: ones leave the other flags
+        // alone. Reload once; a second call is a no-op.
         unsafe { regs::write(BB_BASE, bb::IRQSTAT, !BB_PAYLOAD_EVENT) };
         if !self.link_reloaded {
             unsafe {
@@ -1970,13 +1975,18 @@ impl LinkRadio for Ch573Radio {
     #[inline(never)]
     fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
         let entered = clock.now_us();
-        self.shut();
-        let start = clock.now_us();
-        while unsafe { regs::read(LLE_BASE, lle::CMD) } & lle_cmd::BUSY_MASK != 0 {
-            if clock.now_us().wrapping_sub(start) >= 100 {
+        unsafe {
+            regs::rmw(LLE_BASE, lle::MODE, lle_mode::DIR_MASK, 0);
+            regs::rmw(LLE_BASE, lle::CMD, 0, lle_cmd::FORCE_STOP);
+        }
+        while unsafe { regs::read(LLE_BASE, lle::CMD) } & (lle_cmd::BUSY_MASK | lle_cmd::FORCE_STOP)
+            != 0
+        {
+            if clock.now_us().wrapping_sub(entered) >= 100 {
                 return false;
             }
         }
+        self.finish_shutdown();
         let spent = clock.now_us().wrapping_sub(entered);
         isr::LINK_STOP_MAX_US.fetch_max(spent, core::sync::atomic::Ordering::Relaxed);
         #[cfg(target_arch = "riscv32")]
