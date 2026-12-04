@@ -36,15 +36,22 @@ mod upper;
 #[used]
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") {
     360
+} else if cfg!(feature = "clock-bench") {
+    5
 } else if cfg!(all(feature = "data-gate", feature = "window-diag")) {
     5
+} else if cfg!(feature = "first-gate") {
+    40
 } else if cfg!(any(feature = "capture-gate", feature = "peer-spy")) {
     30
 } else {
     120
 };
 
+#[cfg(not(feature = "first-gate"))]
 const CHANNELS: [u8; 3] = [37, 38, 39];
+#[cfg(feature = "first-gate")]
+const CHANNELS: [u8; 1] = [37];
 /// 2 ms counted listen chained onto each advertisement.
 const ADV_LISTEN_HALF_US: u32 = 4_000;
 /// Host-side bound over the counted listen.
@@ -641,6 +648,12 @@ pub static mut CI_COMPARE_US: [u32; 4] = [0; 4];
 #[no_mangle]
 #[used]
 pub static mut CI_COMPARE_COUNT: u32 = 0;
+/// For each saved CI: first-window end time, channel, header, length, CRC,
+/// and cumulative captured/reload count. Zero end means no packet recorded.
+#[cfg(feature = "first-gate")]
+#[no_mangle]
+#[used]
+pub static mut FIRST_GATE: [[u32; 6]; 4] = [[0; 6]; 4];
 /// First request's RX arms: event, channel, start and return relative to CI.
 #[cfg(feature = "ci-compare")]
 #[no_mangle]
@@ -706,6 +719,28 @@ struct Clock {
     rate: TickRate,
 }
 
+#[cfg(feature = "clock-bench")]
+#[no_mangle]
+pub static mut CLOCK_BENCH: [u32; 32] = [0; 32];
+
+#[cfg(feature = "clock-bench")]
+#[inline(never)]
+fn measure_clock_cost(clock: &Clock) {
+    for i in 0..16 {
+        let baseline_start = raw_ticks();
+        let baseline_end = raw_ticks();
+        let start = raw_ticks();
+        core::hint::black_box(clock.now_us());
+        let end = raw_ticks();
+        unsafe {
+            let dest = core::ptr::addr_of_mut!(CLOCK_BENCH).cast::<u32>();
+            dest.add(i * 2)
+                .write_volatile(baseline_end.wrapping_sub(baseline_start));
+            dest.add(i * 2 + 1).write_volatile(end.wrapping_sub(start));
+        }
+    }
+}
+
 impl Clock {
     fn start() -> Self {
         let hz = rcc::clocks().sysclk.0.max(1_000_000);
@@ -717,12 +752,25 @@ impl Clock {
 }
 
 impl InstantUs for Clock {
+    #[cfg_attr(
+        all(target_arch = "riscv32", feature = "clock-ram-diag"),
+        link_section = ".highcode"
+    )]
+    #[cfg_attr(
+        any(feature = "clock-ram-diag", feature = "clock-bench"),
+        inline(never)
+    )]
     fn now_us(&self) -> u32 {
         let mut ticks = self.ticks.get();
         let total = ticks.sample(raw_ticks());
         self.ticks.set(ticks);
         self.rate.micros(total)
     }
+    #[cfg_attr(
+        all(target_arch = "riscv32", feature = "clock-ram-diag"),
+        link_section = ".highcode"
+    )]
+    #[cfg_attr(feature = "clock-ram-diag", inline(never))]
     fn delay_us(&self, us: u32) {
         let start = self.now_us();
         while self.now_us().wrapping_sub(start) < us {
@@ -795,6 +843,38 @@ impl LinkHost for P4Host<'_> {
         _a: u32,
         _b: u32,
     ) {
+        #[cfg(feature = "first-gate")]
+        if _kind == 9 {
+            unsafe {
+                let slot = CI_COMPARE_COUNT.saturating_sub(1) as usize;
+                if slot < 4 && FIRST_GATE[slot][0] == 0 {
+                    FIRST_GATE[slot] = [
+                        _now_us,
+                        u32::from(_channel),
+                        u32::from(_header),
+                        u32::from(_len),
+                        _a,
+                        link_capture_reloads(),
+                    ];
+                }
+            }
+        }
+        #[cfg(feature = "first-gate")]
+        if _kind == 8 && _event == 0 {
+            unsafe {
+                let slot = CI_COMPARE_COUNT.saturating_sub(1) as usize;
+                if slot < 4 && FIRST_GATE[slot][0] == 0 {
+                    FIRST_GATE[slot] = [
+                        _now_us,
+                        u32::from(_channel),
+                        0xffff_ffff,
+                        _a.wrapping_sub(CI_COMPARE_US[slot]),
+                        _b.wrapping_sub(CI_COMPARE_US[slot]),
+                        link_capture_reloads(),
+                    ];
+                }
+            }
+        }
         #[cfg(feature = "ci-compare")]
         if _kind == 8 {
             unsafe {
@@ -1374,6 +1454,9 @@ fn main() -> ! {
     let clock = Clock::start();
     let hz = rcc::clocks().sysclk.0;
 
+    #[cfg(feature = "clock-bench")]
+    measure_clock_cost(&clock);
+
     for i in 0..64 {
         put(i, 0);
     }
@@ -1534,7 +1617,11 @@ fn main() -> ! {
                         &clock,
                         &scan_rsp_buf[..scan_rsp_len],
                         0,
-                        Some(done_us.wrapping_add(111)),
+                        Some(done_us.wrapping_add(if cfg!(feature = "first-gate") {
+                            104
+                        } else {
+                            111
+                        })),
                     )
                 };
                 unsafe {

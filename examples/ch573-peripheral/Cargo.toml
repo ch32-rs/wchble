@@ -14,6 +14,21 @@ long-run = []
 late-diag = []
 # Test only: retain received CONNECT_IND bytes for comparison with a sniffer.
 ci-compare = []
+# Test only: capture first connection windows; use channel 37 and a modified
+# scan response deadline, so this is not the normal advertising configuration.
+first-gate = ["ci-compare", "wchble/ch573-first-gate"]
+# Test only: compare the clock implementation in RAM with the normal placement.
+clock-ram-diag = []
+# Test only: measure clock-call and sampling cost before radio initialization.
+clock-bench = []
+# Test only: capture radio state at the beginning and end of the first window.
+miss-snapshot = ["first-gate", "wchble/ch573-miss-snapshot"]
+# Test only: reproduce the RXCFG18 bit seen in the vendor armed snapshot.
+rx-bit0-diag = ["wchble/ch573-rx-bit0-diag"]
+# Test only: explicitly clear that bit for the interleaved control.
+rx-bit0-clear-diag = ["wchble/ch573-rx-bit0-clear-diag"]
+# Test only: bound observed time between RX polling iterations.
+poll-gap = ["miss-snapshot", "wchble/ch573-poll-gap"]
 # Test only: observe first RX-window countdown and timer events.
 window-diag = ["ci-compare", "wchble/ch573-window-diag"]
 # Test only: watermark unused stack space to detect overlap with static RAM.

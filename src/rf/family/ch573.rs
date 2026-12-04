@@ -1786,6 +1786,10 @@ impl Radio for Ch573Radio {
             regs::rmw(BB_BASE, bb::RXCFG18, 0x0700_0000, 0x0200_0000);
             // `andi -0x7d` clears bits[6:2] while preserving bits[1:0].
             regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
+            #[cfg(feature = "ch573-rx-bit0-diag")]
+            regs::rmw(BB_BASE, bb::RXCFG18, 0, 1);
+            #[cfg(feature = "ch573-rx-bit0-clear-diag")]
+            regs::rmw(BB_BASE, bb::RXCFG18, 1, 0);
             // BLE RX runs in channel-number mode.
             regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
             // Vendor BLE RX uses TX's 0x1f AA/CRC cfg, not `RF_Rx`'s 0x1e.
