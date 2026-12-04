@@ -38,7 +38,7 @@ FIELDS = [
 ]
 
 
-def symbol(elf, name):
+def symbol(elf, name, *, required=True):
     out = subprocess.run(['objdump', '-t', str(elf)], capture_output=True,
                          text=True, check=True).stdout
     for line in out.splitlines():
@@ -47,7 +47,9 @@ def symbol(elf, name):
             return int(parts[0], 16)
         if len(parts) >= 6 and name in parts[-1].split('17h')[0]:
             return int(parts[0], 16)
-    raise SystemExit(f'symbol {name} not found in {elf}')
+    if required:
+        raise SystemExit(f'symbol {name} not found in {elf}')
+    return None
 
 
 def read_word(args, address):
@@ -92,7 +94,12 @@ def main():
 
     for name in ('LINK_ARM_MAX_US', 'LINK_STOP_MAX_US', 'LINK_RELOADS',
                  'LINK_TX_RX_SAMPLES'):
-        value = read_word(args, symbol(args.elf, name))
+        address = symbol(args.elf, name, required=name not in (
+            'LINK_ARM_MAX_US', 'LINK_TX_RX_SAMPLES'))
+        if address is None:
+            print(f'{name.lower():24} unavailable (window diagnostics disabled)')
+            continue
+        value = read_word(args, address)
         print(f'{name.lower():24} {value:10} 0x{value:08x}')
     lag = read_word(args, symbol(args.elf, 'LINK_DONE_LAG_TICKS'))
     hz = words[35] or 1

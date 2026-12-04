@@ -176,24 +176,12 @@ impl LinkSequence {
     /// this marks it as sent. The SN and payload survive all retries; NESN is
     /// refreshed to acknowledge the newest accepted peer packet.
     pub fn tx_pdu(&mut self) -> DataPdu {
-        if !self.outstanding_valid {
-            self.outstanding.bytes[0] = 1;
-            self.outstanding.bytes[1] = 0;
-            self.outstanding_valid = true;
-        }
-        let pdu = &mut self.outstanding;
-        pdu.bytes[0] = (pdu.bytes[0] & 3)
-            | (u8::from(self.expected_rx_sn) << 2)
-            | (u8::from(self.tx_sn) << 3)
-            | (u8::from(self.more_data) << 4);
-        self.transmitted = true;
         // Preserve the value-returning API's zeroed unused bytes even when
         // the retained backing store previously held a longer packet.
         let mut result = DataPdu {
             bytes: [0; MAX_LEGACY_PAYLOAD + 2],
         };
-        let len = usize::from(pdu.bytes[1]) + 2;
-        result.bytes[..len].copy_from_slice(&pdu.bytes[..len]);
+        self.write_tx_pdu(&mut result.bytes);
         result
     }
 

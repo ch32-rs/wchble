@@ -31,10 +31,12 @@ statistics from the matching ELF. Probe reads halt the core and therefore
 must not be used to observe a live connection. Use a separate BLE sniffer for
 the independent air trace.
 
-`tx_to_rx_max_us` measures from the polled TX bit9 event to a subsequent RX
-arm in the same connection event. `link_tx_rx_samples` gives the number of
+With `--features window-diag`, `tx_to_rx_max_us` measures from the polled TX
+bit9 event to a subsequent RX arm in the same connection event.
+`link_tx_rx_samples` gives the number of
 paired observations; zero samples means the timing was not measured. These
-are software timestamps, not measurements of on-air packet boundaries.
+are software timestamps, not measurements of on-air packet boundaries. The
+default build does not collect these RX-arm timings.
 
 ## Timing and evidence
 
@@ -65,3 +67,8 @@ matrix, remains in progress.
 Test-only features in `Cargo.toml` select bring-up experiments rather than the
 default peripheral flow. Build and flash a fresh image for each experiment;
 do not interpret board counters alone as proof of an on-air exchange.
+In particular, `first-gate` changes advertising to channel 37 and changes the
+scan-response deadline. `miss-snapshot` and `poll-gap` add measurements in or
+around the receive window, which perturb timing and consume RAM. The RX bit 0
+features force opposing experimental settings; enable at most one. The clock
+features are placement and measurement experiments, not connection fixes.

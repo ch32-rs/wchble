@@ -1539,21 +1539,21 @@ pub fn arm_end_ticks() -> u32 {
 pub fn link_stop_max_us() -> u32 {
     isr::LINK_STOP_MAX_US.load(core::sync::atomic::Ordering::Relaxed)
 }
-/// Longest `rx_basic` arm observed, in µs (bring-up diagnostic).
+/// Longest `rx_basic` arm observed, in µs. Requires `ch573-window-diag`.
 pub fn link_arm_max_us() -> u32 {
     isr::LINK_ARM_MAX_US.load(core::sync::atomic::Ordering::Relaxed)
 }
-/// SysTick sampled when the last `rx_basic` return (TX->RX budget).
+/// SysTick sampled at the last `rx_basic` return. Requires `ch573-window-diag`.
 pub fn link_arm_ticks() -> u32 {
     isr::LINK_ARM_TICKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Maximum observed scheduled TX bit9 to subsequent RX arm, in SysTick ticks.
+/// Maximum scheduled TX to subsequent RX arm, in ticks. Requires `ch573-window-diag`.
 pub fn link_tx_rx_max_ticks() -> u32 {
     isr::LINK_TX_RX_MAX_TICKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Number of paired scheduled TX / RX-arm observations.
+/// Number of paired TX / RX-arm observations. Requires `ch573-window-diag`.
 pub fn link_tx_rx_samples() -> u32 {
     isr::LINK_TX_RX_SAMPLES.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -1729,12 +1729,15 @@ impl Radio for Ch573Radio {
     /// only stops new entries, so a preempted BLE ISR could resume after the
     /// re-arm and publish into the new window. On `Err(Busy)` the BLE lines
     /// stay masked; the next successful arm re-enables them.
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
     unsafe fn rx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
         rxbuf: &mut [u8],
         window_half_us: u32,
     ) -> Result<()> {
+        #[cfg(feature = "ch573-window-diag")]
         let entered = clock.now_us();
         if rxbuf.is_empty() || rxbuf.as_mut_ptr() as usize & 0x3 != 0 {
             return Err(Error::InvalidState);
@@ -1766,10 +1769,10 @@ impl Radio for Ch573Radio {
         // the other bits alone (vendor `~mask` style).
         unsafe { regs::write(BB_BASE, bb::IRQSTAT, !BB_STALE_EVENTS) };
         // `ll_slave_process` order: the access address and CRC init land in
-        // BB+0x08/BB+0x04 before any LLE engine setup, `LLE+0x04` follows the
+        // BB+0x08/BB+0x04 after channel programming, `LLE+0x04` follows the
         // RF config, and GUARD/COUNT always precede `CMD=1`.
-        self.apply_aa_crc_regs();
         self.program_channel(self.channel);
+        self.apply_aa_crc_regs();
 
         unsafe {
             // EVT `ble_ll_hw_api_rx` only touches RFCTRL bit28 and the channel
@@ -1779,7 +1782,7 @@ impl Radio for Ch573Radio {
             regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0x2);
             regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
             // Vendor `ble_ll_hw_api_rx`/`ll_slave_process`: clear bits[26:24],
-            // set bit25 (0x0200_0000; `lui a6,0x2000` is bit25, not bit29).
+            // set bit25 (0x0200_0000; instruction bytes 37 08 00 02).
             regs::rmw(BB_BASE, bb::RXCFG18, 0x0700_0000, 0x0200_0000);
             // `andi -0x7d` clears bits[6:2] while preserving bits[1:0].
             regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
@@ -1838,19 +1841,22 @@ impl Radio for Ch573Radio {
             // dispatch into an unconfigured vector.
             unsafe { unmask_ble_lines() };
         }
-        let spent = clock.now_us().wrapping_sub(entered);
-        isr::LINK_ARM_MAX_US.fetch_max(spent, core::sync::atomic::Ordering::Relaxed);
-        let arm_ticks = now_ticks();
-        isr::LINK_ARM_TICKS.store(arm_ticks, core::sync::atomic::Ordering::Relaxed);
-        if self.link_tx_pending {
-            self.link_tx_pending = false;
-            let kick = isr::TX_EXIT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
-            isr::LINK_TX_RX_MAX_TICKS.fetch_max(
-                kick.wrapping_sub(arm_ticks),
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            isr::LINK_TX_RX_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "ch573-window-diag")]
+        {
+            let spent = clock.now_us().wrapping_sub(entered);
+            isr::LINK_ARM_MAX_US.fetch_max(spent, core::sync::atomic::Ordering::Relaxed);
+            let arm_ticks = now_ticks();
+            isr::LINK_ARM_TICKS.store(arm_ticks, core::sync::atomic::Ordering::Relaxed);
+            if self.link_tx_pending {
+                let kick = isr::TX_EXIT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+                isr::LINK_TX_RX_MAX_TICKS.fetch_max(
+                    kick.wrapping_sub(arm_ticks),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                isr::LINK_TX_RX_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
         }
+        self.link_tx_pending = false;
         let _ = self.phy_rx;
         Ok(())
     }
