@@ -1109,16 +1109,8 @@ fn run_data_gate(
                 break RxResult::Missed;
             }
             let until = now.wrapping_add(end.wrapping_sub(now).min(30_000));
-            let result = link::receive(
-                radio,
-                clock,
-                &mut host,
-                rx,
-                until,
-                end,
-                700,
-                &mut arm_times,
-            );
+            let result =
+                link::receive(radio, clock, &mut host, rx, until, end, 700, &mut arm_times);
             if !matches!(result, RxResult::Missed) {
                 break result;
             }
