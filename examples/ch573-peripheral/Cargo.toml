@@ -1,0 +1,79 @@
+[workspace]
+
+[package]
+name = "ch573-peripheral"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+# 360 s finite run instead of 120 s; same output path.
+long-run = []
+# Test only: retain a bounded trace of late connection responses.
+late-diag = []
+# Test only: retain received CONNECT_IND bytes for comparison with a sniffer.
+ci-compare = []
+# Test only: capture first connection windows; use channel 37 and a modified
+# scan response deadline, so this is not the normal advertising configuration.
+first-gate = ["ci-compare", "wchble/ch573-first-gate"]
+# Test only: compare the clock implementation in RAM with the normal placement.
+clock-ram-diag = []
+# Test only: measure clock-call and sampling cost before radio initialization.
+clock-bench = []
+# Test only: capture radio state at the beginning and end of the first window.
+miss-snapshot = ["first-gate", "wchble/ch573-miss-snapshot"]
+# Test only: reproduce the RXCFG18 bit seen in the vendor armed snapshot.
+rx-bit0-diag = ["wchble/ch573-rx-bit0-diag"]
+# Test only: explicitly clear that bit for the interleaved control.
+rx-bit0-clear-diag = ["wchble/ch573-rx-bit0-clear-diag"]
+# Test only: bound observed time between RX polling iterations.
+poll-gap = ["miss-snapshot", "wchble/ch573-poll-gap"]
+# Test only: observe first RX-window countdown and timer events.
+window-diag = ["ci-compare", "wchble/ch573-window-diag"]
+# Test only: watermark unused stack space to detect overlap with static RAM.
+stack-diag = []
+# Test only: passively observe the first data window of a CH585 peer.
+peer-spy = []
+# Test only: run the LinkRadio capture/reload gate, never connect.
+capture-gate = []
+# Test only: after CONNECT_IND, listen across the first two 15 ms slices of
+# the first connection interval instead of running the link.
+rx-probe = []
+# Test only: capture gate that retunes 37/38/39 with a 20 ms dwell.
+rx-sweep = []
+# Test only: skip the link, send one scheduled Empty PDU at the predicted
+# first-event anchor/channel, then log what arrives on that channel.
+blind-tx = []
+# Test only: listen on channel 37 for the CH585 fake data transmitter's PDU
+# with a fixed data-channel access address, and count hits.
+data-gate = []
+# Test only: `data-gate` with a single fixed listening AA — the FC control
+# (``0x8a3f1c2d``) or the advertising AA — for the side-switch legs.
+data-gate-fc = ["data-gate"]
+data-gate-adv = ["data-gate"]
+# Test only: after a real CONNECT_IND, listen on ch7 for the CH585 frame and
+# log how long the receiver stays deaf.
+deaf-gate = []
+# Test only: transmit the six-AA cross-check sweep for the CH585 receiver.
+tx-sweep = []
+# Test only: scan AA references against the CH585 fixed-AA transmitter.
+aa-oracle = []
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = [
+    "ch573",
+    "rt",
+    "memory-x",
+    "highcode",
+], default-features = false }
+wchble = { path = "../..", features = ["ch573", "controller"] }
+qingke-rt = "0.8.4"
+panic-halt = "1.0"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+
+[profile.release]
+strip = false
+debug = 2
+lto = true
+opt-level = "s"

@@ -38,6 +38,37 @@ adv-seq = []
 # adv-seq plus a single-channel 20 ms broadcast on ch37, for dense paired
 # captures (implies adv-seq).
 adv-ch37 = ["adv-seq"]
+# Deterministic Central for the CH573 P4 bring-up: sync on the CH573 ADV,
+# send CONNECT_IND + one LL_VERSION_IND per event on a fixed CSA #1 schedule.
+fake-central = []
+# Transmit the data-channel PDU with FC_AA on channel 37 every 10 ms, for the
+# CH573 `data-gate` AA/CRC/whitening isolation test.
+fake-data-ch37 = []
+# fake-data-ch37 with a scheduled (connection-path) start instead of the
+# unscheduled advertising pre-arm.
+fake-data-sched = ["fake-data-ch37"]
+# fake-data-ch37 alternating the ADV and FC AA every 5 ms, for the CH573
+# `data-gate` within-run AA A/B.
+fake-data-alt = ["fake-data-ch37"]
+# fake-data-ch37 with the advertising AA instead of FC, for the fixed-AA
+# control leg of the CH573 `data-gate` side-switch.
+fake-data-adv = ["fake-data-ch37"]
+# Same leg with the vendor RF_PHY AA (~ADV) or the LWNS example AA.
+fake-data-nadv = ["fake-data-ch37"]
+fake-data-lwns = ["fake-data-ch37"]
+# Bitwise-inverted FC AA, for the correlator polarity check.
+fake-data-nfc = ["fake-data-ch37"]
+# Cross the FC/ADV CRC inits on the fake-data leg (CRC confound check).
+crc-swap = ["fake-data-ch37"]
+# Cross-chip receive sweep: cycle the same six AAs the CH573 `tx-sweep`
+# transmits and count what our own RX path syncs on ch7.
+rx-sweep = []
+# Transmit one fixed failing AA so the CH573 `aa-oracle` can discover what the
+# TX engine actually emits for it.
+oracle-tx = []
+# Arm one long fixed-FC receive window and park, so the probe can read the
+# armed BB/LLE state for the cross-chip register diff.
+fc-rx = []
 
 [profile.release]
 strip = false

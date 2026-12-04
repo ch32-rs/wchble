@@ -22,7 +22,7 @@ use crate::rf::family::tables::{self, BbDevInit, Certainty, LleDevInit, RegInit,
 use crate::rf::isr::IsrState;
 use crate::rf::regs::{self, autocfg, bb, lle, lle_cmd, lle_irq, lle_mode, rfctrl, rfend};
 use crate::rf::txrx::{tx_frame_valid, RX_DMA_MIN};
-use crate::rf::{Channel, PhyMode, Radio, RfCallback};
+use crate::rf::{Channel, LinkRadio, PhyMode, Radio, RfCallback, RxState};
 use crate::time::InstantUs;
 use crate::{Error, Result};
 
@@ -186,6 +186,10 @@ pub struct Ch573Radio {
     rx_buf_len: usize,
     /// `BB_IRQLibHandler` reloads `LLE+0x60` once per window.
     rx_reloaded: bool,
+    /// `LinkRadio` capture path already reloaded this window.
+    link_reloaded: bool,
+    /// A scheduled TX can be paired with the next RX arm in this event.
+    link_tx_pending: bool,
     /// `FILTMEAS[4:0]` that `RFEND_RXFilter` wrote into `CFG50`.
     rx_filter_code: u8,
     /// Whether `RFEND_RXFilter` saw the measurement-ready bit.
@@ -298,6 +302,8 @@ impl Ch573Radio {
             rx_buf: core::ptr::null_mut(),
             rx_buf_len: 0,
             rx_reloaded: false,
+            link_reloaded: false,
+            link_tx_pending: false,
             rx_filter_code: 0,
             rx_filter_ok: false,
         })
@@ -479,6 +485,22 @@ impl Ch573Radio {
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    fn finish_shutdown(&mut self) {
+        unsafe {
+            // Only SHUT (bit7): bits[13:8] carry the TX power level on CH573.
+            regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::SHUT, rfctrl::SHUT);
+            let fectrl = regs::read(RFEND_BASE, rfend::FECTRL);
+            regs::write(RFEND_BASE, rfend::FECTRL, fectrl & rfend::FECTRL_SHUT_MASK);
+            regs::write(LLE_BASE, lle::MODE, 0);
+        }
+        self.isr.clear_rx_flags();
+        self.rx_buf = core::ptr::null_mut();
+        self.rx_buf_len = 0;
+        self.rx_reloaded = false;
+        isr::armed_store(false);
     }
 
     /// LLE IRQ flags are plain read/write: clear by writing the bits back as 0.
@@ -759,6 +781,14 @@ impl Ch573Radio {
             let st = regs::read(LLE_BASE, lle::IRQSTAT);
             let bb = regs::read(BB_BASE, bb::IRQSTAT);
             if st & (lle_irq::RX_DONE | lle_irq::RX_PKT) != 0 {
+                let cap = isr::LINK_CAPTURE_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+                if cap != 0 {
+                    // SysTick counts down on CH573.
+                    isr::LINK_DONE_LAG_TICKS.store(
+                        cap.wrapping_sub(now_ticks()),
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 // Read the PDU before clearing: once RX_DONE drops the engine
                 // may start writing the next frame into the same buffer.
                 let (len, rssi) = if buf.is_null() {
@@ -791,6 +821,7 @@ impl Ch573Radio {
                 return RxPoll::Done { len, rssi, crc_ok };
             }
             if bb & BB_PAYLOAD_EVENT != 0 {
+                isr::LINK_CAPTURE_TICKS.store(now_ticks(), core::sync::atomic::Ordering::Relaxed);
                 // Clear only the payload event: this driver samples the CRC
                 // bit at RX_DONE, and a snapshot-based write could clear a
                 // CRC error that asserts before the write lands.
@@ -863,6 +894,7 @@ impl Ch573Radio {
             self.rx_buf = rx_ptr;
             self.rx_buf_len = rxbuf.len();
             self.rx_reloaded = true;
+            isr::LINK_CAPTURE_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
             isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
             isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
             isr::RELOADED.store(true, core::sync::atomic::Ordering::Release);
@@ -957,6 +989,7 @@ impl Ch573Radio {
             self.rx_buf = rx_ptr;
             self.rx_buf_len = rxbuf.len();
             self.rx_reloaded = true;
+            isr::LINK_CAPTURE_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
             isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
             isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
             regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
@@ -984,6 +1017,8 @@ impl Ch573Radio {
     /// Shared by [`Radio::tx_basic`] (adds the cleanup tail) and
     /// [`Self::tx_then_listen`] (arms RX instead). The BLE lines are masked
     /// on success and stay masked.
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
     unsafe fn tx_window<T: InstantUs>(
         &mut self,
         clock: &T,
@@ -1173,7 +1208,7 @@ impl Ch573Radio {
                 // Same RX PHY setup `rx_basic` applies, plus the AA/CRC the
                 // vendor writes from its arm arguments.
                 regs::rmw(RFEND_BASE, rfend::FECTRL, 0, 0x2_0000);
-                regs::rmw(BB_BASE, bb::RXCFG18, 0xf900_0000, 0x2000_0000);
+                regs::rmw(BB_BASE, bb::RXCFG18, 0x0700_0000, 0x0200_0000);
                 regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
                 regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
                 regs::write(LLE_BASE, lle::CRC_AA_CFG, 0x1f);
@@ -1200,16 +1235,15 @@ impl Ch573Radio {
         isr::armed_store(true);
         unsafe {
             regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
-            // Vendor `ble_ll_hw_api_rx` order: CMD=1 then MODE=0x59.
-            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
-            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
-            // Same guarded countdown `rx_basic` uses; without it the listen
-            // ends with the leftover TX-kick window (200 us).
+            // Vendor order: program the counted window first, then CMD/MODE.
             if let Some(window) = window_half_us {
                 regs::write(LLE_BASE, lle::GUARD, 0x0000_8303);
                 regs::write(LLE_BASE, LLE_COUNT, window.max(1));
                 regs::write(LLE_BASE, lle::GUARD, 0x0000_c303);
             }
+            // `ble_ll_hw_api_rx`: CMD=1 then MODE=0x59.
+            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
         }
         if isr::INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
             isr::MODE.store(isr::RX, core::sync::atomic::Ordering::Release);
@@ -1263,6 +1297,26 @@ mod isr {
     pub static ARM_END_TICKS: AtomicU32 = AtomicU32::new(0);
     /// Every `ble_isr` entry, including ones that find no window armed.
     pub static ENTRIES: AtomicU32 = AtomicU32::new(0);
+    /// LinkRadio bring-up budgets: max stop/arm time and capture reloads.
+    pub static LINK_STOP_MAX_US: AtomicU32 = AtomicU32::new(0);
+    pub static LINK_ARM_MAX_US: AtomicU32 = AtomicU32::new(0);
+    pub static LINK_ARM_TICKS: AtomicU32 = AtomicU32::new(0);
+    /// Scheduled TX bit9 to subsequent RX arm, paired within one event.
+    pub static LINK_TX_RX_MAX_TICKS: AtomicU32 = AtomicU32::new(0);
+    pub static LINK_TX_RX_SAMPLES: AtomicU32 = AtomicU32::new(0);
+    pub static LINK_RELOADS: AtomicU32 = AtomicU32::new(0);
+    /// SysTick at the first BB payload event of the current window.
+    pub static LINK_CAPTURE_TICKS: AtomicU32 = AtomicU32::new(0);
+    /// SysTick delta from that payload event to the LLE RX_DONE read.
+    pub static LINK_DONE_LAG_TICKS: AtomicU32 = AtomicU32::new(0);
+
+    #[cfg(feature = "ch573-window-diag")]
+    pub static WINDOW_DIAG_SEEN: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "ch573-window-diag")]
+    pub static WINDOW_DIAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "ch573-window-diag")]
+    #[no_mangle]
+    pub static WINDOW_DIAG: [AtomicU32; 41] = [const { AtomicU32::new(0) }; 41];
 
     pub fn entries_add() {
         ENTRIES.fetch_add(1, Ordering::Relaxed);
@@ -1497,6 +1551,37 @@ pub fn arm_end_ticks() -> u32 {
     isr::ARM_END_TICKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Longest `LinkRadio::stop` observed, in µs (bring-up diagnostic).
+pub fn link_stop_max_us() -> u32 {
+    isr::LINK_STOP_MAX_US.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// Longest `rx_basic` arm observed, in µs. Requires `ch573-window-diag`.
+pub fn link_arm_max_us() -> u32 {
+    isr::LINK_ARM_MAX_US.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// SysTick sampled at the last `rx_basic` return. Requires `ch573-window-diag`.
+pub fn link_arm_ticks() -> u32 {
+    isr::LINK_ARM_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Maximum scheduled TX to subsequent RX arm, in ticks. Requires `ch573-window-diag`.
+pub fn link_tx_rx_max_ticks() -> u32 {
+    isr::LINK_TX_RX_MAX_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Number of paired TX / RX-arm observations. Requires `ch573-window-diag`.
+pub fn link_tx_rx_samples() -> u32 {
+    isr::LINK_TX_RX_SAMPLES.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// `LinkRadio` capture reloads performed so far (bring-up diagnostic).
+pub fn link_capture_reloads() -> u32 {
+    isr::LINK_RELOADS.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// SysTick delta from the BB payload event to the LLE RX_DONE read.
+pub fn link_done_lag_ticks() -> u32 {
+    isr::LINK_DONE_LAG_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Take a result produced by [`ble_isr`], clearing it.
 ///
 /// The next `rx_basic` discards an unconsumed result; take before re-arming.
@@ -1570,18 +1655,7 @@ impl Radio for Ch573Radio {
 
     fn shut(&mut self) {
         self.engine_stop();
-        unsafe {
-            // Only SHUT (bit7): bits[13:8] carry the TX power level on CH573.
-            regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::SHUT, rfctrl::SHUT);
-            let fectrl = regs::read(RFEND_BASE, rfend::FECTRL);
-            regs::write(RFEND_BASE, rfend::FECTRL, fectrl & rfend::FECTRL_SHUT_MASK);
-            regs::write(LLE_BASE, lle::MODE, 0);
-        }
-        self.isr.clear_rx_flags();
-        self.rx_buf = core::ptr::null_mut();
-        self.rx_buf_len = 0;
-        self.rx_reloaded = false;
-        isr::armed_store(false);
+        self.finish_shutdown();
     }
 
     fn set_channel(&mut self, channel: Channel) -> Result<()> {
@@ -1597,6 +1671,9 @@ impl Radio for Ch573Radio {
     }
 
     fn set_aa_crc(&mut self, access_address: u32, crc_init: u32) {
+        // The link configures AA/CRC before each event. Do not pair a TX
+        // that ended an event with the first arm of the following event.
+        self.link_tx_pending = false;
         self.access_address = access_address;
         self.crc_init = crc_init & 0x00ff_ffff;
     }
@@ -1632,6 +1709,7 @@ impl Radio for Ch573Radio {
     ) -> Result<()> {
         // SAFETY: same contract as `tx_window`; RF_Tx count window.
         let rc = unsafe { self.tx_window(clock, frame, start_cputime, false) };
+        self.link_tx_pending = rc.is_ok() && start_cputime.is_some();
         if rc.is_ok() || matches!(rc, Err(Error::Timeout)) {
             self.engine_stop();
             Self::clear_lle_irq(lle_irq::TX_DONE | lle_irq::CLEAR_ARM);
@@ -1656,12 +1734,16 @@ impl Radio for Ch573Radio {
     /// only stops new entries, so a preempted BLE ISR could resume after the
     /// re-arm and publish into the new window. On `Err(Busy)` the BLE lines
     /// stay masked; the next successful arm re-enables them.
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
     unsafe fn rx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
         rxbuf: &mut [u8],
         window_half_us: u32,
     ) -> Result<()> {
+        #[cfg(feature = "ch573-window-diag")]
+        let entered = clock.now_us();
         if rxbuf.is_empty() || rxbuf.as_mut_ptr() as usize & 0x3 != 0 {
             return Err(Error::InvalidState);
         }
@@ -1691,6 +1773,9 @@ impl Radio for Ch573Radio {
         // without RX_DONE would otherwise mark the next frame bad. Ones leave
         // the other bits alone (vendor `~mask` style).
         unsafe { regs::write(BB_BASE, bb::IRQSTAT, !BB_STALE_EVENTS) };
+        // `ll_slave_process` order: the access address and CRC init land in
+        // BB+0x08/BB+0x04 after channel programming, `LLE+0x04` follows the
+        // RF config, and GUARD/COUNT always precede `CMD=1`.
         self.program_channel(self.channel);
         self.apply_aa_crc_regs();
 
@@ -1701,10 +1786,15 @@ impl Radio for Ch573Radio {
             regs::rmw(RFEND_BASE, rfend::FECTRL, 0, 0x2_0000);
             regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0x2);
             regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::INIT_BIT28);
-            // RX PHY cfg: clear bits[26:25]/[23:16], keep bit24, set bit29.
-            regs::rmw(BB_BASE, bb::RXCFG18, 0xf900_0000, 0x2000_0000);
-            // Vendor `ble_ll_hw_api_rx` preserves RXCFG18 bit0 (mask 0x7c).
+            // Vendor `ble_ll_hw_api_rx`/`ll_slave_process`: clear bits[26:24],
+            // set bit25 (0x0200_0000; instruction bytes 37 08 00 02).
+            regs::rmw(BB_BASE, bb::RXCFG18, 0x0700_0000, 0x0200_0000);
+            // `andi -0x7d` clears bits[6:2] while preserving bits[1:0].
             regs::rmw(BB_BASE, bb::RXCFG18, 0x7c, 0x18);
+            #[cfg(feature = "ch573-rx-bit0-diag")]
+            regs::rmw(BB_BASE, bb::RXCFG18, 0, 1);
+            #[cfg(feature = "ch573-rx-bit0-clear-diag")]
+            regs::rmw(BB_BASE, bb::RXCFG18, 1, 0);
             // BLE RX runs in channel-number mode.
             regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
             // Vendor BLE RX uses TX's 0x1f AA/CRC cfg, not `RF_Rx`'s 0x1e.
@@ -1713,6 +1803,8 @@ impl Radio for Ch573Radio {
             self.rx_buf = rx_ptr;
             self.rx_buf_len = rxbuf.len();
             self.rx_reloaded = false;
+            self.link_reloaded = false;
+            isr::LINK_CAPTURE_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
             // Publish for the interrupt path; harmless when polling instead.
             isr::BUF.store(rx_ptr as usize, core::sync::atomic::Ordering::Release);
             isr::BUF_LEN.store(rxbuf.len(), core::sync::atomic::Ordering::Release);
@@ -1728,14 +1820,25 @@ impl Radio for Ch573Radio {
             isr::TIMEOUT.store(false, core::sync::atomic::Ordering::Release);
             isr::armed_store(true);
             regs::write(DMA_BASE, dma_reg::RXBUFPTR, Self::dma_off(rx_ptr as usize));
-            // EVT `ble_ll_hw_api_rx` order: CMD=1 then MODE=0x59.
-            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
-            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
-            // EVT `ll_scan_process` arms the listen window as a guarded DMA
-            // block, exactly like TX. A bare COUNT store does not fire.
+            // Vendor `ll_slave_process` (state 0xd0) arms the counted window
+            // before starting the engine: GUARD 0x8303, COUNT, GUARD 0xc303,
+            // then CMD=1, MODE=0x59. A bare COUNT store does not fire.
             regs::write(LLE_BASE, lle::GUARD, 0x0000_8303);
             regs::write(LLE_BASE, LLE_COUNT, window_half_us.max(1));
             regs::write(LLE_BASE, lle::GUARD, 0x0000_c303);
+            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+            #[cfg(feature = "ch573-window-diag")]
+            {
+                use core::sync::atomic::Ordering::Relaxed;
+                let first = !isr::WINDOW_DIAG_SEEN.swap(true, Relaxed);
+                isr::WINDOW_DIAG_ACTIVE.store(first, Relaxed);
+                if first {
+                    isr::WINDOW_DIAG[0].store(window_half_us, Relaxed);
+                    isr::WINDOW_DIAG[1].store(regs::read(LLE_BASE, LLE_COUNT), Relaxed);
+                    isr::WINDOW_DIAG[2].store(now_ticks(), Relaxed);
+                }
+            }
         }
 
         // Arm only. Completion paths: `rx_poll`, or `ble_isr` when
@@ -1747,6 +1850,22 @@ impl Radio for Ch573Radio {
             // dispatch into an unconfigured vector.
             unsafe { unmask_ble_lines() };
         }
+        #[cfg(feature = "ch573-window-diag")]
+        {
+            let spent = clock.now_us().wrapping_sub(entered);
+            isr::LINK_ARM_MAX_US.fetch_max(spent, core::sync::atomic::Ordering::Relaxed);
+            let arm_ticks = now_ticks();
+            isr::LINK_ARM_TICKS.store(arm_ticks, core::sync::atomic::Ordering::Relaxed);
+            if self.link_tx_pending {
+                let kick = isr::TX_EXIT_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+                isr::LINK_TX_RX_MAX_TICKS.fetch_max(
+                    kick.wrapping_sub(arm_ticks),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                isr::LINK_TX_RX_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.link_tx_pending = false;
         let _ = self.phy_rx;
         Ok(())
     }
@@ -1764,5 +1883,215 @@ impl Radio for Ch573Radio {
     /// CRC verdict of the last packet (vendor `ble_ll_chkcrc` bit5 test).
     fn crc_ok(&self) -> bool {
         isr::CRC_OK.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+// Test-only snapshots are written outside the polling loop. The first sample
+// still adds MMIO reads after arming, so this image requires an uninstrumented
+// control and must never be treated as a zero-overhead measurement.
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+const P4_SNAPSHOT_CAP: usize = if cfg!(feature = "ch573-poll-gap") {
+    1
+} else {
+    2
+};
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+#[no_mangle]
+pub static mut P4_MISS_SNAPSHOT: [[u32; 22]; P4_SNAPSHOT_CAP] = [[0; 22]; P4_SNAPSHOT_CAP];
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+static mut P4_MISS_SLOT: usize = P4_SNAPSHOT_CAP;
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+static mut P4_MISS_NEXT: usize = 0;
+
+#[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+#[no_mangle]
+pub static mut P4_POLL_GAP: [[u32; 2]; 1] = [[0; 2]; 1];
+
+#[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+#[inline(never)]
+fn p4_save_poll_gap(max_gap: u32, samples: u32) {
+    unsafe {
+        let slot = P4_MISS_SLOT;
+        if slot < P4_SNAPSHOT_CAP {
+            P4_POLL_GAP[slot] = [max_gap, samples];
+        }
+    }
+}
+
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+#[inline(never)]
+#[link_section = ".highcode"]
+fn p4_miss_snapshot(second: bool) {
+    unsafe {
+        let slot = P4_MISS_SLOT;
+        if slot >= P4_SNAPSHOT_CAP {
+            return;
+        }
+        let offset = if second { 11 } else { 0 };
+        let dst = core::ptr::addr_of_mut!(P4_MISS_SNAPSHOT)
+            .cast::<u32>()
+            .add(slot * 22 + offset);
+        let values = [
+            regs::read(0xE000_F004, 0),
+            regs::read(LLE_BASE, 0x60),
+            regs::read(LLE_BASE, lle::CMD),
+            regs::read(LLE_BASE, lle::MODE),
+            regs::read(LLE_BASE, lle::IRQSTAT),
+            regs::read(BB_BASE, bb::IRQSTAT),
+            regs::read(RFEND_BASE, rfend::FECTRL),
+            regs::read(BB_BASE, bb::RFCTRL),
+            regs::read(BB_BASE, bb::ACCESSADDR),
+            regs::read(BB_BASE, bb::CRCINIT),
+            regs::read(BB_BASE, bb::RXCFG18),
+        ];
+        for (i, value) in values.into_iter().enumerate() {
+            dst.add(i).write_volatile(value);
+        }
+    }
+}
+
+/// Connection-event primitives for the shared `ll::link` loop.
+///
+/// The polling path ([`Ch573Radio::rx_poll`]) consumes a frame; these methods
+/// only observe, so the shared loop can arm, extend on capture and stop with
+/// its own timing. Do not mix both on one window.
+impl LinkRadio for Ch573Radio {
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_begin_snapshot(&mut self, first: bool) {
+        unsafe { P4_MISS_SLOT = if first { P4_MISS_NEXT } else { P4_SNAPSHOT_CAP } }
+    }
+
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_end_snapshot(&mut self) {
+        unsafe {
+            if P4_MISS_SLOT < P4_SNAPSHOT_CAP {
+                P4_MISS_NEXT += 1;
+            }
+            P4_MISS_SLOT = P4_SNAPSHOT_CAP;
+        }
+    }
+
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_snapshot(&mut self, second: bool) {
+        p4_miss_snapshot(second);
+    }
+
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_snapshot_active(&mut self) -> bool {
+        unsafe { P4_MISS_SLOT < P4_SNAPSHOT_CAP }
+    }
+
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_raw_ticks(&mut self) -> u32 {
+        unsafe { regs::read(0xE000_F004, 0) }
+    }
+
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_save_poll_gap(&mut self, max_gap: u32, samples: u32) {
+        p4_save_poll_gap(max_gap, samples);
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn clear_rx_status(&mut self) {
+        // Upper LLE bits are plain R/W state; `clear_lle_irq` is RMW on purpose.
+        Self::clear_lle_irq(0xffff);
+        unsafe { regs::write(BB_BASE, bb::IRQSTAT, !BB_STALE_EVENTS) };
+        self.link_reloaded = false;
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn rx_state(&mut self) -> RxState {
+        let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+        let done = st & (lle_irq::RX_DONE | lle_irq::RX_PKT) != 0;
+        let mut bb = unsafe { regs::read(BB_BASE, bb::IRQSTAT) };
+        #[cfg(feature = "ch573-window-diag")]
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            if isr::WINDOW_DIAG_ACTIVE.load(Relaxed) {
+                let count = unsafe { regs::read(LLE_BASE, LLE_COUNT) };
+                // Diagnostic image runs at 60 MHz. Store count+1 so a
+                // sampled zero is distinguishable from an unfilled slot.
+                let elapsed = isr::WINDOW_DIAG[2].load(Relaxed).wrapping_sub(now_ticks());
+                for (index, threshold) in [60_000u32, 120_000, 180_000, 300_000, 540_000]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if elapsed >= threshold && isr::WINDOW_DIAG[6 + index].load(Relaxed) == 0 {
+                        isr::WINDOW_DIAG[6 + index].store(count.wrapping_add(1), Relaxed);
+                        isr::WINDOW_DIAG[11 + index].store(elapsed, Relaxed);
+                        let base = 16 + index * 5;
+                        unsafe {
+                            isr::WINDOW_DIAG[base].store(regs::read(LLE_BASE, lle::MODE), Relaxed);
+                            isr::WINDOW_DIAG[base + 1]
+                                .store(regs::read(LLE_BASE, lle::CMD), Relaxed);
+                            isr::WINDOW_DIAG[base + 2]
+                                .store(regs::read(BB_BASE, bb::RFCTRL), Relaxed);
+                            isr::WINDOW_DIAG[base + 3]
+                                .store(regs::read(RFEND_BASE, rfend::FECTRL), Relaxed);
+                            isr::WINDOW_DIAG[base + 4].store(bb, Relaxed);
+                        }
+                    }
+                }
+                if count == 0 && isr::WINDOW_DIAG[3].load(Relaxed) == 0 {
+                    isr::WINDOW_DIAG[3].store(now_ticks(), Relaxed);
+                    isr::WINDOW_DIAG[5].store(bb, Relaxed);
+                }
+                if bb & BB_TIMER1_EVENT != 0 && isr::WINDOW_DIAG[4].load(Relaxed) == 0 {
+                    isr::WINDOW_DIAG[4].store(now_ticks(), Relaxed);
+                }
+            }
+        }
+        if done {
+            // The frame may have completed between the two reads; the CRC bit
+            // that matters is the one the RX_DONE frame left behind.
+            bb = unsafe { regs::read(BB_BASE, bb::IRQSTAT) };
+        }
+        RxState {
+            done,
+            crc_ok: bb & BB_CRC_ERR == 0,
+            captured: bb & BB_PAYLOAD_EVENT != 0,
+        }
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn note_capture(&mut self, _now_us: u32) {
+        // BB IRQ status is write-zero-to-clear: ones leave the other flags
+        // alone. Reload once; a second call is a no-op.
+        unsafe { regs::write(BB_BASE, bb::IRQSTAT, !BB_PAYLOAD_EVENT) };
+        if !self.link_reloaded {
+            unsafe {
+                regs::write(LLE_BASE, LLE_COUNT, Self::rx_reload_count(self.rx_buf_len));
+            }
+            self.link_reloaded = true;
+            isr::LINK_RELOADS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
+        let entered = clock.now_us();
+        unsafe {
+            regs::rmw(LLE_BASE, lle::MODE, lle_mode::DIR_MASK, 0);
+            regs::rmw(LLE_BASE, lle::CMD, 0, lle_cmd::FORCE_STOP);
+        }
+        while unsafe { regs::read(LLE_BASE, lle::CMD) } & (lle_cmd::BUSY_MASK | lle_cmd::FORCE_STOP)
+            != 0
+        {
+            if clock.now_us().wrapping_sub(entered) >= 100 {
+                return false;
+            }
+        }
+        self.finish_shutdown();
+        let spent = clock.now_us().wrapping_sub(entered);
+        isr::LINK_STOP_MAX_US.fetch_max(spent, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_arch = "riscv32")]
+        unsafe {
+            core::arch::asm!("fence iorw, iorw", options(nostack));
+        }
+        true
     }
 }

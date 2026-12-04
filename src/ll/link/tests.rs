@@ -1471,7 +1471,7 @@ fn host_reply_is_selected_in_the_same_event_and_retransmitted_verbatim() {
 #[test]
 fn a_pending_control_reply_defers_the_acl_reply_to_the_next_event() {
     let mut h = Harness::new();
-    h.session.pending_control = Some(DataPdu::new(3, &[0x07, 0xff]).unwrap());
+    h.session.pending_control = Some(ControlPdu::unknown(0xff));
     h.host
         .acl_replies
         .push_back(Some(AclReply::new(2, &[0x44]).unwrap()));

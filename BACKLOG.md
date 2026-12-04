@@ -91,6 +91,51 @@ See [`examples/ch585-trouble-gatt/README.md`](examples/ch585-trouble-gatt/README
 for the GATT contract, test commands, counters and detailed validation boundaries.
 Raw captures and experiment records remain local; they are not required to build.
 
+## CH573 P4 — experimental delivery and remaining acceptance
+
+PR #48 provides an experimental peripheral link and diagnostics. P4 is **not
+accepted**: a single 20-second Android connection and a matched first-window
+capture establish that traffic can pass, not that establishment is reliable.
+The later board run recorded first-anchor failures, late TX and an early
+disconnect. The exact diagnostic image for the matched capture predates the
+current branch. Evidence and constraints: `examples/ch573-peripheral/README.md`,
+`local-docs/results/ch573-p4-review2-20261204/observations.md` and
+`local-docs/results/ch573-p4-clock-comparison-20261204/observations.md` (the
+local results are not tracked).
+
+- [ ] Investigate first-window misses and late transmissions with an
+  independently verified on-air peer and matched board/sniffer traces. Check
+  the receiver and synchronization path against the working vendor baseline;
+  avoid treating synthetic traffic that has not been independently captured
+  as proof of a receive failure.
+- [ ] Measure and evaluate RAM/Flash placement of the generated TX, stop,
+  clock and copy paths, the cost of always-on counters, and a minimal
+  per-window stop. Check RAM/stack headroom and use controlled hardware
+  comparisons before claiming any change improves timing. Repeated RXCFG18
+  writes and register ordering likewise need hardware evidence before removal.
+- [ ] Complete repeated Android and macOS connect/hold/disconnect cycles with
+  independent PDU traces, silent-peer supervision and re-advertising,
+  reconnection and LL control/parameter-update acceptance. Regress CH585 and
+  CH573 P3b after shared or RF changes. Record failures, exact commit, image
+  hash, commands, probe and raw captures.
+- [ ] Fix the CH585 fake central's target address for this example and verify
+  its CONNECT_IND and subsequent data frames independently on air, including
+  interframe timing, before using it as a controlled P4 peer.
+- [ ] Review how CRC-valid but otherwise invalid LL packets affect SN/NESN
+  against the Core specification and encryption/backpressure rules; add shared
+  layer regression coverage before changing existing behavior.
+- [ ] The P4 example is not a complete Host: fragmentation, SMP and other
+  unsupported CIDs may end a connection. Review response handling and malformed
+  ATT requests against the Core specification when extending interoperability;
+  pairing and GATT belong to P5, not this experimental example.
+- [ ] Validate the longer diagnostic receive windows and supported feature
+  combinations on air; use non-instrumented controls because register and poll
+  measurements perturb timing. Investigate the previously intermittent
+  parallel HCI unit-test failure before relying on parallel test results.
+
+P5 prototyping may proceed, but results that depend on an unstable P4 link
+must be identified as experimental; moving on does not close the P4 gate.
+
 ## Protocol-priority work queue (2026-11-25)
 
 The Core spec makes a feature mandatory only when its role, command or

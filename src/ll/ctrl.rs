@@ -55,7 +55,7 @@ pub struct ControlPdu {
 }
 
 impl ControlPdu {
-    fn new(payload: &[u8]) -> Self {
+    pub(crate) fn new(payload: &[u8]) -> Self {
         debug_assert!(payload.len() <= 27);
         let mut pdu = Self {
             bytes: [0; 27],

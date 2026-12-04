@@ -40,6 +40,9 @@ compile_error!(
     "enable at most one chip feature (`ch32v208`, `ch572`, `ch573`, `ch583`, `ch585`, `ch592`, or `ch595`)"
 );
 
+#[cfg(all(feature = "ch573-rx-bit0-diag", feature = "ch573-rx-bit0-clear-diag"))]
+compile_error!("enable only one CH573 RX bit-0 diagnostic setting");
+
 pub mod ota;
 pub mod rf;
 pub mod storage;

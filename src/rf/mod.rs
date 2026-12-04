@@ -141,6 +141,25 @@ pub struct RxState {
 /// loop. [`Radio`] only arms a window; the loop also needs these primitives so
 /// it can run against a fake backend as well as the CH58x/CH59x hardware.
 pub trait LinkRadio: Radio {
+    // Optional first-window instrumentation. Normal builds have no hooks or
+    // diagnostic overhead; the backend owns register access and storage.
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_begin_snapshot(&mut self, _first: bool) {}
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_end_snapshot(&mut self) {}
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_snapshot(&mut self, _second: bool) {}
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_snapshot_active(&mut self) -> bool {
+        false
+    }
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_raw_ticks(&mut self) -> u32 {
+        0
+    }
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_save_poll_gap(&mut self, _max_gap: u32, _samples: u32) {}
+
     /// Clear the BB receive status latch before arming a window.
     fn clear_rx_status(&mut self);
     /// Current receive state for the polling loop.
