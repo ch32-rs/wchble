@@ -957,7 +957,8 @@ impl LinkHost for P4Host<'_> {
         put(LAST_TX_LEN, payload.len() as u32);
         let mut out = [0u8; P3_PAYLOAD_LIMIT];
         match upper::reply(payload, &mut out) {
-            Ok(len) => AclReply::new(2, &out[..len]),
+            Ok(Some(len)) => AclReply::new(2, &out[..len]),
+            Ok(None) => None,
             Err(()) => Some(AclReply::terminate(0x13)),
         }
     }

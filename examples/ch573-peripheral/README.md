@@ -4,7 +4,9 @@ This example exercises the shared peripheral Link Layer on CH573: connectable
 legacy 1M advertising, `CONNECT_IND`, CSA #1 connection events, reliable
 empty/data PDUs and the implemented LL control procedures. It is a bring-up
 example, not a complete Bluetooth controller or a GATT server. Incidental ATT
-and LE signalling requests receive explicit minimal responses; application
+and LE signalling requests receive explicit minimal responses; unsupported ATT
+commands and LE signalling rejects are ignored. Fragmentation and other CIDs
+are not supported and may terminate the connection. Application
 services, pairing, encryption, HCI, multiple connections, CSA #2, 2M and DLE
 are outside its scope.
 
@@ -44,9 +46,10 @@ Pass `--diagnostics` to `read_stats.py` to print any available raw trace arrays.
 ## Timing and evidence
 
 **P4 is in progress and is not accepted.** The advertising-AA capture gate has
-one 16-frame sample correlated with an independent sniffer. The data-channel
-capture gate still needs a matching first-window air packet and board RX/CRC
-observation. First-anchor failures, late transmissions and the controlled
+one 16-frame sample correlated with an independent sniffer. One data-channel
+diagnostic sample matched a first-window air packet and board RX/CRC observation;
+it does not establish repeatability and was taken with a different image.
+First-anchor failures, late transmissions and the controlled
 silent-peer supervision test remain open. The current test-only features are
 bring-up instrumentation and need review and cleanup before final acceptance.
 
@@ -55,8 +58,8 @@ The advertising path uses a chained receive window and responds to a valid
 the example switches exclusively to the `LinkRadio` polling path; it does not
 mix `rx_poll` with `LinkRadio` during a connection window. Advertising uses a
 0–10 ms pseudorandom timing delay; that generator is not a security random
-source. The radio's scheduled transmit preparation and the link's PDU copy
-run from RAM to meet the exchange deadline.
+source. Some radio and link routines run from RAM, but their generated code
+still calls helpers in flash; placement alone does not establish deadline compliance.
 
 In one Android run with a uniquely addressed target, the phone held a
 connection for 20 seconds and requested a priority change. A sniffer captured
