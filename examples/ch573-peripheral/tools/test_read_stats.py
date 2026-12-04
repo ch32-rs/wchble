@@ -6,6 +6,11 @@ import read_stats
 
 
 class SymbolTests(unittest.TestCase):
+    def test_unmeasured_tx_to_rx_is_not_reported_as_zero(self):
+        self.assertIn('disabled', read_stats.field_value('tx_to_rx_max_us', 0, False, None))
+        self.assertIn('no paired samples', read_stats.field_value('tx_to_rx_max_us', 0, True, 0))
+        self.assertIn('0x00000000', read_stats.field_value('tx_to_rx_max_us', 0, True, 1))
+
     def test_gate_stats_does_not_shadow_main_stats(self):
         table = (
             '200043b0 g O .bss 0000000c GATE_STATS\n'

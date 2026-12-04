@@ -71,6 +71,15 @@ def read_word(args, address):
     raise SystemExit(f'no word at {address:#x}')
 
 
+def field_value(name, value, arm_available, samples):
+    if (name == 'arm_max_us' and not arm_available) or (
+            name == 'tx_to_rx_max_us' and samples is None):
+        return 'unavailable (window diagnostics disabled)'
+    if name == 'tx_to_rx_max_us' and samples == 0:
+        return 'unavailable (no paired samples)'
+    return f'{value:10} 0x{value:08x}'
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('elf', nargs='?', default=DEFAULT_ELF)
@@ -97,12 +106,10 @@ def main():
         raise SystemExit(f'bad magic {words[0]:#x}')
     arm_address = symbol(args.elf, 'LINK_ARM_MAX_US', required=False)
     samples_address = symbol(args.elf, 'LINK_TX_RX_SAMPLES', required=False)
+    samples = None if samples_address is None else read_word(args, samples_address)
     for name, index in FIELDS:
-        if (name == 'arm_max_us' and arm_address is None) or (
-                name == 'tx_to_rx_max_us' and samples_address is None):
-            print(f'{name:24} unavailable (window diagnostics disabled)')
-        else:
-            print(f'{name:24} {words[index]:10} 0x{words[index]:08x}')
+        value = field_value(name, words[index], arm_address is not None, samples)
+        print(f'{name:24} {value}')
     if words[2] != 9:
         print('WARNING: stage is not 9 (run did not park cleanly)')
 

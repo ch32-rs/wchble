@@ -78,8 +78,11 @@ scan-response deadline. `miss-snapshot` and `poll-gap` add measurements in or
 around the receive window, which perturb timing and consume RAM. The RX bit 0
 features force opposing experimental settings; enable at most one. The clock
 features are placement and measurement experiments, not connection fixes.
+Images with `ci-compare` retain the latest four connection summaries, while
+the four saved CONNECT_IND packets are the first four; use their timestamps
+and connection identifiers when correlating a run.
 The CH573 RAM budget also limits combinations: `window-diag` with `late-diag`,
 `miss-snapshot` or `poll-gap`, and `late-diag` with `miss-snapshot` or
 `poll-gap`, do not fit the stack reservation in the current release build.
-`window-diag,first-gate` fits with only a few bytes of static headroom; a
-successful link does not establish a safe runtime stack margin.
+`window-diag,first-gate` also exceeds that reservation with the current
+image. A successful link does not establish a safe runtime stack margin.

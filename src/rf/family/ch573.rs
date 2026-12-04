@@ -1886,12 +1886,111 @@ impl Radio for Ch573Radio {
     }
 }
 
+// Test-only snapshots are written outside the polling loop. The first sample
+// still adds MMIO reads after arming, so this image requires an uninstrumented
+// control and must never be treated as a zero-overhead measurement.
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+const P4_SNAPSHOT_CAP: usize = if cfg!(feature = "ch573-poll-gap") {
+    1
+} else {
+    2
+};
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+#[no_mangle]
+pub static mut P4_MISS_SNAPSHOT: [[u32; 22]; P4_SNAPSHOT_CAP] = [[0; 22]; P4_SNAPSHOT_CAP];
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+static mut P4_MISS_SLOT: usize = P4_SNAPSHOT_CAP;
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+static mut P4_MISS_NEXT: usize = 0;
+
+#[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+#[no_mangle]
+pub static mut P4_POLL_GAP: [[u32; 2]; 1] = [[0; 2]; 1];
+
+#[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+#[inline(never)]
+fn p4_save_poll_gap(max_gap: u32, samples: u32) {
+    unsafe {
+        let slot = P4_MISS_SLOT;
+        if slot < P4_SNAPSHOT_CAP {
+            P4_POLL_GAP[slot] = [max_gap, samples];
+        }
+    }
+}
+
+#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+#[inline(never)]
+#[link_section = ".highcode"]
+fn p4_miss_snapshot(second: bool) {
+    unsafe {
+        let slot = P4_MISS_SLOT;
+        if slot >= P4_SNAPSHOT_CAP {
+            return;
+        }
+        let offset = if second { 11 } else { 0 };
+        let dst = core::ptr::addr_of_mut!(P4_MISS_SNAPSHOT)
+            .cast::<u32>()
+            .add(slot * 22 + offset);
+        let values = [
+            regs::read(0xE000_F004, 0),
+            regs::read(LLE_BASE, 0x60),
+            regs::read(LLE_BASE, lle::CMD),
+            regs::read(LLE_BASE, lle::MODE),
+            regs::read(LLE_BASE, lle::IRQSTAT),
+            regs::read(BB_BASE, bb::IRQSTAT),
+            regs::read(RFEND_BASE, rfend::FECTRL),
+            regs::read(BB_BASE, bb::RFCTRL),
+            regs::read(BB_BASE, bb::ACCESSADDR),
+            regs::read(BB_BASE, bb::CRCINIT),
+            regs::read(BB_BASE, bb::RXCFG18),
+        ];
+        for (i, value) in values.into_iter().enumerate() {
+            dst.add(i).write_volatile(value);
+        }
+    }
+}
+
 /// Connection-event primitives for the shared `ll::link` loop.
 ///
 /// The polling path ([`Ch573Radio::rx_poll`]) consumes a frame; these methods
 /// only observe, so the shared loop can arm, extend on capture and stop with
 /// its own timing. Do not mix both on one window.
 impl LinkRadio for Ch573Radio {
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_begin_snapshot(&mut self, first: bool) {
+        unsafe { P4_MISS_SLOT = if first { P4_MISS_NEXT } else { P4_SNAPSHOT_CAP } }
+    }
+
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_end_snapshot(&mut self) {
+        unsafe {
+            if P4_MISS_SLOT < P4_SNAPSHOT_CAP {
+                P4_MISS_NEXT += 1;
+            }
+            P4_MISS_SLOT = P4_SNAPSHOT_CAP;
+        }
+    }
+
+    #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+    fn diag_snapshot(&mut self, second: bool) {
+        p4_miss_snapshot(second);
+    }
+
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_snapshot_active(&mut self) -> bool {
+        unsafe { P4_MISS_SLOT < P4_SNAPSHOT_CAP }
+    }
+
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_raw_ticks(&mut self) -> u32 {
+        unsafe { regs::read(0xE000_F004, 0) }
+    }
+
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    fn diag_save_poll_gap(&mut self, max_gap: u32, samples: u32) {
+        p4_save_poll_gap(max_gap, samples);
+    }
+
     #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
     #[inline(never)]
     fn clear_rx_status(&mut self) {

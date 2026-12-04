@@ -672,7 +672,9 @@ pub static mut CI_ARM_TRACE: [[u32; 4]; 8] = [[0; 4]; 8];
 #[no_mangle]
 #[used]
 pub static mut CI_ARM_COUNT: u32 = 0;
-const CI_LOG_CAP: usize = if cfg!(feature = "ci-compare") { 8 } else { 32 };
+// Diagnostic images reserve more stack by keeping only the latest four
+// connection summaries, matching the four saved CONNECT_IND packets.
+const CI_LOG_CAP: usize = if cfg!(feature = "ci-compare") { 4 } else { 32 };
 /// Per-connection outcome: wo | hop<<8 | win<<16 | first<<24.
 #[no_mangle]
 #[used]

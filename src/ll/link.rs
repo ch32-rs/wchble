@@ -786,72 +786,6 @@ impl<E: AesEngine> Session<E> {
     }
 }
 
-// Test-only snapshots are written outside the polling loop. The first sample
-// still adds MMIO reads after arming, so this image requires an uninstrumented
-// control and must never be treated as a zero-overhead measurement.
-#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-const P4_SNAPSHOT_CAP: usize = if cfg!(feature = "ch573-poll-gap") {
-    1
-} else {
-    2
-};
-#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-#[no_mangle]
-pub static mut P4_MISS_SNAPSHOT: [[u32; 22]; P4_SNAPSHOT_CAP] = [[0; 22]; P4_SNAPSHOT_CAP];
-#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-static mut P4_MISS_SLOT: usize = P4_SNAPSHOT_CAP;
-#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-static mut P4_MISS_NEXT: usize = 0;
-
-#[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-#[no_mangle]
-pub static mut P4_POLL_GAP: [[u32; 2]; 1] = [[0; 2]; 1];
-
-#[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-#[inline(never)]
-fn p4_save_poll_gap(max_gap: u32, samples: u32) {
-    unsafe {
-        let slot = P4_MISS_SLOT;
-        if slot < P4_SNAPSHOT_CAP {
-            P4_POLL_GAP[slot] = [max_gap, samples];
-        }
-    }
-}
-
-#[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-#[inline(never)]
-#[link_section = ".highcode"]
-fn p4_miss_snapshot(second: bool) {
-    use crate::rf::family::ch573::{BB_BASE, LLE_BASE, RFEND_BASE};
-    use crate::rf::regs::{self, bb, lle, rfend};
-    unsafe {
-        let slot = P4_MISS_SLOT;
-        if slot >= P4_SNAPSHOT_CAP {
-            return;
-        }
-        let offset = if second { 11 } else { 0 };
-        let dst = core::ptr::addr_of_mut!(P4_MISS_SNAPSHOT)
-            .cast::<u32>()
-            .add(slot * 22 + offset);
-        let values = [
-            regs::read(0xE000_F004, 0),
-            regs::read(LLE_BASE, 0x60),
-            regs::read(LLE_BASE, lle::CMD),
-            regs::read(LLE_BASE, lle::MODE),
-            regs::read(LLE_BASE, lle::IRQSTAT),
-            regs::read(BB_BASE, bb::IRQSTAT),
-            regs::read(RFEND_BASE, rfend::FECTRL),
-            regs::read(BB_BASE, bb::RFCTRL),
-            regs::read(BB_BASE, bb::ACCESSADDR),
-            regs::read(BB_BASE, bb::CRCINIT),
-            regs::read(BB_BASE, bb::RXCFG18),
-        ];
-        for (i, value) in values.into_iter().enumerate() {
-            dst.add(i).write_volatile(value);
-        }
-    }
-}
-
 /// Arm RX and wait for this exchange's frame.
 #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
 #[inline(never)]
@@ -886,16 +820,15 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     }
     arm_times[1] = clock.now_us();
     #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-    p4_miss_snapshot(false);
+    radio.diag_snapshot(false);
     host.stat_inc(STAT_RX_ARM);
     let mut capture = None;
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-    let (mut poll_last, mut poll_max, mut poll_samples) =
-        (unsafe { crate::rf::regs::read(0xE000_F004, 0) }, 0u32, 0u32);
+    let (mut poll_last, mut poll_max, mut poll_samples) = (radio.diag_raw_ticks(), 0u32, 0u32);
     let (end, crc_ok) = loop {
         #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-        if unsafe { P4_MISS_SLOT < P4_SNAPSHOT_CAP } {
-            let current = unsafe { crate::rf::regs::read(0xE000_F004, 0) };
+        if radio.diag_snapshot_active() {
+            let current = radio.diag_raw_ticks();
             poll_max = poll_max.max(poll_last.wrapping_sub(current));
             poll_last = current;
             poll_samples = poll_samples.saturating_add(1);
@@ -905,7 +838,7 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
         if reached(now, expires) {
             let stopped = radio.stop(clock);
             #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-            p4_save_poll_gap(poll_max, poll_samples);
+            radio.diag_save_poll_gap(poll_max, poll_samples);
             return if stopped {
                 RxResult::Missed
             } else {
@@ -925,10 +858,10 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
         };
         if expired {
             #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-            p4_miss_snapshot(true);
+            radio.diag_snapshot(true);
             let stopped = radio.stop(clock);
             #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-            p4_save_poll_gap(poll_max, poll_samples);
+            radio.diag_save_poll_gap(poll_max, poll_samples);
             return if stopped {
                 RxResult::Missed
             } else {
@@ -938,7 +871,7 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     };
     let stopped = radio.stop(clock);
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-    p4_save_poll_gap(poll_max, poll_samples);
+    radio.diag_save_poll_gap(poll_max, poll_samples);
     if !stopped {
         return RxResult::Stopped;
     }
@@ -1113,13 +1046,7 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             .rx_capture_timeout_us()
             .unwrap_or_else(|| s.conn.rx_complete_allowance_us() + 64);
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-        unsafe {
-            P4_MISS_SLOT = if event == 0 && first_exchange {
-                P4_MISS_NEXT
-            } else {
-                P4_SNAPSHOT_CAP
-            };
-        }
+        radio.diag_begin_snapshot(event == 0 && first_exchange);
         let rx_result = receive(
             radio,
             clock,
@@ -1131,12 +1058,7 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             &mut arm_times,
         );
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-        unsafe {
-            if P4_MISS_SLOT < P4_SNAPSHOT_CAP {
-                P4_MISS_NEXT += 1;
-            }
-            P4_MISS_SLOT = P4_SNAPSHOT_CAP;
-        }
+        radio.diag_end_snapshot();
         let packet = match rx_result {
             RxResult::Packet(packet) => packet,
             RxResult::Missed => {
