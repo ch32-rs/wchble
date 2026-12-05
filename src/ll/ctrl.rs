@@ -469,7 +469,10 @@ impl ControlState {
     /// leaves, so it runs inside the peer's response window. From flash a cold
     /// LL_LENGTH_REQ took 52 us here (ch585-trouble-gatt, tx_late events);
     /// the crypto/AES paths use the same section for the same reason.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn on_pdu<C: LinkTiming>(
         &mut self,
         conn: &mut C,

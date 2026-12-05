@@ -74,6 +74,10 @@ ch592 = []
 ch595 = []
 # Soft HCI + LL surface for Trouble Host (`ExternalController` + runner).
 controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:embedded-io"]
+# Small static HCI rings for MCUs that also carry the Host in a few KiB of
+# SRAM (CH573: 18 KiB). Cuts per-link events 16->4, RX 5->2, ACL 5->2 and
+# controller command slots 4->2. Not for throughput tests.
+small-ram = []
 # PHY scheduler helpers (can be used without full controller).
 phy = []
 # Host-side HID-over-GATT report-map parsing (chip independent).

@@ -189,7 +189,10 @@ impl LinkSequence {
     /// Only the on-air bytes are copied, including for empty retransmissions.
     /// The returned length and the PDU length octet delimit the valid bytes;
     /// the retained backing store may contain stale bytes after that boundary.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
         if !self.outstanding_valid {

@@ -11,11 +11,22 @@ use super::transport::{self, LinkKey, Packet};
 /// DLE on-air maximum of 251 octets. The Host may still hand over smaller
 /// packets, and the LL fragments them to the negotiated on-air length.
 pub const ACL_DATA_PACKET_LENGTH: usize = 251;
+/// Per-link rings sized for a Host and Controller on a small MCU; every slot
+/// holds a 260-byte HCI packet, so the defaults cost about 7 KiB per link.
+#[cfg(feature = "small-ram")]
+pub const ACL_CREDITS: usize = 1;
+#[cfg(not(feature = "small-ram"))]
 pub const ACL_CREDITS: usize = 5;
 /// Scan reports share this queue with lifecycle events. Two slots stay
 /// reserved for Connection/Disconnection Complete.
+#[cfg(feature = "small-ram")]
+const EVENT_CAPACITY: usize = 4;
+#[cfg(not(feature = "small-ram"))]
 const EVENT_CAPACITY: usize = 16;
 const LIFECYCLE_RESERVE: usize = 2;
+#[cfg(feature = "small-ram")]
+const RX_CAPACITY: usize = 1;
+#[cfg(not(feature = "small-ram"))]
 const RX_CAPACITY: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

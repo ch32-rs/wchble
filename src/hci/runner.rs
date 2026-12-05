@@ -190,6 +190,7 @@ pub struct SoftRunner {
     /// Slot 0. Kept as a named field so N=1 callers keep their wiring.
     pub bridge: ConnectionBridge,
     /// Slot 1, used by the second link. Idle until a session publishes into it.
+    #[cfg(not(feature = "small-ram"))]
     slot1: ConnectionBridge,
     /// Next slot to poll for output, so neither link starves the other.
     flush_slot: u8,
@@ -263,42 +264,60 @@ impl Default for SoftRunner {
 }
 
 impl SoftRunner {
+    /// Construct the runner directly in `dst`, without a full-size stack copy.
+    ///
+    /// The runner is several KiB on `small-ram` targets, where a temporary of
+    /// that size can exceed the whole stack.
+    ///
+    /// # Safety
+    /// `dst` must be uninitialized, writable and properly aligned.
+    pub unsafe fn new_in_place(dst: *mut Self) {
+        // SAFETY: the caller guarantees `dst` is uninitialized and writable.
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).ll).write(LinkLayer::new());
+            core::ptr::addr_of_mut!((*dst).bridge).write(ConnectionBridge::new());
+            #[cfg(not(feature = "small-ram"))]
+            core::ptr::addr_of_mut!((*dst).slot1).write(ConnectionBridge::for_slot(1));
+            core::ptr::addr_of_mut!((*dst).flush_slot).write(0);
+            core::ptr::addr_of_mut!((*dst).scan).write(ScanState::default());
+            core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
+            core::ptr::addr_of_mut!((*dst).pending_connect).write(None);
+            core::ptr::addr_of_mut!((*dst).adv_reports_dropped).write(0);
+            core::ptr::addr_of_mut!((*dst).pending_reply).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_input).write([None; MAX_LINKS]);
+            core::ptr::addr_of_mut!((*dst).reset_pending).write(false);
+            core::ptr::addr_of_mut!((*dst).reset_radio_ack).write(true);
+            core::ptr::addr_of_mut!((*dst).event_mask).write(u64::MAX);
+            core::ptr::addr_of_mut!((*dst).le_event_mask).write(0x1f);
+            core::ptr::addr_of_mut!((*dst).bd_addr).write(DEFAULT_BD_ADDR);
+            core::ptr::addr_of_mut!((*dst).random_addr).write(None);
+            core::ptr::addr_of_mut!((*dst).adv_own_addr_type).write(OWN_ADDR_UNSET);
+            core::ptr::addr_of_mut!((*dst).ext_own_addr_type).write(OWN_ADDR_UNSET);
+            core::ptr::addr_of_mut!((*dst).privacy).write(Privacy::new());
+            core::ptr::addr_of_mut!((*dst).drbg).write(ChaCha20Drbg::from_seed(&[0u8; 32]));
+            core::ptr::addr_of_mut!((*dst).entropy_seeded).write(false);
+            core::ptr::addr_of_mut!((*dst).pending_encryption).write([None; MAX_LINKS]);
+            core::ptr::addr_of_mut!((*dst).ltk_reply).write([None; MAX_LINKS]);
+            core::ptr::addr_of_mut!((*dst).le_features).write([0; 8]);
+            core::ptr::addr_of_mut!((*dst).default_phy).write((0x03, 0x03));
+            core::ptr::addr_of_mut!((*dst).suggested_tx_octets).write(LL_LEGACY_PAYLOAD);
+            core::ptr::addr_of_mut!((*dst).suggested_tx_time).write(LL_LEGACY_TIME_US);
+            core::ptr::addr_of_mut!((*dst).suggested_tx_explicit).write(false);
+            core::ptr::addr_of_mut!((*dst).last_command_failure).write(None);
+            core::ptr::addr_of_mut!((*dst).acl_credits_report).write(ACL_CREDITS);
+            core::ptr::addr_of_mut!((*dst).command_log).write([0; 8]);
+            core::ptr::addr_of_mut!((*dst).command_log_len).write(0);
+            core::ptr::addr_of_mut!((*dst).sent_log).write([0; 8]);
+            core::ptr::addr_of_mut!((*dst).sent_log_len).write(0);
+        }
+    }
+
     pub fn new() -> Self {
-        Self {
-            ll: LinkLayer::new(),
-            bridge: ConnectionBridge::new(),
-            slot1: ConnectionBridge::for_slot(1),
-            flush_slot: 0,
-            scan: ScanState::default(),
-            dedup: DedupCache::new(),
-            pending_connect: None,
-            adv_reports_dropped: 0,
-            pending_reply: None,
-            pending_input: [None; MAX_LINKS],
-            reset_pending: false,
-            reset_radio_ack: true,
-            event_mask: u64::MAX,
-            le_event_mask: 0x1f,
-            bd_addr: DEFAULT_BD_ADDR,
-            random_addr: None,
-            adv_own_addr_type: OWN_ADDR_UNSET,
-            ext_own_addr_type: OWN_ADDR_UNSET,
-            privacy: Privacy::new(),
-            drbg: ChaCha20Drbg::from_seed(&[0u8; 32]),
-            entropy_seeded: false,
-            pending_encryption: [None; MAX_LINKS],
-            ltk_reply: [None; MAX_LINKS],
-            le_features: [0; 8],
-            default_phy: (0x03, 0x03),
-            suggested_tx_octets: LL_LEGACY_PAYLOAD,
-            suggested_tx_time: LL_LEGACY_TIME_US,
-            suggested_tx_explicit: false,
-            last_command_failure: None,
-            acl_credits_report: ACL_CREDITS,
-            command_log: [0; 8],
-            command_log_len: 0,
-            sent_log: [0; 8],
-            sent_log_len: 0,
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `out` is uninitialized, writable memory owned by this frame.
+        unsafe {
+            Self::new_in_place(out.as_mut_ptr());
+            out.assume_init()
         }
     }
 
@@ -315,6 +334,7 @@ impl SoftRunner {
     pub fn link_bridge(&self, slot: u8) -> Option<&ConnectionBridge> {
         match slot {
             0 => Some(&self.bridge),
+            #[cfg(not(feature = "small-ram"))]
             1 => Some(&self.slot1),
             _ => None,
         }
@@ -323,7 +343,7 @@ impl SoftRunner {
     /// True while any slot has an established link; the A3 poll budget only
     /// covers polls that a live link is waiting on.
     pub fn any_link_connected(&self) -> bool {
-        (0..2u8).any(|slot| {
+        (0..MAX_LINKS as u8).any(|slot| {
             self.link_bridge(slot)
                 .map_or(false, ConnectionBridge::is_connected)
         })
@@ -332,6 +352,7 @@ impl SoftRunner {
     pub fn link_bridge_mut(&mut self, slot: u8) -> Option<&mut ConnectionBridge> {
         match slot {
             0 => Some(&mut self.bridge),
+            #[cfg(not(feature = "small-ram"))]
             1 => Some(&mut self.slot1),
             _ => None,
         }
@@ -340,6 +361,7 @@ impl SoftRunner {
     /// Internal accessors: callers only pass slots from a `LinkKey`.
     pub(crate) fn bridge_slot(&self, slot: u8) -> &ConnectionBridge {
         match slot {
+            #[cfg(not(feature = "small-ram"))]
             1 => &self.slot1,
             _ => &self.bridge,
         }
@@ -347,17 +369,30 @@ impl SoftRunner {
 
     pub(crate) fn bridge_slot_mut(&mut self, slot: u8) -> &mut ConnectionBridge {
         match slot {
+            #[cfg(not(feature = "small-ram"))]
             1 => &mut self.slot1,
             _ => &mut self.bridge,
         }
     }
 
-    fn links(&self) -> [&ConnectionBridge; 2] {
+    #[cfg(not(feature = "small-ram"))]
+    fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
         [&self.bridge, &self.slot1]
     }
 
-    fn links_mut(&mut self) -> [&mut ConnectionBridge; 2] {
+    #[cfg(feature = "small-ram")]
+    fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
+        [&self.bridge]
+    }
+
+    #[cfg(not(feature = "small-ram"))]
+    fn links_mut(&mut self) -> [&mut ConnectionBridge; MAX_LINKS] {
         [&mut self.bridge, &mut self.slot1]
+    }
+
+    #[cfg(feature = "small-ram")]
+    fn links_mut(&mut self) -> [&mut ConnectionBridge; MAX_LINKS] {
+        [&mut self.bridge]
     }
 
     /// Live link for `handle`, if any. Handles are shared by both slots.
@@ -1180,10 +1215,10 @@ impl SoftRunner {
             return progressed;
         }
         // One output at most, alternating slots so neither link starves.
-        for offset in 0..2 {
-            let slot = (self.flush_slot + offset) % 2;
-            if self.bridge_slot_mut(slot).flush_one() {
-                self.flush_slot = (slot + 1) % 2;
+        for offset in 0..MAX_LINKS {
+            let slot = (self.flush_slot as usize + offset) % MAX_LINKS;
+            if self.bridge_slot_mut(slot as u8).flush_one() {
+                self.flush_slot = ((slot + 1) % MAX_LINKS) as u8;
                 progressed = true;
                 break;
             }
@@ -1289,7 +1324,14 @@ impl SoftRunner {
 
     /// Host ACL packets accepted across both links and not yet completed.
     fn acl_outstanding(&self) -> usize {
-        self.bridge.tx_outstanding() + self.slot1.tx_outstanding()
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.bridge.tx_outstanding() + self.slot1.tx_outstanding()
+        }
+        #[cfg(feature = "small-ram")]
+        {
+            self.bridge.tx_outstanding()
+        }
     }
 
     /// True while `scope` still names the live connection. A global command
@@ -1541,8 +1583,11 @@ impl SoftRunner {
                     self.reset_pending = true;
                     self.reset_radio_ack = false;
                     self.bridge.request_reset();
-                    self.slot1.request_reset();
-                    self.slot1.reset_finished();
+                    #[cfg(not(feature = "small-ram"))]
+                    {
+                        self.slot1.request_reset();
+                        self.slot1.reset_finished();
+                    }
                 } else {
                     for bridge in self.links_mut() {
                         bridge.request_reset();

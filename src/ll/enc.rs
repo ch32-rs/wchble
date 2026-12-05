@@ -99,7 +99,10 @@ impl SessionKey {
     /// `SKDs || SKDm` (Peripheral half first) with each half byte-reversed from
     /// the wire, and the Host supplies the LTK as HCI little-endian octets.
     /// `iv` is already the nonce form (`IVm || IVs`, wire octets as received).
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn derive(ltk: &[u8; 16], skd: &[u8; 16], iv: &[u8; 8]) -> Self {
         let mut key = [0u8; 16];
         for (dst, src) in key.iter_mut().zip(ltk.iter().rev()) {
@@ -237,7 +240,10 @@ impl<E: AesEngine> Encryption<E> {
     /// mask). `out` receives the ciphertext followed by the 4-octet MIC and
     /// the returned length includes the MIC, ready for `LinkSequence::queue`.
     /// Call once per new PDU; a retransmission must reuse the queued bytes.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn encrypt(
         &mut self,
         llid: u8,
@@ -282,7 +288,10 @@ impl<E: AesEngine> Encryption<E> {
     /// sequence accepted (not a duplicate) so the counter advances exactly
     /// once. On [`EncError::MicFailure`] the caller must terminate the link
     /// with reason 0x3d.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn decrypt(
         &mut self,
         header: u8,

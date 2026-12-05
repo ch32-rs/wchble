@@ -11,6 +11,9 @@ use bt_hci::controller::ExternalController;
 use super::transport::HciTransport;
 
 /// Number of concurrent command slots in the ExternalController state machine.
+#[cfg(feature = "small-ram")]
+const CMD_SLOTS: usize = 2;
+#[cfg(not(feature = "small-ram"))]
 const CMD_SLOTS: usize = 4;
 
 /// Soft HCI controller type consumed by `trouble_host::new`.

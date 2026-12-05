@@ -22,9 +22,16 @@ use embassy_sync::channel::Channel;
 pub const HCI_PACKET_CAPACITY: usize = 255;
 
 const HOST_TO_CONTROLLER_CAPACITY: usize = 1;
+#[cfg(feature = "small-ram")]
+const CONTROLLER_TO_HOST_CAPACITY: usize = 2;
+#[cfg(not(feature = "small-ram"))]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 4;
 
-/// Link slots the transport can attribute packets to. X3 first ships two.
+/// Link slots the transport can attribute packets to. X3 first ships two;
+/// `small-ram` builds one, because each slot owns a full bridge of HCI rings.
+#[cfg(feature = "small-ram")]
+pub const MAX_LINKS: usize = 1;
+#[cfg(not(feature = "small-ram"))]
 pub const MAX_LINKS: usize = 2;
 
 /// Identity of a link slot. The HCI handle is a protocol label, not identity:
