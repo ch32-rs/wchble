@@ -3074,6 +3074,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn acl_five_real_slots_and_more_than_five_credit_cycles() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -3251,6 +3252,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn data_length_requests_are_taken_per_link() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -3382,6 +3384,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn close_drops_link_state_but_reset_clears_global_configuration() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -3738,6 +3741,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn rx_backpressure_pb_mapping_and_empty_control_packets() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -3778,6 +3782,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn transport_full_retains_lifecycle_acl_and_command_reply() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4080,6 +4085,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn update_mask_and_lifecycle_slots_remain_bounded() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4127,6 +4133,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn stale_full_input_cannot_cross_handle_reuse() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4232,6 +4239,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn acl_credits_report_cap_rejects_values_above_the_pool() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4380,6 +4388,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn filter_duplicates_suppresses_only_identical_reports() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4457,6 +4466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn cancel_with_a_live_link_reports_on_the_free_slot() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4488,6 +4498,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn acl_credit_ledger_spans_both_links_and_ncp_conserves() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4568,6 +4579,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn one_connected_link_still_allows_scanning_and_initiating() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4590,6 +4602,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_full_link_set_refuses_scanning_and_initiating() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5255,6 +5268,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn connect_two(runner: &mut SoftRunner) {
         runner.bridge_slot_mut(0).connected(info_h(1)).unwrap();
         runner.bridge_slot_mut(1).connected(info_h(2)).unwrap();
@@ -5262,6 +5276,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn two_slots_share_the_handle_namespace_but_keep_separate_tags() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5291,6 +5306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn closing_one_link_keeps_the_other_links_state() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5349,6 +5365,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn pump_alternates_between_filled_links() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5368,6 +5385,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_blocked_link_does_not_block_the_other_links_output() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5394,6 +5412,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_full_link_does_not_starve_the_other() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5421,6 +5440,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn reset_is_global_across_both_slots() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5456,6 +5476,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_handle_cannot_reopen_elsewhere_before_its_lifecycle_event_is_delivered() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5493,6 +5514,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_handle_cannot_reopen_elsewhere_while_old_link_events_are_queued() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5553,6 +5575,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn security_pending_is_per_link_and_survives_the_other_close() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5609,6 +5632,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn the_n1_close_entry_cannot_retire_the_other_link() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5642,6 +5666,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn encryption_requests_are_queued_per_link() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5685,6 +5710,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn close_link_slot_retires_only_that_links_security_work() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5720,6 +5746,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_busy_output_does_not_starve_input() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5745,6 +5772,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_full_link_does_not_hold_the_shared_input() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5810,5 +5838,66 @@ mod tests {
             assert!(!runner.adv_enabled());
             assert!(!runner.scan.enabled);
         }
+    }
+
+    #[cfg(feature = "small-ram")]
+    #[test]
+    fn small_ram_runs_one_link_slot_and_reuses_it() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+        assert_eq!(MAX_LINKS, 1);
+        assert!(runner.link_bridge(0).is_some());
+        assert!(runner.link_bridge(1).is_none());
+        assert!(runner.any_link_connected());
+
+        runner.bridge.disconnected(0x13);
+        assert!(!runner.any_link_connected());
+        runner.bridge.connected(connection_info()).unwrap();
+        assert!(runner.any_link_connected());
+    }
+
+    #[cfg(feature = "small-ram")]
+    #[test]
+    fn small_ram_event_queue_keeps_a_lifecycle_slot() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+        runner.bridge.set_masks(u64::MAX, 0x1f);
+        let mut queued = 0;
+        while runner.bridge.connection_updated(32, 0, 300).is_ok() {
+            queued += 1;
+            assert!(queued < 16);
+        }
+        // One slot stays reserved for Disconnection Complete.
+        assert_eq!(queued + 1, super::super::connection::EVENT_CAPACITY);
+        runner.bridge.disconnected(0x08);
+        assert!(!runner.bridge.is_connected());
+    }
+
+    #[cfg(feature = "small-ram")]
+    #[test]
+    fn small_ram_reports_one_acl_credit() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        // The pool holds one packet; a larger ask stays at the pool size.
+        runner.set_acl_credits_report(5);
+        assert_eq!(runner.acl_credits_report, 1);
+        pollster::block_on(async {
+            inject_cmd(0x2002, &[]);
+            runner.serve_one().await;
+            expect_command_complete(
+                0x2002,
+                HCI_SUCCESS,
+                &[
+                    ACL_DATA_PACKET_LENGTH as u8,
+                    (ACL_DATA_PACKET_LENGTH >> 8) as u8,
+                    1,
+                ],
+            );
+        });
     }
 }

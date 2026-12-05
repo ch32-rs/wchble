@@ -20,9 +20,9 @@ pub const ACL_CREDITS: usize = 5;
 /// Scan reports share this queue with lifecycle events. Two slots stay
 /// reserved for Connection/Disconnection Complete.
 #[cfg(feature = "small-ram")]
-const EVENT_CAPACITY: usize = 4;
+pub(crate) const EVENT_CAPACITY: usize = 4;
 #[cfg(not(feature = "small-ram"))]
-const EVENT_CAPACITY: usize = 16;
+pub(crate) const EVENT_CAPACITY: usize = 16;
 const LIFECYCLE_RESERVE: usize = 2;
 #[cfg(feature = "small-ram")]
 const RX_CAPACITY: usize = 1;
@@ -1109,6 +1109,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_tx_tag_is_bound_to_its_slot_and_generation() {
         let _guard = serial();
         let mut a = ConnectionBridge::for_slot(0);
@@ -1129,6 +1130,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn a_handle_published_by_another_slot_is_rejected() {
         let _guard = serial();
         let mut a = ConnectionBridge::for_slot(0);
@@ -1139,6 +1141,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn disconnect_clears_only_the_closing_link() {
         let _guard = serial();
         let mut a = ConnectionBridge::for_slot(0);
@@ -1179,6 +1182,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn reconnect_allocates_a_fresh_generation() {
         let _guard = serial();
         let mut bridge = ConnectionBridge::for_slot(1);
@@ -1220,6 +1224,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn has_tx_acl_reports_only_packets_not_yet_in_flight() {
         let _guard = serial();
         let mut bridge = ConnectionBridge::for_slot(0);
