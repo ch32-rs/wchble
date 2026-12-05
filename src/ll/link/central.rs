@@ -202,7 +202,10 @@ impl<E: AesEngine> CentralLink<E> {
     }
 
     /// Copy negotiated DLE limits into the link, the RX window and the Host.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
         let tx = self.control.data_length.tx_octets(self.enc_active());
         let rx = self.control.data_length.rx_octets(self.rx_encrypted);
@@ -277,7 +280,10 @@ impl<E: AesEngine> ScheduledLink for CentralLink<E> {
 
 /// Queue the next LL fragment of the Host ACL packet. Returns false when
 /// nothing was queued.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 fn queue_next_host_fragment<E: AesEngine, H: LinkHost>(
     host: &mut H,
     l: &mut CentralLink<E>,
@@ -319,7 +325,10 @@ fn queue_next_host_fragment<E: AesEngine, H: LinkHost>(
 }
 
 /// Ask for DLE once features are known and the link is otherwise idle.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 fn service_dle<E: AesEngine, H: LinkHost>(host: &mut H, l: &mut CentralLink<E>) -> Option<u8> {
     if !l.conn.established() || !l.link_idle() {
         return None;
@@ -375,7 +384,10 @@ fn report_connection<E: AesEngine, H: LinkHost>(
 
 /// Encrypt and stage one PDU for the next event. Returns a termination reason
 /// when the cipher refused a block.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     l: &mut CentralLink<E>,
@@ -861,7 +873,10 @@ pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
 }
 
 /// Run one connection event. Returns a close reason when the link ends.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(

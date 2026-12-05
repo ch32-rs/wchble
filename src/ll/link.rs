@@ -711,7 +711,10 @@ impl<E: AesEngine> Session<E> {
     }
 
     /// Copy negotiated DLE limits into the link, the RX window and the Host.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
         let tx = self.control.data_length.tx_octets(self.enc_active);
         let rx = self.control.data_length.rx_octets(self.rx_encrypted);
@@ -787,7 +790,10 @@ impl<E: AesEngine> Session<E> {
 }
 
 /// Arm RX and wait for this exchange's frame.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
@@ -909,7 +915,10 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 }
 
 /// Transmit one frame and stop the engine.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 #[inline(never)]
 pub fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
@@ -966,7 +975,10 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 }
 
 /// Run one connection event.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
@@ -1562,7 +1574,10 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
 }
 
 /// Queue the next plaintext LL fragment of the Host ACL packet.
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {
     if s.pending_host.is_none() {
         let Some(acl) = host.take_tx_acl() else {

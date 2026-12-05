@@ -52,7 +52,10 @@ macro_rules! ch58x_common {
             }
 
             // Reached from the RAM `receive`/`transmit` hot path.
-            #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+            #[cfg_attr(
+                all(target_arch = "riscv32", not(feature = "small-ram")),
+                link_section = ".highcode"
+            )]
             #[inline(never)]
             fn program_channel_bb(&mut self, channel: u8) {
                 let whiten = if self.whiten_disabled {
@@ -250,7 +253,10 @@ macro_rules! ch58x_common {
             }
 
             // Called from the RAM `LinkRadio::stop` hot path.
-            #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+            #[cfg_attr(
+                all(target_arch = "riscv32", not(feature = "small-ram")),
+                link_section = ".highcode"
+            )]
             #[inline(never)]
             fn shut(&mut self) {
                 self.engine_shut();
@@ -414,7 +420,10 @@ macro_rules! ch58x_common {
             }
 
             // Every RX/TX ends here, inside the response window; keep it in RAM.
-            #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+            #[cfg_attr(
+                all(target_arch = "riscv32", not(feature = "small-ram")),
+                link_section = ".highcode"
+            )]
             #[inline(never)]
             fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
                 self.shut();

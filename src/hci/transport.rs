@@ -22,9 +22,16 @@ use embassy_sync::channel::Channel;
 pub const HCI_PACKET_CAPACITY: usize = 255;
 
 const HOST_TO_CONTROLLER_CAPACITY: usize = 1;
+#[cfg(feature = "small-ram")]
+const CONTROLLER_TO_HOST_CAPACITY: usize = 2;
+#[cfg(not(feature = "small-ram"))]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 4;
 
-/// Link slots the transport can attribute packets to. X3 first ships two.
+/// Link slots the transport can attribute packets to. X3 first ships two;
+/// `small-ram` builds one, because each slot owns a full bridge of HCI rings.
+#[cfg(feature = "small-ram")]
+pub const MAX_LINKS: usize = 1;
+#[cfg(not(feature = "small-ram"))]
 pub const MAX_LINKS: usize = 2;
 
 /// Identity of a link slot. The HCI handle is a protocol label, not identity:
@@ -650,6 +657,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn acl(handle: u16, byte: u8) -> Packet {
         Packet::from_bytes(
             PacketKind::AclData,
@@ -658,10 +666,12 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn completed(handle: u16) -> Packet {
         super::super::connection::event_packet(0x13, &[1, handle as u8, (handle >> 8) as u8, 1, 0])
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn completed_multi(entries: &[(u16, u16)]) -> Packet {
         let mut parameters = [0u8; 1 + 8];
         parameters[0] = entries.len() as u8;
@@ -672,15 +682,18 @@ mod tests {
         super::super::connection::event_packet(0x13, &parameters[..1 + 4 * entries.len()])
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn disconnect_complete() -> Packet {
         super::super::connection::event_packet(0x05, &[0, 1, 0, 0x13])
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn connection_complete() -> Packet {
         super::super::connection::event_packet(0x3e, &[0x01; 19])
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn scoped_discard_keeps_the_other_link() {
         let _guard = crate::hci::test_lock::lock();
         drain_channels_for_test();
@@ -719,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn aggregated_completed_packets_keep_the_other_links_entries() {
         let _guard = crate::hci::test_lock::lock();
         drain_channels_for_test();
@@ -754,6 +768,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn reset_discard_drops_link_data_but_keeps_command_replies() {
         let _guard = crate::hci::test_lock::lock();
         drain_channels_for_test();

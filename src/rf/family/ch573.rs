@@ -1017,7 +1017,10 @@ impl Ch573Radio {
     /// Shared by [`Radio::tx_basic`] (adds the cleanup tail) and
     /// [`Self::tx_then_listen`] (arms RX instead). The BLE lines are masked
     /// on success and stay masked.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     unsafe fn tx_window<T: InstantUs>(
         &mut self,
@@ -1734,7 +1737,10 @@ impl Radio for Ch573Radio {
     /// only stops new entries, so a preempted BLE ISR could resume after the
     /// re-arm and publish into the new window. On `Err(Busy)` the BLE lines
     /// stay masked; the next successful arm re-enables them.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     unsafe fn rx_basic<T: InstantUs>(
         &mut self,
@@ -1991,7 +1997,10 @@ impl LinkRadio for Ch573Radio {
         p4_save_poll_gap(max_gap, samples);
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn clear_rx_status(&mut self) {
         // Upper LLE bits are plain R/W state; `clear_lle_irq` is RMW on purpose.
@@ -2000,7 +2009,10 @@ impl LinkRadio for Ch573Radio {
         self.link_reloaded = false;
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn rx_state(&mut self) -> RxState {
         let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
@@ -2055,7 +2067,10 @@ impl LinkRadio for Ch573Radio {
         }
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn note_capture(&mut self, _now_us: u32) {
         // BB IRQ status is write-zero-to-clear: ones leave the other flags
@@ -2070,7 +2085,10 @@ impl LinkRadio for Ch573Radio {
         }
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
         let entered = clock.now_us();

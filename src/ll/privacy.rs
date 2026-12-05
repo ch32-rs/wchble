@@ -175,6 +175,9 @@ pub fn rpa_from(irk: &[u8; 16], prand: [u8; 3]) -> [u8; 6] {
 pub struct Privacy {
     entries: [ResolvingEntry; MAX_RESOLVING_LIST],
     used: u8,
+    /// `small-ram` drops the key-schedule cache (1.4 KiB) and rebuilds it on
+    /// each resolve; resolution is off the connection-event path.
+    #[cfg(not(feature = "small-ram"))]
     tables: [Option<Aes128>; MAX_RESOLVING_LIST],
     local_irk: [u8; 16],
     local_table: Option<Aes128>,
@@ -214,6 +217,7 @@ impl Privacy {
         Self {
             entries: [ResolvingEntry::empty(); MAX_RESOLVING_LIST],
             used: 0,
+            #[cfg(not(feature = "small-ram"))]
             tables: core::array::from_fn(|_| None),
             local_irk: [0; 16],
             local_table: None,
@@ -268,11 +272,14 @@ impl Privacy {
         }
         self.entries[slot] = entry;
         self.used |= 1 << slot;
-        self.tables[slot] = if entry.peer_irk == [0; 16] {
-            None
-        } else {
-            Some(Aes128::new(&aes_key(&entry.peer_irk)))
-        };
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.tables[slot] = if entry.peer_irk == [0; 16] {
+                None
+            } else {
+                Some(Aes128::new(&aes_key(&entry.peer_irk)))
+            };
+        }
         self.mutated();
         Ok(())
     }
@@ -280,7 +287,10 @@ impl Privacy {
     pub fn remove(&mut self, kind: u8, address: [u8; 6]) -> Result<(), PrivacyError> {
         let slot = self.find(kind, address).ok_or(PrivacyError::NotFound)?;
         self.entries[slot] = ResolvingEntry::empty();
-        self.tables[slot] = None;
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.tables[slot] = None;
+        }
         self.used &= !(1 << slot);
         self.mutated();
         Ok(())
@@ -288,7 +298,10 @@ impl Privacy {
 
     pub fn clear(&mut self) {
         self.entries = [ResolvingEntry::empty(); MAX_RESOLVING_LIST];
-        self.tables = core::array::from_fn(|_| None);
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.tables = core::array::from_fn(|_| None);
+        }
         self.used = 0;
         // The pending admission belongs to the connection being established,
         // not to the list: a Host that clears and rebuilds the list between
@@ -502,10 +515,20 @@ impl Privacy {
             if self.used & (1 << slot) == 0 {
                 continue;
             }
-            let Some(table) = self.tables[slot].as_ref() else {
-                continue;
+            #[cfg(not(feature = "small-ram"))]
+            let table = match self.tables[slot].as_ref() {
+                Some(table) => table,
+                None => continue,
             };
-            if ah_with(table, prand) == hash {
+            #[cfg(feature = "small-ram")]
+            let table = {
+                let irk = &self.entries[slot].peer_irk;
+                if *irk == [0; 16] {
+                    continue;
+                }
+                Aes128::new(&aes_key(irk))
+            };
+            if ah_with(&table, prand) == hash {
                 let entry = &self.entries[slot];
                 return Some((entry.peer_kind, entry.peer_address));
             }
@@ -1217,6 +1240,7 @@ mod tests {
         // A default entry has a zero peer IRK, so no peer can resolve through it.
         let rpa = rpa_from(&IRK, [0x94, 0x81, 0x70]);
         assert_eq!(p.resolve(rpa), None);
+        #[cfg(not(feature = "small-ram"))]
         assert!(p.tables.iter().all(|table| table.is_none()));
     }
 

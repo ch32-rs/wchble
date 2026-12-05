@@ -570,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn full_acl_queue_reports_backpressure_without_closing() {
         let _serial = serial();
         let mut b = Bench::new();
@@ -625,6 +626,7 @@ mod tests {
     }
 
     /// (event code, handle, reason) for the lifecycle packets a Host reads.
+    #[cfg(not(feature = "small-ram"))]
     fn event_kind(packet: &crate::hci::transport::Packet) -> (u8, u16, u8) {
         let payload = packet.payload();
         match payload[0] {
@@ -638,6 +640,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn read_events() -> std::vec::Vec<(u8, u16, u8)> {
         let mut out = std::vec::Vec::new();
         while let Some(packet) = transport::try_receive_controller_packet() {
@@ -646,6 +649,7 @@ mod tests {
         out
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn new_session(clock: &FakeClock) -> Session<crate::crypto::aes::Aes128> {
         let now = clock.now();
         Session::new(
@@ -661,6 +665,7 @@ mod tests {
         )
     }
 
+    #[cfg(not(feature = "small-ram"))]
     fn connect(
         soft: &mut SoftRunner,
         radio: &mut FakeRadio,
@@ -689,6 +694,7 @@ mod tests {
     /// The Host stalls, so the event slots fill; the next publish fails with
     /// 0x1f without emitting a bogus disconnect, and draining recovers.
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn stalled_host_backpressure_fails_publish_cleanly_and_recovers() {
         let _serial = serial();
         let clock = FakeClock::new(0);
@@ -833,6 +839,7 @@ mod tests {
     /// Two live links must not publish the same HCI handle: the transport
     /// routes ACL data by it, so slot 1 gets its own label.
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn two_slots_publish_distinct_handles() {
         let _serial = serial();
         let mut soft = SoftRunner::new();
@@ -883,6 +890,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn encryption_change_cannot_cross_slots() {
         let _serial = serial();
         let mut b = Bench::new();

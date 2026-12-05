@@ -482,7 +482,10 @@ impl Ch585Radio {
     /// on this path) takes the 1M branch. CH585 computes
     /// `2*((len<<3) + adj + 0xEE)` / `2*((len<<2) + adj + 0xCA)`, identical to
     /// [`v208_tx_window_half_us`] with a zero DTM adjustment byte.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn set_phy_tx_mode(&mut self, mode: PhyMode, payload_len: u8) {
         let is_2m = matches!(mode, PhyMode::Rate2m);
@@ -553,7 +556,10 @@ impl Ch585Radio {
     /// The whole arm sequence runs from `.highcode` RAM: it sits between
     /// RX_DONE and the hardware T_IFS TX start, where flash fetch time would
     /// eat most of the 150 us budget.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     pub fn initiate_tx<T: InstantUs>(&mut self, clock: &T, frame: &[u8]) -> Result<u32> {
         // The LLE sends the extent implied by `frame[1]`; a slice that does
@@ -613,7 +619,10 @@ impl Ch585Radio {
     /// Vendor `ble_ll_hw_api_shut` (`ip.o`).
     ///
     /// Called from the RAM `LinkRadio::stop` between RX done and TX start.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn engine_shut(&mut self) {
         unsafe {
@@ -649,7 +658,10 @@ fn systick() -> u32 {
 /// constant the interval was whatever code sat between the two writes.
 const TX_TRIG_CMD_TICKS: u32 = 232;
 
-#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[cfg_attr(
+    all(target_arch = "riscv32", not(feature = "small-ram")),
+    link_section = ".highcode"
+)]
 #[inline(never)]
 fn wait_trig_gap(start: u32) {
     while systick().wrapping_sub(start) < TX_TRIG_CMD_TICKS {
@@ -856,7 +868,10 @@ mod aes_block {
 
         /// Rewrite the key/mode registers. The RF IP shares this block and
         /// leaves it unkeyed after an event, so every CCM operation reloads.
-        #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+        #[cfg_attr(
+            all(target_arch = "riscv32", not(feature = "small-ram")),
+            link_section = ".highcode"
+        )]
         fn load(&mut self) {
             unsafe {
                 regs::write(AES_BASE, CFG, RESET);
@@ -884,7 +899,10 @@ mod aes_block {
             self.load();
         }
 
-        #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+        #[cfg_attr(
+            all(target_arch = "riscv32", not(feature = "small-ram")),
+            link_section = ".highcode"
+        )]
         fn encrypt_block(&mut self, block: &mut [u8; 16]) -> Result<(), AesEngineError> {
             unsafe {
                 for i in 0..4 {
@@ -1133,7 +1151,10 @@ impl crate::storage::FlashRegion for Ch585DataFlash {
         dataflash::PAGE_SIZE
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn read(&mut self, offset: u32, out: &mut [u8]) -> core::result::Result<(), FlashError> {
         if !dataflash::in_range(offset, out.len()) {
@@ -1154,7 +1175,10 @@ impl crate::storage::FlashRegion for Ch585DataFlash {
         Ok(())
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn erase(&mut self, offset: u32) -> core::result::Result<(), FlashError> {
         let aligned = offset & !(dataflash::PAGE_SIZE as u32 - 1);
@@ -1174,7 +1198,10 @@ impl crate::storage::FlashRegion for Ch585DataFlash {
         }
     }
 
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     #[inline(never)]
     fn program(&mut self, offset: u32, data: &[u8]) -> core::result::Result<(), FlashError> {
         if !dataflash::in_range(offset, data.len()) {
