@@ -258,9 +258,10 @@ peripheral connection run below; none of them is a GATT or product result.
   CONNECT_IND, connection events) and verify RX/TX, turnaround and
   capture-reload timing on air with an independent capture. 2026-12-05,
   branch `ch32v208-link-radio` (base `99e9afe`), image SHA256
-  `c0ff8dda…299af`: one Android hold and one macOS cycle, 0 TX errors, 3–4
-  CRC errors per run, sniffer T_IFS 150.2 / 150.4 µs after adding a 5 µs
-  trigger lead in `tx_basic`. The pre-tidy image `60db3d63…` passed two
+  `b232d421…dc375c`: one Android hold and one macOS cycle, 0 TX errors,
+  sniffer T_IFS 150.4 / 150.3 µs after adding a 5 µs trigger lead in
+  `tx_basic`. The image `c0ff8dda…` (before the review fixes) passed one
+  Android hold, one macOS cycle and a 20 s soak; `60db3d63…` passed two
   Android holds and three macOS cycles. The per-run table is in the example
   README; raw captures and logs are local-only under
   `local-docs/results/ch32v208-connection-20261205/`.
@@ -272,11 +273,14 @@ peripheral connection run below; none of them is a GATT or product result.
   the first V208 connection run; kept separate from CH573 P4/P5 and the CH585
   milestones (same local-only directory).
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
-  and PHY updates, CSA #2, encryption, the 30-minute budget, links longer than
-  11 s, and a GATT service. Without an ATT/GATT server a client that discovers
-  services waits for its own timeout (30 s on Android, then status 22). The
-  Android scan miss in `local-docs/pitfalls.md` #24 also appeared twice on
-  this board.
+  and PHY updates, CSA #2, encryption, the 30-minute budget run, links longer
+  than 11 s, and a GATT service. The budget terminate path ran once with a
+  shortened budget (8 s diagnostic image): `LL_TERMINATE_IND` on air, close
+  reason `0x16`, phone status 22. Not exercised: the 30-minute run, the local
+  close at the cap, and the park path for a stop that does not confirm idle.
+  Without an ATT/GATT server a client that discovers services waits for its
+  own timeout (30 s on Android, then status 22). The Android scan miss in
+  `local-docs/pitfalls.md` #24 appeared again with the review-fix image.
 
 ## Protocol-priority work queue (2026-11-25)
 

@@ -53,8 +53,7 @@ const TXCTUNE_BANDS: [u8; 3] = [0xbf, 0xe7, 0xd3];
 const TXCTUNE_SAMPLE_INDEX: [usize; 3] = [0, 2, 1];
 
 /// How far ahead of a scheduled TX deadline the trigger is written, in µs.
-/// Calibrated on air (nRF sniffer, 2026-12-05): triggering at the deadline
-/// put the first bit 35 µs later; the shared engine assumes 30 µs.
+/// Measured on air: trigger to first bit is 35 µs, where the engine assumes 30 µs.
 const TX_AIR_LEAD_US: u32 = 5;
 
 /// `LLE_DevInit` timeout baselines from open `wch_rf.c` (before RXBUFPTR).
@@ -814,9 +813,8 @@ impl Radio for Ch32v208Radio {
             unsafe {
                 regs::write(LLE_BASE, lle::WINDOW, 0);
             }
-            // The engine's deadline is 30 µs before the intended air start; this
-            // radio needs 35 µs from trigger to first bit (nRF sniffer: 155 µs
-            // T_IFS). Trigger early so the response lands on 150 µs.
+            // The engine's deadline assumes 30 µs from trigger to air and this
+            // radio needs 35 µs; trigger early so the response lands on 150 µs.
             let trigger = start.wrapping_sub(TX_AIR_LEAD_US);
             loop {
                 let now = clock.now_us();

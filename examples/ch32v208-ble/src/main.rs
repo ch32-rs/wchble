@@ -48,6 +48,8 @@ const RAND_ADDR: [u8; 6] = [0x42, 0x00, 0x00, 0xEE, 0xFF, 0xC1];
 const LISTEN_US: u32 = 150 + 352 + 98;
 /// Capture-to-completion allowance for an advertising-channel PDU.
 const CAPTURE_US: u32 = 500;
+/// Hard cap on one connection, counted from acceptance.
+const BUDGET_US: u32 = 30 * 60 * 1_000_000;
 
 type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
 
@@ -62,12 +64,14 @@ static STACK: StaticCell<BleStack> = StaticCell::new();
 // after halting, then reset before the next run.
 #[no_mangle]
 #[used]
-pub static V208STATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+pub static V208STATS: [AtomicU32; 72] = [const { AtomicU32::new(0) }; 72];
 
 /// Anchor of the event the engine is about to serve, for trace offsets.
 static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
 
 /// SCAN_RSP answers sent; failures are counted per error kind in `V208STATS`.
+#[no_mangle]
+#[used]
 static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
 
 fn stat(slot: usize, value: u32) {
@@ -106,6 +110,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 /// Shared-link engine counters, separate from the example's stage slots.
+#[no_mangle]
+#[used]
 static LINKSTATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
 /// Example-side extras for the shared Peripheral engine. No security, no
@@ -255,6 +261,17 @@ fn adv_delay_us() -> u32 {
     (x >> 8) % 10_001
 }
 
+/// Park the controller after a stop that did not confirm idle: the session and
+/// the DMA buffers stay owned and nothing re-arms the radio until a reset.
+async fn park(site: u32) -> ! {
+    stat(0, 8);
+    stat(65, site);
+    println!("parked: radio not idle (site {})", site);
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
 fn enable_ble_clock_and_hse_trim() {
     unsafe {
         let ahb = read_volatile(RCC_AHBPCENR);
@@ -282,8 +299,10 @@ async fn controller_task(
     let mut rsp_buf = [0u8; 16];
     let mut tx_buf = DmaBuf::<MAX_PDU>::zeroed();
     let mut session: Option<Session<Aes128>> = None;
-    // The single-link milestone runs for at most 30 minutes per connection.
+    // Hard cap on a connection; the engine reports `Finish` once it is reached.
     let mut finish = 0u32;
+    let mut terminate_at = 0u32;
+    let mut terminating = false;
     let mut sp_min = u32::MAX;
 
     loop {
@@ -301,6 +320,15 @@ async fn controller_task(
             stat(30, 1);
             stat_add(46);
             STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
+            let now = clock.now_us();
+            if !terminating && now.wrapping_sub(terminate_at) as i32 >= 0 {
+                // Budget: let the engine send LL_TERMINATE_IND so the peer sees
+                // the link end instead of waiting for its supervision timeout.
+                let mut host = RunnerHost::new(soft, Extras);
+                s.request_terminate(&mut host, 0x16, now);
+                terminating = true;
+                stat(64, 1);
+            }
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
                 link::step(s, &mut host, radio, clock, rx, &mut tx_buf, finish)
@@ -319,32 +347,29 @@ async fn controller_task(
                     adv_len = 0;
                 }
                 Control::Finish => {
-                    // Budget expired: run the shared close so the Host publishes
-                    // Disconnection Complete (0x16) and can advertise again.
+                    // Hard cap: the terminate handshake did not finish, so close
+                    // locally (0x16) without a PDU the peer could act on.
                     let closed = {
                         let mut host = RunnerHost::new(soft, Extras);
                         link::close_session(&mut host, radio, clock, s, 0x16)
                     };
-                    if closed {
-                        stat(31, 0x16);
-                        println!("link finished (budget)");
-                        session = None;
-                        was_enabled = false;
-                        adv_len = 0;
+                    if !closed {
+                        park(7).await;
                     }
-                }
-                other => {
-                    let code = match other {
-                        Control::Reset => 0xfffe,
-                        Control::StopTimeout => 0xfffc,
-                        _ => 0xfffb,
-                    };
-                    stat(31, code);
-                    println!("link aborted code={:04x}", code);
+                    stat(31, 0x16);
+                    println!("link finished (budget)");
                     session = None;
                     was_enabled = false;
                     adv_len = 0;
                 }
+                Control::Reset => {
+                    stat(31, 0xfffe);
+                    println!("link reset");
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
+                }
+                Control::StopTimeout => park(1).await,
             }
             // Sleep until shortly before the next anchor, then let `step` spin
             // into its prepare point; a fixed 100 us yield reads as a deaf link.
@@ -429,7 +454,10 @@ async fn controller_task(
             };
             if !sent {
                 stat_add(5);
-                radio.shut();
+                // A failed TX only requests a stop; re-arming needs idle confirmed.
+                if !radio.stop(clock) {
+                    park(2).await;
+                }
                 continue;
             }
             stat_add(4);
@@ -441,7 +469,7 @@ async fn controller_task(
             if !stopped {
                 stat_add(27);
                 stat_add(5);
-                break;
+                park(3).await;
             }
             stat(40, 4);
             stat(41, clock.now_us());
@@ -506,7 +534,9 @@ async fn controller_task(
                                         Some(pkt.end.wrapping_add(120)),
                                     )
                                 };
-                                radio.stop(clock);
+                                if !radio.stop(clock) {
+                                    park(5).await;
+                                }
                                 match result {
                                     Ok(()) => {
                                         SCAN_RSP_TX.fetch_add(1, Ordering::Relaxed);
@@ -524,14 +554,13 @@ async fn controller_task(
                 }
                 RxResult::Missed => stat_add(36),
                 RxResult::Stopped => {
-                    // The engine did not confirm idle; do not re-arm on it.
                     stat_add(28);
-                    stat_add(5);
-                    radio.shut();
-                    break;
+                    park(4).await;
                 }
             }
-            radio.stop(clock);
+            if !radio.stop(clock) {
+                park(6).await;
+            }
             radio.shut();
             if connected.is_some() {
                 break;
@@ -545,7 +574,13 @@ async fn controller_task(
             // `end` is the CONNECT_IND completion time the anchor is built
             // from; the budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
-            finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
+            finish = clock.now_us().wrapping_add(BUDGET_US);
+            // Start the terminate handshake one termination window plus a few
+            // intervals early so it completes before the hard cap.
+            let term_us =
+                u32::from(params.timeout) * 10_000 + 4 * u32::from(params.interval) * 1_250;
+            terminate_at = finish.wrapping_sub(term_us);
+            terminating = false;
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));
             stat(
@@ -709,15 +744,15 @@ async fn main(spawner: Spawner) -> ! {
 
     match controller_task(soft, radio, &CLOCK, rx) {
         Ok(token) => spawner.spawn(token),
-        Err(_) => stat(37, 2),
+        Err(_) => stat(66, 2),
     }
     match host_task(stack) {
         Ok(token) => spawner.spawn(token),
-        Err(_) => stat(38, 2),
+        Err(_) => stat(67, 2),
     }
     match advertise_task(stack) {
         Ok(token) => spawner.spawn(token),
-        Err(_) => stat(39, 2),
+        Err(_) => stat(68, 2),
     }
     stat(0, 7);
 

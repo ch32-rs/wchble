@@ -19,8 +19,14 @@ a time. The verified legacy-ADV slice remains `ch32v208-trouble-adv`.
 Each advertising event sends `ADV_IND` on 37/38/39 and then opens a 600 µs
 listen window for `SCAN_REQ` / `CONNECT_IND`. `SCAN_RSP` goes out one T_IFS
 after a valid request. On `CONNECT_IND` the controller switches to connection
-events through `link::step`, and advertises again when the link ends. A
-connection runs for at most 30 minutes.
+events through `link::step`, and advertises again when the link ends.
+
+A connection runs for at most 30 minutes. Before that cap the controller asks
+the engine to send `LL_TERMINATE_IND`, so the peer sees the link end instead of
+waiting for its supervision timeout; the cap closes locally only if that
+handshake has not finished. Any stop that does not confirm idle parks the
+controller (stage 8, site in slot 65) until reset: the session and the DMA
+buffers are left untouched and nothing re-arms the radio.
 
 SDI markers: `wchble ch32v208 ble framework`, `chip CH32V208WBU6`,
 `hclk=…`, `rf init ok`, `hci host up`.
@@ -35,7 +41,7 @@ their addresses with `llvm-nm` on the ELF, then read them with
 
 | Slot | Meaning | Slot | Meaning |
 | --- | --- | --- | --- |
-| 0 | init stage (7 = running) | 26 | lowest controller stack pointer |
+| 0 | init stage (7 = running, 8 = parked) | 26 | lowest controller stack pointer |
 | 1 | controller poll iterations | 27 / 28 | stop failures / stopped receives |
 | 2 | advertising enabled | 29 | stack pointer at panic |
 | 3 | ADV PDU length | 30 | session active |
@@ -49,6 +55,8 @@ their addresses with `llvm-nm` on the ELF, then read them with
 | 20–23 | panic file name, 4 bytes per slot | 42 / 43 | event-0 arm / post-arm offset |
 | 24 | heartbeat, µs | 44–49, 51–59 | channel, interval, steps, Continue, events served, channel map, CONNECT_IND facts |
 | 60 / 61 | listen arm after ADV end / TX-to-stop, µs | 62 / 63 | executor wake lateness / miss offset, µs |
+| 64 | budget terminate requested | 65 | park site (1 link, 2–6 advertising, 7 budget close) |
+| 66 / 67 / 68 | spawn failure: controller / host / advertiser | | |
 
 `LINKSTATS` (shared engine):
 
@@ -79,26 +87,50 @@ flash. On this board it met the timing with a 15 µs TX pre-latency.
 
 ## Verified on 2026-12-05
 
-Image SHA256 `c0ff8dda4fe12195b043b59060efc08048a5a6c09ef3610a7e32f759459299af`
+Image SHA256 `b232d421bf3eaffc7afcff6ded871482b3bd47212a35b78b4c6fcd1e82dc375c`
 built from the branch `ch32v208-link-radio` (base `99e9afe`). T_IFS is from
-the nRF sniffer; the rest are board counters plus the peer log.
+the nRF sniffer; the rest are board counters plus the peer log. "CRC errors"
+is the board's count of received frames with a bad CRC.
 
 | Run | Peer | Connections | Events | RX / TX PDUs | Duplicates | CRC errors | T_IFS |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Android, 10 s hold | `dev.wchble.probe` | 1 | 233 | 241 / 241 | 0 | 3 | 150.2 µs (149–152) |
-| macOS, 10 s hold | CoreBluetooth | 1 | 360 | 360 / 360 | 0 | 4 | 150.4 µs (149–151) |
-| 20 s, no peer | — | 0 | — | 573 ADV, 58 SCAN_RSP, 0 errors | — | 1 | — |
+| Android, 10 s hold | `dev.wchble.probe` | 1 | 233 | 239 / 239 | 1 | 0 | 150.4 µs (149–151) |
+| macOS, 10 s hold | CoreBluetooth | 1 | 361 | 360 / 360 | 0 | 3 | 150.3 µs (149–151) |
+| 20 s, no peer | — | 0 | — | 573 ADV, 68 SCAN_RSP, 0 errors | — | 13 | — |
 
 All links closed with reason `0x13` (remote user terminated) after the peer
-disconnected, with 0 TX errors and 0 bad-CRC frames in the captures.
+disconnected, with 0 TX errors. The sniffer logged 3 (Android) and 1 (macOS)
+connection frames with a bad CRC. The no-peer run heard more ambient traffic
+than the earlier ones (91 receive completions for 68 `SCAN_RSP`); the higher
+CRC count was not investigated.
 
-An earlier image with the same radio logic (`60db3d63…`, before comments and
-counter slots were tidied) also passed two Android holds and three macOS
-cycles with a 150.4 µs T_IFS.
+A diagnostic image with the budget shortened to 8 s (SHA256 `1ee8936e…`, not
+the shipped constant) ended an Android link 2.9 s after acceptance: the board
+logged the request (slot 64) and close reason `0x16`, the capture shows the
+2-byte peripheral-to-central terminate PDU, and the phone reported status 22
+at 3.2 s.
 
-Not verified: supervision-timeout recovery, connection parameter or PHY
-updates, CSA #2, encryption, the 30-minute budget, links longer than 11 s,
-and the Android scan miss described in the project pitfalls.
+Not verified: the 30-minute budget itself, the local close at the cap, the
+park path (no stop failure occurred), supervision-timeout recovery, connection
+parameter or PHY updates, CSA #2, encryption, and links longer than 11 s. On
+one Android attempt the phone did not report the advertiser for 20 s while the
+sniffer saw it; the next attempt found it in 93 ms. That miss is unresolved
+(project pitfalls #24).
+
+Earlier images with the same radio logic: `c0ff8dda…` (before the review fixes
+below) passed one Android hold, one macOS cycle and a 20 s soak; `60db3d63…`
+(before comments and counter slots were tidied) passed two Android holds and
+three macOS cycles with a 150.4 µs T_IFS.
+
+### Changes after the Codex review of PR #51
+
+- A stop that does not confirm idle no longer clears the session or re-arms
+  the radio; it parks the controller.
+- The 30-minute budget terminates through the engine (`LL_TERMINATE_IND`)
+  before the cap instead of closing locally only.
+- `LINKSTATS` and `SCAN_RSP_TX` are exported like `V208STATS`.
+- `V208STATS` has 72 slots; the spawn-failure markers moved off slots 37–39,
+  which the advertising counters use.
 
 ## Known behavior with a GATT client
 
