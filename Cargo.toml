@@ -3,6 +3,7 @@ resolver = "2"
 members = ["."]
 default-members = ["."]
 exclude = [
+    "examples/ch32v208-ble",
     "examples/ch32v208-rf-smoke",
     "examples/ch32v208-trouble-adv",
     "examples/ch573-adv",

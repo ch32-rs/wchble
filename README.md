@@ -99,7 +99,10 @@ let mut soft = SoftRunner::new();
 For on-target RF smoke before Trouble, see
 [`examples/ch32v208-rf-smoke`](examples/ch32v208-rf-smoke),
 [`examples/ch582-rf-smoke`](examples/ch582-rf-smoke), and the CH585 and CH592
-RF smoke examples. Verify transmitted packets with a second receiver.
+RF smoke examples. The CH32V208 BLE framework skeleton
+([`examples/ch32v208-ble`](examples/ch32v208-ble)) brings up the same init
+chain plus SoftRunner/Trouble Host and leaves the role logic as TODOs.
+Verify transmitted packets with a second receiver.
 
 ## Status
 
