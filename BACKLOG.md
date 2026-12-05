@@ -223,17 +223,10 @@ bounded and does not include security or multi-role work.
     the connection and served 480 events before supervision close 0x08.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
     GATT discovery/read/write/notify and Android observation remain open.
-- [ ] Identify what holds a Trouble Host `RefCell` borrow when the Host
-  handles a disconnect. With `Connection::next()` consumed in the example,
-  three board-side disconnects (0x08) on two images each ended in a Host
-  panic at the first `borrow_mut()` of `ChannelManager::disconnected` or
-  `ConnectionManager::disconnected`; the two hold-the-connection images had
-  two disconnects without a panic marker. Cause, borrow holder and caller
-  chain are not established, and the images differ in more than `next()`.
-  The example polls `is_connected()` instead; that variant, re-advertising
-  after a real disconnect and expiry of the per-connection budget (0x16) are
-  unverified on hardware (polling run: 12 macOS attempts, 123 CONNECT_IND,
-  no accepted connection). The responsible code and fix are not yet known.
+- [ ] Investigate intermittent connection failures and disconnect panics;
+  their causes are unknown. Reconnection and deadline expiry remain unverified.
+- [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
+  session without reporting a disconnect to the Host.
 - [ ] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ) and
     the app's control device matches in 109 ms. Blocks the Android GATT

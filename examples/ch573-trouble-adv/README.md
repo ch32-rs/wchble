@@ -35,15 +35,8 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
 - The device advertises as `C2:FF:EE:00:00:75` (static random, complete local
   name `ch573-p5`) on channels 37/38/39. The code attempts to re-advertise
   after a disconnect; this behavior is not yet verified on hardware.
-- An earlier image, SHA256 `ccdcf816b7f3dd3339a421d2fa015956273993da1c48bbb05aa739821c139453`,
-  connected to macOS for about 13 s on 2026-12-05. The board reported 480
-  serviced events before supervision close 0x08. That result predates the
-  current version and does not validate it.
-- The current polling image, SHA256
-  `0bcc093379574eb1e7ef1dea57a359b2550645ba766307f57a548e32c9cd2c7c`,
-  did not establish a connection in 12 macOS attempts. The final board close
-  reason was 0x3e; the cause is not established.
-- GATT is not implemented and service discovery is not validated.
+- An earlier image connected to macOS for about 13 s. The current image did
+  not connect in 12 macOS attempts; the cause is unknown.
 
 ## Board-side diagnostics
 
@@ -61,15 +54,5 @@ checkout for the recorded run.
 - No GATT service, no SMP/bonding, no 2M, no DLE, no multiple connections.
 - Android visibility of this advertisement is still under investigation; see
   the backlog entry. macOS and the nRF sniffer see the advertising stream.
-- The task polls `is_connected()` instead of consuming `Connection::next()`.
-  In three runs that consumed `next()`, the Host panicked after a board-side
-  disconnect with reason 0x08. The panic site is the first `borrow_mut()` in
-  `ChannelManager::disconnected` (twice) or in `ConnectionManager::disconnected`
-  (once). macOS reported `connected` in only one of the three. The two images
-  that held the connection without `next()` had two such disconnects and no
-  panic marker. Cause, borrow holder and caller chain are not established, and
-  those images differ in more than `next()`. The polling variant has not had a
-  real disconnect yet, so it is unverified.
-- Reconnect is unverified on hardware. In a 12-attempt run of the polling
-  variant the board counted 123 CONNECT_IND, the Host accepted none, and
-  macOS stayed in `connecting` in all 12 attempts.
+- Some earlier runs panicked after a board-side disconnect; the cause is
+  unknown. Reconnection and deadline expiry have not been verified on hardware.
