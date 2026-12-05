@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "ch573-trouble-adv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = [
+    "ch573",
+    "rt",
+    "memory-x",
+    "highcode",
+    "embassy",
+    "time-driver-tmr0",
+], default-features = false }
+wchble = { path = "../..", features = ["ch573", "controller", "small-ram"] }
+# Sibling checkout of embassy-rs/trouble (bt-hci 0.11), same as the
+# CH32V208 and CH585 Host examples.
+trouble-host = { path = "../../../trouble/host", default-features = false, features = [
+    "peripheral",
+    "default-packet-pool-size-2",
+    "default-packet-pool-mtu-27",
+] }
+embassy-executor = { version = "0.10.0", features = [
+    "platform-spin",
+    "executor-thread",
+] }
+embassy-time = "0.5.1"
+embassy-futures = "0.1.2"
+bt-hci = { version = "0.11", default-features = false }
+qingke-rt = "0.8"
+panic-halt = "1.0"
+static_cell = "2.1"
+
+[profile.release]
+strip = false
+lto = true
+opt-level = "s"

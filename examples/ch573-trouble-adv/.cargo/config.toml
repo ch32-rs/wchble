@@ -1,0 +1,15 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+runner = "probe-rs run --chip CH573 --probe 1a86:8010:5CED8F06E1D2 --scan-region ram"
+rustflags = []
+
+[unstable]
+build-std = ["core"]
+
+# CH573 has 18 KiB SRAM; keep the Host queues at the minimum for one link.
+[env]
+TROUBLE_HOST_CONNECTION_EVENT_QUEUE_SIZE = "1"
+TROUBLE_HOST_L2CAP_RX_QUEUE_SIZE = "1"
+TROUBLE_HOST_L2CAP_TX_QUEUE_SIZE = "1"

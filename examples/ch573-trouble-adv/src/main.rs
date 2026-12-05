@@ -1,0 +1,650 @@
+//! Minimal CH573 P5 slice: SoftRunner + Trouble Host drives legacy ADV_IND.
+//!
+//! The Host owns advertising through HCI; the radio task executes the
+//! controller's TX requests, listens for CONNECT_IND after each ADV_IND, and
+//! runs the shared link engine until the peer disconnects. GATT is the next
+//! P5 slice, not part of this image.
+
+#![no_std]
+#![no_main]
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use ch5xx_hal as hal;
+use ch5xx_hal::rcc;
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Instant, Timer};
+use qingke_rt as _;
+use static_cell::StaticCell;
+use trouble_host::advertise::{Advertisement, AdvertisementParameters};
+use trouble_host::prelude::*;
+use wchble::crypto::Aes128;
+use wchble::hci::link::{LinkExtras, RunnerHost};
+use wchble::hci::SoftRunner;
+use wchble::ll::conn::ConnectParams;
+use wchble::ll::link::{self, Control, Session, X1Snapshot};
+use wchble::rf::family::ch573::{link_done_lag_ticks, Ch573Radio, RxPoll};
+use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
+use wchble::rf::{LinkRadio, PhyMode, Radio};
+use wchble::time::InstantUs;
+
+const ADV_AA: u32 = 0x8e89_bed6;
+const ADV_CRC_INIT: u32 = 0x55_5555;
+
+/// Static random address C2:FF:EE:00:00:75 (two MSBs of the last octet = 11).
+const RAND_ADDR: [u8; 6] = [0x75, 0x00, 0x00, 0xEE, 0xFF, 0xC2];
+
+type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
+
+static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+static RADIO: StaticCell<Ch573Radio> = StaticCell::new();
+static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
+static SOFT: StaticCell<SoftRunner> = StaticCell::new();
+static STACK: StaticCell<BleStack> = StaticCell::new();
+
+// RAM-readable diagnostics: probe-rs read the symbol after halting.
+// 0 stage, 1 poll iters, 2 adv_enabled, 3 pdu len, 4 tx ok, 5 tx err,
+// 6 bursts, 7 last HCI failure, 8..16 newest HCI commands, 16 host state.
+// 17 panic marker, 18..22 panic location, 23..29 stack-pointer probes,
+// 37..39 task spawn failures, 50..58 CONNECT_IND facts, 59 map[4],
+// 60/61 event-0 arm and post-arm offset from the anchor (us, signed),
+// 62 executor wake lateness (us, signed), 63 miss time offset from anchor.
+#[no_mangle]
+#[used]
+pub static P5STATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+/// Anchor of the event the engine is about to serve, for trace offsets.
+static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
+
+/// SCAN_REQ answers: sent, and failed (late or engine error).
+static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
+static SCAN_RSP_ERR: AtomicU32 = AtomicU32::new(0);
+
+fn stat(slot: usize, value: u32) {
+    P5STATS[slot].store(value, Ordering::Relaxed);
+}
+
+/// Current stack pointer, for locating the init-time stack high-water mark.
+fn sp() -> u32 {
+    let v: u32;
+    // SAFETY: `sp` is a plain integer read; no memory is touched.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) v) };
+    v
+}
+
+fn stat_add(slot: usize) {
+    P5STATS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Shared-link engine counters, separate from the example's own stage slots.
+/// Slots above the array are dropped by `Extras`; no engine logic depends on
+/// a high slot, only diagnostics.
+static LINKSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
+/// Example-side extras for the shared Peripheral engine. No security, no
+/// persistence, no app future: the Host runs as a separate embassy task.
+struct Extras;
+
+impl LinkExtras for Extras {
+    type Aes = Aes128;
+
+    fn local_features(&self) -> [u8; 8] {
+        [0; 8]
+    }
+
+    fn stat_inc(&mut self, slot: usize) {
+        if let Some(s) = LINKSTATS.get(slot) {
+            s.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn stat_put(&mut self, slot: usize, value: u32) {
+        if let Some(s) = LINKSTATS.get(slot) {
+            s.store(value, Ordering::Relaxed);
+        }
+    }
+    fn stat_get(&self, slot: usize) -> u32 {
+        LINKSTATS.get(slot).map_or(0, |s| s.load(Ordering::Relaxed))
+    }
+    fn sec_inc(&mut self, _slot: usize) {}
+    fn sec_put(&mut self, _slot: usize, _value: u32) {}
+
+    fn trace(
+        &mut self,
+        now_us: u32,
+        kind: u32,
+        event: u16,
+        _channel: u8,
+        _header: u8,
+        _len: u8,
+        a: u32,
+        b: u32,
+    ) {
+        // Kind 8 is the missed first exchange: `a` is the receive entry time
+        // and `b` the post-arm time. Offsets from the predicted anchor show
+        // whether the event window opened on time.
+        if kind == 8 {
+            let anchor = STEP_ANCHOR.load(Ordering::Relaxed);
+            if event == 0 {
+                P5STATS[60].store(a.wrapping_sub(anchor), Ordering::Relaxed);
+                P5STATS[61].store(b.wrapping_sub(anchor), Ordering::Relaxed);
+            }
+            P5STATS[63].store(now_us.wrapping_sub(anchor), Ordering::Relaxed);
+        }
+    }
+
+    fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
+    fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
+    fn diag_control_opcode(&mut self, _opcode: u8) {}
+    fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
+    fn note_rx_frame(&mut self, _len: usize) {}
+    fn note_rx_oversize(&mut self) {}
+    fn note_start_req_queued(&mut self) {}
+    fn note_start_rsp_queued(&mut self) {}
+    fn diag_skipped_event(&mut self) {
+        self.stat_inc(63);
+    }
+
+    fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
+
+    fn idle_gap(&mut self, _soft: &mut SoftRunner, _deadline: u32, _until: u32) {
+        // Return to the async loop so the Host task can run between events.
+    }
+    fn after_close(&mut self, _soft: &mut SoftRunner) {}
+    fn on_disconnect_request(&mut self, reason: u8) {
+        P5STATS[31].store(u32::from(reason), Ordering::Relaxed);
+    }
+    fn pre_iteration(&mut self) {}
+}
+
+extern "C" {
+    static _ebss: u8;
+}
+
+/// µs clock over the free-running SysTick counter.
+///
+/// The HAL time driver owns TMR0, so SysTick is free. Going through embassy's
+/// `Instant` costs tens of microseconds per call (two 64-bit divisions and a
+/// mutex), which pushed the first connection-event arm past the central's
+/// first packet. This path is one MMIO read plus a 64-bit multiply.
+struct EmbassyClock {
+    state: UnsafeCell<ClockState>,
+}
+
+struct ClockState {
+    last: u32,
+    elapsed: u64,
+    micros_q32: u32,
+}
+
+// SAFETY: the executor is single-threaded, all callers run in thread mode,
+// and no interrupt touches this clock.
+unsafe impl Sync for EmbassyClock {}
+
+fn raw_ticks() -> u32 {
+    // SysTick counts down; flip it so differences stay positive.
+    u32::MAX - hal::pac::SYSTICK.cntl().read().cntl()
+}
+
+impl EmbassyClock {
+    const fn new() -> Self {
+        Self {
+            state: UnsafeCell::new(ClockState {
+                last: 0,
+                elapsed: 0,
+                micros_q32: 1,
+            }),
+        }
+    }
+
+    fn start(&self) {
+        let hz = rcc::clocks().sysclk.0.max(1_000_000);
+        // SAFETY: called once from `main` before the clock is shared.
+        let st = unsafe { &mut *self.state.get() };
+        st.last = raw_ticks();
+        st.elapsed = 0;
+        st.micros_q32 = ((1_000_000u64 << 32) / u64::from(hz)) as u32;
+    }
+}
+
+impl InstantUs for EmbassyClock {
+    fn now_us(&self) -> u32 {
+        // SAFETY: same single-threaded contract as `start`.
+        let st = unsafe { &mut *self.state.get() };
+        let raw = raw_ticks();
+        st.elapsed = st.elapsed.wrapping_add(u64::from(raw.wrapping_sub(st.last)));
+        st.last = raw;
+        (st.elapsed.wrapping_mul(u64::from(st.micros_q32)) >> 32) as u32
+    }
+
+    fn delay_us(&self, us: u32) {
+        let start = self.now_us();
+        while self.now_us().wrapping_sub(start) < us {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+static CLOCK: EmbassyClock = EmbassyClock::new();
+
+#[embassy_executor::task]
+async fn controller_task(
+    soft: &'static mut SoftRunner,
+    radio: &'static mut Ch573Radio,
+    clock: &'static EmbassyClock,
+    rx: &'static mut DmaBuf<RX_DMA_MIN>,
+) -> ! {
+    let mut next_tx = Instant::now();
+    let mut was_enabled = false;
+    let mut adv_buf = DmaBuf::<64>::zeroed();
+    let mut adv_len = 0usize;
+    let mut rsp_buf = [0u8; 16];
+    let mut tx_buf = DmaBuf::<MAX_PDU>::zeroed();
+    let mut session: Option<Session<Aes128>> = None;
+    // The single-link milestone runs for at most 30 minutes per connection.
+    let finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
+
+    loop {
+        stat_add(1);
+        let _ = soft.pump_once();
+        stat(7, soft.last_command_failure().unwrap_or(0));
+        for (i, cmd) in soft.command_log().iter().enumerate() {
+            stat(8 + i, *cmd);
+        }
+
+        if let Some(s) = session.as_mut() {
+            stat(30, 1);
+            stat_add(46);
+            STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
+            let control = {
+                let mut host = RunnerHost::new(soft, Extras);
+                link::step(s, &mut host, radio, clock, rx, &mut tx_buf, finish)
+            };
+            let next_anchor = s.event_start_us();
+            if s.take_event_served() {
+                stat_add(48);
+            }
+            match control {
+                Control::Continue => stat_add(47),
+                Control::Closed(reason) => {
+                    stat(31, u32::from(reason));
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
+                }
+                other => {
+                    let code = match other {
+                        Control::Reset => 0xfffe,
+                        Control::Finish => 0xfffd,
+                        Control::StopTimeout => 0xfffc,
+                        _ => 0xfffb,
+                    };
+                    stat(31, code);
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
+                }
+            }
+            // Sleep until shortly before the next anchor, then let `step`
+            // spin into its prepare point. A fixed 100 us yield lets the
+            // executor oversleep past the window, which reads as a deaf link.
+            if session.is_some() {
+                let now = clock.now_us();
+                let wake = next_anchor.wrapping_sub(2_000);
+                let delta = wake.wrapping_sub(now) as i32;
+                let wait = if delta > 100 { delta as u64 } else { 100 };
+                Timer::after(Duration::from_micros(wait)).await;
+                stat(62, clock.now_us().wrapping_sub(wake));
+            }
+            continue;
+        }
+
+        stat(30, 0);
+        if !soft.adv_enabled() {
+            was_enabled = false;
+            adv_len = 0;
+            Timer::after(Duration::from_millis(5)).await;
+            continue;
+        }
+
+        stat(2, 1);
+        if !was_enabled {
+            was_enabled = true;
+            next_tx = Instant::now();
+            if let Some(n) = soft.build_adv_pdu(&mut adv_buf.0) {
+                adv_len = n;
+            }
+            stat(3, adv_len as u32);
+        }
+
+        if adv_len == 0 || Instant::now() < next_tx {
+            Timer::after(Duration::from_millis(1)).await;
+            continue;
+        }
+
+        stat(40, 1);
+        stat(41, clock.now_us());
+        radio.shut();
+        stat(40, 2);
+        let mut channels = [0u8; 3];
+        let mut channel_count = 0usize;
+        for ch in soft.adv_channels() {
+            if channel_count < channels.len() {
+                channels[channel_count] = ch;
+                channel_count += 1;
+            }
+        }
+
+        let mut connected = None;
+        for &ch in &channels[..channel_count] {
+            stat(44, u32::from(ch));
+            stat(42, sp());
+            if radio.set_channel(ch).is_err() {
+                continue;
+            }
+            radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+            stat(40, 3);
+            stat(41, clock.now_us());
+            // The CONNECT_IND arrives one T_IFS after the advertisement, so the
+            // RX window must be chained to the TX; arming after TX returns is
+            // already too late on this part.
+            // SAFETY: `adv_buf` and `rx` stay alive and unchanged for the call;
+            // the call either arms one counted window or stops the engine.
+            let armed = unsafe {
+                radio.tx_then_listen_counted(clock, &adv_buf.0[..adv_len], None, &mut rx.0, 4_000)
+            };
+            if armed.is_err() {
+                stat_add(5);
+                radio.shut();
+                continue;
+            }
+            stat_add(4);
+            stat(40, 4);
+            stat(41, clock.now_us());
+
+            let poll_deadline = clock.now_us().wrapping_add(3_000);
+            let mut hit = None;
+            let mut timed_out = false;
+            while (clock.now_us().wrapping_sub(poll_deadline) as i32) < 0 {
+                // SAFETY: the window was armed above and is serviced here.
+                match unsafe { radio.rx_poll() } {
+                    RxPoll::Armed => {}
+                    RxPoll::Done { len, crc_ok, .. } => {
+                        hit = Some((usize::from(len) + 2, crc_ok, clock.now_us()));
+                        break;
+                    }
+                    RxPoll::Timeout => {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+            stat(40, 5);
+            stat(41, clock.now_us());
+            stat(
+                43,
+                if hit.is_some() {
+                    1
+                } else if timed_out {
+                    2
+                } else {
+                    3
+                },
+            );
+            match hit {
+                Some((len, crc_ok, end)) => {
+                    let pdu = &rx.0[..len];
+                    if !pdu.is_empty() && pdu[0] & 0x0f == 0x05 {
+                        stat_add(32);
+                        let own = soft.ll.adv.own_addr;
+                        let random = soft.ll.adv.random_addr;
+                        match ConnectParams::parse(pdu, crc_ok, own, random) {
+                            Ok(params) => {
+                                stat_add(33);
+                                stat(49, u32::from_le_bytes([
+                                    params.channel_map[0],
+                                    params.channel_map[1],
+                                    params.channel_map[2],
+                                    params.channel_map[3],
+                                ]));
+                                stat(59, u32::from(params.channel_map[4]));
+                                // The link engine expects the radio to carry
+                                // the connection AA/CRC from the first event.
+                                radio.set_aa_crc(params.access_addr, params.crc_init);
+                                connected = Some((params, end));
+                            }
+                            Err(_) => stat_add(34),
+                        }
+                    } else if !pdu.is_empty() && pdu[0] & 0x0f == 0x03 {
+                        stat_add(35);
+                        // A scannable advertiser answers SCAN_REQ with a
+                        // SCAN_RSP one T_IFS after the request completes.
+                        if soft.ll.adv.validate_scan_req(pdu, crc_ok) {
+                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf) {
+                                let sent = unsafe {
+                                    radio.tx_basic(
+                                        clock,
+                                        &rsp_buf[..n],
+                                        0,
+                                        Some(end.wrapping_add(111)),
+                                    )
+                                }
+                                .is_ok();
+                                if sent {
+                                    SCAN_RSP_TX.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    SCAN_RSP_ERR.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    } else {
+                        // Any other advertising-channel PDU.
+                        stat_add(35);
+                    }
+                }
+                None => stat_add(36),
+            }
+            radio.stop(clock);
+            radio.shut();
+            if connected.is_some() {
+                break;
+            }
+            clock.delay_us(500);
+        }
+
+        if let Some((params, end)) = connected {
+            stat(40, 7);
+            let chsel = soft.ll.adv.chsel;
+            // `end` is the CONNECT_IND completion time the anchor is built
+            // from; `finish` only bounds the run in `link::step`.
+            let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
+            stat(50, link_done_lag_ticks());
+            stat(51, s.event_start_us().wrapping_sub(end));
+            stat(52, u32::from(params.interval));
+            stat(
+                53,
+                u32::from(params.win_offset) | (u32::from(params.win_size) << 16),
+            );
+            stat(54, params.access_addr);
+            stat(55, params.crc_init);
+            stat(56, u32::from(params.hop));
+            stat(57, u32::from(params.chsel));
+            stat(58, u32::from(params.timeout));
+            session = Some(s);
+            continue;
+        }
+
+        stat_add(6);
+        stat(40, 6);
+        stat(41, clock.now_us());
+        let interval_us = soft.adv_interval_us().clamp(20_000, 200_000);
+        stat(45, interval_us);
+        next_tx = Instant::now() + Duration::from_micros(u64::from(interval_us));
+    }
+}
+
+#[embassy_executor::task]
+async fn host_task(stack: &'static BleStack) -> ! {
+    let mut runner = stack.runner();
+    let _ = runner.run().await;
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn advertise_task(stack: &'static BleStack) -> ! {
+    let mut peripheral = stack.peripheral();
+    let adv_data = [
+        0x02, 0x01, 0x06, // Flags: LE General Discoverable + BR/EDR Not Supported
+        0x09, 0x09, b'c', b'h', b'5', b'7', b'3', b'-', b'p', b'5',
+    ];
+
+    let mut params = AdvertisementParameters::default();
+    params.interval_min = Duration::from_millis(100);
+    params.interval_max = Duration::from_millis(100);
+    params.own_addr_kind = Some(AddrKind::RANDOM);
+
+    match peripheral
+        .advertise(
+            &params,
+            Advertisement::ConnectableScannableUndirected {
+                adv_data: &adv_data,
+                scan_data: &[],
+            },
+        )
+        .await
+    {
+        Ok(advertiser) => {
+            stat(16, 2);
+            match advertiser.accept().await {
+                Ok(connection) => {
+                    stat(16, 3);
+                    // Hold the Connection object so the Host keeps the link's
+                    // client state; ATT/GATT is the next slice.
+                    let _connection = connection;
+                    loop {
+                        Timer::after(Duration::from_secs(1)).await;
+                    }
+                }
+                Err(_) => stat(16, 4),
+            }
+        }
+        Err(_) => stat(16, 1),
+    }
+
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+/// Built out of line: constructing `SoftRunner` on the poll frame costs more
+/// stack than the CH573 has, so keep that temporary in its own frame.
+#[inline(never)]
+fn init_soft() -> &'static mut SoftRunner {
+    let dst = SOFT.uninit().as_mut_ptr();
+    // SAFETY: `uninit()` handed out uninitialized, writable storage.
+    let soft = unsafe {
+        SoftRunner::new_in_place(dst);
+        &mut *dst
+    };
+    soft.set_bd_addr([0x00, 0x00, 0x00, 0xC2, 0xFF, 0xEE]);
+    soft.set_random_addr(RAND_ADDR);
+    soft
+}
+
+#[inline(never)]
+fn init_resources() -> &'static mut HostResources<DefaultPacketPool, 1, 1> {
+    RESOURCES.init_with(HostResources::new)
+}
+
+#[embassy_executor::main(entry = "ch5xx_hal::entry")]
+async fn main(spawner: Spawner) -> ! {
+    stat(23, sp());
+    // The time driver owns TMR0; this slice uses no other singleton.
+    drop(hal::init(rcc::Config::PLL_60MHZ.into()));
+    CLOCK.start();
+
+    // The radio's seeded RX scratch is separate from the link's RX buffer, so
+    // the radio can keep its `'static` borrow and the link engine still owns
+    // the receive window buffer.
+    let scratch = SCRATCH.init(DmaBuf::zeroed());
+    let rx = RX_DMA.init(DmaBuf::zeroed());
+    let radio = match Ch573Radio::new(&mut scratch.0) {
+        Ok(r) => RADIO.init(r),
+        Err(_) => {
+            stat(0, 9);
+            loop {
+                Timer::after(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    if radio.init(&CLOCK).is_err() {
+        stat(0, 10);
+        loop {
+            Timer::after(Duration::from_secs(1)).await;
+        }
+    }
+    radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+    radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+    stat(0, 2);
+    stat(24, sp());
+
+    let controller = wchble::hci::new();
+    stat(0, 3);
+    let soft = init_soft();
+    stat(0, 4);
+    stat(25, sp());
+
+    let address = Address::random(RAND_ADDR);
+    stat(26, sp());
+    let resources = init_resources();
+    stat(0, 5);
+    stat(27, sp());
+    let stack = STACK.init_with(|| {
+        trouble_host::new(controller, resources)
+            .set_random_address(address)
+            .build()
+    });
+    let stack: &'static BleStack = stack;
+    stat(0, 6);
+    stat(28, sp());
+
+    match controller_task(soft, radio, &CLOCK, rx) {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => stat(37, 2),
+    }
+    match host_task(stack) {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => stat(38, 2),
+    }
+    match advertise_task(stack) {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => stat(39, 2),
+    }
+    stat(0, 7);
+
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    P5STATS[29].store(sp(), Ordering::Relaxed);
+    if let Some(loc) = info.location() {
+        P5STATS[18].store(loc.line(), Ordering::Relaxed);
+        P5STATS[19].store(loc.column(), Ordering::Relaxed);
+        let file = loc.file().as_bytes();
+        P5STATS[20].store(file.as_ptr() as usize as u32, Ordering::Relaxed);
+        P5STATS[21].store(file.len() as u32, Ordering::Relaxed);
+    }
+    P5STATS[17].store(0xdead_0001, Ordering::Relaxed);
+    let ebss = core::ptr::addr_of!(_ebss) as usize;
+    P5STATS[22].store(ebss as u32, Ordering::Relaxed);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
