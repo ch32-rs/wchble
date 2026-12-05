@@ -223,6 +223,13 @@ bounded and does not include security or multi-role work.
     the connection and served 480 events before supervision close 0x08.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
     GATT discovery/read/write/notify and Android observation remain open.
+- [ ] Find the holder of the Trouble Host `RefCell` borrow that panics on
+  Disconnection Complete when the example consumes `Connection::next()` (3 of 3
+  real disconnects; `channel_manager.rs:226` or `connection_manager.rs:505`;
+  not reproduced by a host test). The example polls `is_connected()` instead;
+  that variant and re-advertising after a real disconnect are unverified on
+  hardware (12 attempts, 123 CONNECT_IND, no accepted connection). The fix may
+  be in the sibling `trouble` checkout, which needs the user's approval.
 - [ ] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ) and
     the app's control device matches in 109 ms. Blocks the Android GATT

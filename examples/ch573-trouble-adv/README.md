@@ -34,12 +34,18 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
 ## What to expect
 
 - The device advertises as `C2:FF:EE:00:00:75` (static random, complete local
-  name `ch573-p5`) on channels 37/38/39 and accepts one connection.
+  name `ch573-p5`) on channels 37/38/39. When the link ends the example waits
+  for `Connection::is_connected()` to clear, drops the connection, waits 100 ms
+  and advertises again.
 - A macOS peer connects and holds the link; a 2026-12-05 run held about 13 s
   and the board served 480 connection events (30 ms interval) before the peer
   stopped responding and supervision closed with reason 0x08.
 - The Host completes `advertiser.accept()`; GATT discovery returns an empty
   service list because no service is registered yet.
+- Most CONNECT_IND sessions do not reach an established link: the first
+  connection-event window often misses the central's first packet and the
+  session closes with 0x3e after six events. Re-advertising after a real
+  disconnect has not been observed on hardware yet (see Limits).
 
 ## Board-side diagnostics
 
@@ -57,3 +63,11 @@ checkout for the recorded run.
 - No GATT service, no SMP/bonding, no 2M, no DLE, no multiple connections.
 - Android visibility of this advertisement is still under investigation; see
   the backlog entry. macOS and the nRF sniffer see the advertising stream.
+- The task polls `is_connected()` instead of consuming `Connection::next()`.
+  With `next()` alive, every real disconnect (3 of 3) panicked the Host inside
+  its Disconnection Complete handler (`channel_manager.rs:226` or
+  `connection_manager.rs:505`, `borrow_mut` on a borrowed `RefCell`). The
+  holder was not identified and a host-side test did not reproduce it. The
+  polling variant has not had a real disconnect yet, so it is unverified.
+- Reconnect is unverified on hardware: a 12-attempt run with the polling
+  variant saw 123 CONNECT_IND and no accepted connection.

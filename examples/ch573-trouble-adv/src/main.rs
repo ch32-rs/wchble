@@ -228,6 +228,18 @@ impl InstantUs for EmbassyClock {
 
 static CLOCK: EmbassyClock = EmbassyClock::new();
 
+/// xorshift32 for the 0-10 ms advertising delay; reseeded from SysTick.
+static ADV_RAND: AtomicU32 = AtomicU32::new(0x2545_f491);
+
+fn adv_delay_us() -> u32 {
+    let mut x = ADV_RAND.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    ADV_RAND.store(x, Ordering::Relaxed);
+    (x >> 8) % 10_001
+}
+
 #[embassy_executor::task]
 async fn controller_task(
     soft: &'static mut SoftRunner,
@@ -243,7 +255,7 @@ async fn controller_task(
     let mut tx_buf = DmaBuf::<MAX_PDU>::zeroed();
     let mut session: Option<Session<Aes128>> = None;
     // The single-link milestone runs for at most 30 minutes per connection.
-    let finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
+    let mut finish = 0u32;
 
     loop {
         stat_add(1);
@@ -273,10 +285,24 @@ async fn controller_task(
                     was_enabled = false;
                     adv_len = 0;
                 }
+                Control::Finish => {
+                    // The per-connection budget expired: run the shared close so
+                    // the Host publishes Disconnection Complete (local host,
+                    // 0x16) and can advertise again.
+                    let closed = {
+                        let mut host = RunnerHost::new(soft, Extras);
+                        link::close_session(&mut host, radio, clock, s, 0x16)
+                    };
+                    if closed {
+                        stat(31, 0x16);
+                        session = None;
+                        was_enabled = false;
+                        adv_len = 0;
+                    }
+                }
                 other => {
                     let code = match other {
                         Control::Reset => 0xfffe,
-                        Control::Finish => 0xfffd,
                         Control::StopTimeout => 0xfffc,
                         _ => 0xfffb,
                     };
@@ -325,6 +351,9 @@ async fn controller_task(
 
         stat(40, 1);
         stat(41, clock.now_us());
+        // The advertising interval is start-to-start; capture the event start
+        // before the channels are serviced, not the time this loop resumes.
+        let event_start = Instant::now();
         radio.shut();
         stat(40, 2);
         let mut channels = [0u8; 3];
@@ -457,8 +486,9 @@ async fn controller_task(
             stat(40, 7);
             let chsel = soft.ll.adv.chsel;
             // `end` is the CONNECT_IND completion time the anchor is built
-            // from; `finish` only bounds the run in `link::step`.
+            // from; the budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
+            finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
             stat(50, link_done_lag_ticks());
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));
@@ -478,9 +508,11 @@ async fn controller_task(
         stat_add(6);
         stat(40, 6);
         stat(41, clock.now_us());
-        let interval_us = soft.adv_interval_us().clamp(20_000, 200_000);
+        // Start-to-start: the requested interval plus a fresh 0-10 ms advDelay,
+        // anchored at the event start (not at the end of the last channel).
+        let interval_us = soft.adv_interval_us().clamp(20_000, 200_000) + adv_delay_us();
         stat(45, interval_us);
-        next_tx = Instant::now() + Duration::from_micros(u64::from(interval_us));
+        next_tx = event_start + Duration::from_micros(u64::from(interval_us));
     }
 }
 
@@ -506,36 +538,36 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
     params.interval_max = Duration::from_millis(100);
     params.own_addr_kind = Some(AddrKind::RANDOM);
 
-    match peripheral
-        .advertise(
-            &params,
-            Advertisement::ConnectableScannableUndirected {
-                adv_data: &adv_data,
-                scan_data: &[],
-            },
-        )
-        .await
-    {
-        Ok(advertiser) => {
-            stat(16, 2);
-            match advertiser.accept().await {
-                Ok(connection) => {
-                    stat(16, 3);
-                    // Hold the Connection object so the Host keeps the link's
-                    // client state; ATT/GATT is the next slice.
-                    let _connection = connection;
-                    loop {
-                        Timer::after(Duration::from_secs(1)).await;
-                    }
-                }
-                Err(_) => stat(16, 4),
-            }
-        }
-        Err(_) => stat(16, 1),
-    }
-
     loop {
-        Timer::after(Duration::from_secs(1)).await;
+        match peripheral
+            .advertise(
+                &params,
+                Advertisement::ConnectableScannableUndirected {
+                    adv_data: &adv_data,
+                    scan_data: &[],
+                },
+            )
+            .await
+        {
+            Ok(advertiser) => {
+                stat(16, 2);
+                match advertiser.accept().await {
+                    Ok(connection) => {
+                        stat(16, 3);
+                        // Keep the Host's client state alive until the link
+                        // ends, then release the slot and advertise again.
+                        while connection.is_connected() {
+                            Timer::after(Duration::from_millis(200)).await;
+                        }
+                        drop(connection);
+                    }
+                    Err(_) => stat(16, 4),
+                }
+            }
+            Err(_) => stat(16, 1),
+        }
+        // Let the controller retire the link before re-arming advertising.
+        Timer::after(Duration::from_millis(100)).await;
     }
 }
 
@@ -565,6 +597,7 @@ async fn main(spawner: Spawner) -> ! {
     // The time driver owns TMR0; this slice uses no other singleton.
     drop(hal::init(rcc::Config::PLL_60MHZ.into()));
     CLOCK.start();
+    ADV_RAND.store(raw_ticks() | 1, Ordering::Relaxed);
 
     // The radio's seeded RX scratch is separate from the link's RX buffer, so
     // the radio can keep its `'static` borrow and the link engine still owns
