@@ -223,18 +223,26 @@ bounded and does not include security or multi-role work.
     the connection and served 480 events before supervision close 0x08.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
     GATT discovery/read/write/notify and Android observation remain open.
-- [ ] Find the holder of the Trouble Host `RefCell` borrow that panics on
-  Disconnection Complete when the example consumes `Connection::next()` (3 of 3
-  real disconnects; `channel_manager.rs:226` or `connection_manager.rs:505`;
-  not reproduced by a host test). The example polls `is_connected()` instead;
-  that variant and re-advertising after a real disconnect are unverified on
-  hardware (12 attempts, 123 CONNECT_IND, no accepted connection). The fix may
-  be in the sibling `trouble` checkout, which needs the user's approval.
+- [ ] Identify what holds a Trouble Host `RefCell` borrow when the Host
+  handles a disconnect. With `Connection::next()` consumed in the example,
+  three board-side disconnects (0x08) on two images each ended in a Host
+  panic at the first `borrow_mut()` of `ChannelManager::disconnected` or
+  `ConnectionManager::disconnected`; the two hold-the-connection images had
+  two disconnects without a panic marker. Cause, borrow holder and caller
+  chain are not established, and the images differ in more than `next()`.
+  The example polls `is_connected()` instead; that variant, re-advertising
+  after a real disconnect and expiry of the per-connection budget (0x16) are
+  unverified on hardware (polling run: 12 macOS attempts, 123 CONNECT_IND,
+  no accepted connection). The responsible code and fix are not yet known.
 - [ ] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ) and
     the app's control device matches in 109 ms. Blocks the Android GATT
     acceptance step; application-side 8-result log cap and no HCI snoop are
     known unknowns. Evidence in the same 2026-12-05 record.
+- [ ] Adapt small-ram regression coverage for single-link backpressure,
+  lifecycle and reset handling, ACL credit recovery, and generation reuse.
+  Some default-profile tests for these behaviors are gated in small-ram;
+  a passing small-ram suite does not establish equivalent coverage.
 - [ ] Record image hash, commands, probe, peer, failures and raw captures;
   keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
   CSA #2 and OTA.
