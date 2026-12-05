@@ -31,7 +31,6 @@ embassy-futures = "0.1.2"
 bt-hci = { version = "0.11", default-features = false }
 qingke-rt = "0.8"
 qingke = "0.8"
-panic-halt = "1.0"
 static_cell = "2.1"
 
 [profile.release]
