@@ -1,4 +1,4 @@
-# CH585 BLE bring-up backlog
+# wchble BLE bring-up backlog
 
 Updated 2026-12-02. These are open defects, evidence gaps and acceptance work,
 not features implicitly promised by the current example. Keep functional,
@@ -10,20 +10,27 @@ PRs; a PR that lands code is not the same as a milestone gate closing.
 
 | Need | Read |
 | --- | --- |
-| Capability stages / delivery order (P/O/C/X/S/L) | Local `local-docs/ch585-ble-role-roadmap.md` |
+| Chip / feature, code and example entry | [Chip and family navigation](FAMILIES.md) |
+| Stage definitions / delivery order | Local `local-docs/ch57x-ble-roadmap.md` or `local-docs/ch585-ble-role-roadmap.md` (optional, separate repository) |
 | Acceptance gates / binary DoD | This file, §Phase N |
 | What to work next | §Protocol-priority work queue below |
-| Whether a gate passed | Dated `local-docs/results/*` (not in git); cite path/SHA only |
+| Whether a gate passed | Dated `local-docs/results/*` (not in the main repo); cite path/SHA only |
 | User-facing “what works” | Root `README.md` and example READMEs |
 
 Letter namespaces collide — always qualify them:
 
+- CH573 P1 is PHY primitives; CH585 P1 is broadcasting. P4 also differs.
 - **Phase 1** A1/A2/B1/B2/C1 ≠ **Issue #9** A1/A2/B1/B2 (PR #10/#12) ≠
   roadmap/baseline **C1** central (`examples/ch585-central`, PR #2).
 - BACKLOG **Phase 1** (central HOGP closed loop) ≠ roadmap **P1** Broadcaster.
 - Peripheral HOGP keyboard (PR #7 / X4b) ≠ central HOGP host (PR #35 / `hogp`).
 
 ## Current baseline
+
+The connected CH57x bring-up board is **CH573**, with recorded probe
+`1a86:8010:5CED8F06E1D2`; verify the target and probe for each session.
+A CH572 backend stub or historical plan does not identify the connected board
+or authorize CH572 hardware work.
 
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
@@ -42,7 +49,7 @@ Letter namespaces collide — always qualify them:
   vendor **−62**, sniffer **−61**. Evidence:
   `local-docs/tmp/ch573-rx-verdict.md`,
   `local-docs/tmp/ch573-rx-verdict-h1.md`.
-  P3a exit still open: a post-fix ≥10 min observation whose per-advertiser
+  CH573 P3a exit still open: a post-fix ≥10 min observation whose per-advertiser
   counts line up with a simultaneous sniffer, and a second A/B inside one
   phone session (the paired runs restarted the Advertiser, so its RPA moved).
   Count ratios also vary >2× between identical 60 s runs, so no count verdict
@@ -55,7 +62,7 @@ Letter namespaces collide — always qualify them:
   demod/clock-offset. Also open: the multi-frame
   window/interleaving cases in the observer README, and the rare skipped TX PDU
   when the bit9 kick misses its 500 µs window (`ch573-adv`, a few per thousand).
-- P2 scannable advertising has independent on-air validation.
+- CH585 P2 scannable advertising has independent on-air validation.
 - **P3b closed (PR #46 + close-out, 2026-12-02):** CH573 `SCAN_REQ` responder
   and active scanner. Root cause of the old lateness was the advertising
   `0xa0` pre-arm on the scheduled TX path; the driver now applies it only when
@@ -68,21 +75,21 @@ Letter namespaces collide — always qualify them:
   response 146–154 us after the request. The earlier ~198 us claim was a
   receiver-side polled-`RX_DONE` artifact and is withdrawn. Both examples
   remain bring-up exchanges, not scan-window/scan-interval implementations.
-- P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
+- CH585 P3 connect/hold/disconnect passed ten 10-second cycles and a finite 360-second
   run. After the nominal-clock and RX-completion fixes, a separate three-cycle
   3-second-hold regression passed with smoke restoration/discovery.
-- P4 uses the real Trouble Host, bounded single-connection HCI/ACL bridge and
+- CH585 P4 uses the real Trouble Host, bounded single-connection HCI/ACL bridge and
   actual LL-ACK-based credits. The native real-Host lifecycle fixture passes.
-- Two isolated P4 macOS runs each passed five complete discovery/read/write/
+- Two isolated CH585 P4 macOS runs each passed five complete discovery/read/write/
   notify/unsubscribe/disconnect/reconnect cycles: 25 reads, 65 writes and 50
   independently checked notifications per run. Finite RF finish and smoke
   restoration/discovery passed. Neither run passed its whole-run capture gate.
-- C1 central (`examples/ch585-central`) passed two isolated macOS positive runs
+- CH585 roadmap C1 central (`examples/ch585-central`) passed two isolated macOS positive runs
   and three isolated Android positive runs (CPH2411, Android 15), plus the
   Android five-phase runner (positive, three negatives, bogus peer) and a
   `peer-vanish` phase. CONNECT_IND is hardware-timed by the LLE;
-  `CONNECT_OFFSET` is 0. P3 and P4 one-cycle regressions passed afterwards.
-- Phase 1 controller/HOGP path (PR #35): `examples/ch585-trouble-gatt`
+  `CONNECT_OFFSET` is 0. CH585 P3 and P4 one-cycle regressions passed afterwards.
+- CH585 Phase 1 controller/HOGP path (PR #35): `examples/ch585-trouble-gatt`
   `--features hogp` can central-initiate LESC, recover from BondLost, and host
   a scripted HID mouse. That is code + partial gate evidence, **not** Phase 1
   milestone closure (OPEN gates below).
@@ -93,21 +100,79 @@ Raw captures and experiment records remain local; they are not required to build
 
 ## CH573 P4 — experimental delivery and remaining acceptance
 
-PR #48 provides an experimental peripheral link and diagnostics. P4 is **not
-accepted**: a single 20-second Android connection and a matched first-window
-capture establish that traffic can pass, not that establishment is reliable.
-The later board run recorded first-anchor failures, late TX and an early
-disconnect. The exact diagnostic image for the matched capture predates the
-current branch. Evidence and constraints: `examples/ch573-peripheral/README.md`,
+The optional local execution plan `local-docs/ch573-p5-current-stage.md` is the
+current CH573 workstream entry for P5 scope, budget, stop conditions and
+handoff; `local-docs/ch573-current-stage.md` is the P4 historical snapshot.
+This BACKLOG remains authoritative for open defects and acceptance gates; the
+local plans are not distributed with this repository.
+
+### Status update — 2026-12-05 (user decision, CH573 project scope, prospective)
+
+The user redefined the CH573 P4 exit criterion: **one established connection
+that is maintained is sufficient**; repeated stable connections/receptions are
+no longer required. The default image (`3eb3332c…55ca`) was reset, connected
+once and held for 60 s (`timeout_ms=100000`): 1/1 accepted, `first_anchor=1`,
+`connect_fail=0`, `supervision=0`, `max_connection_us=61,225,966`, `tx_ok=1223`,
+`tx_late=2`, peer termination 0x13. **P4 is accepted under this revised
+criterion.** Evidence:
+`local-docs/results/ch573-p4-bounded-20261205/p4-single-hold2/` (not tracked).
+
+The earlier repeated-run and first-window observations below are retained as
+historical evidence and as quality/P5 follow-ups; they no longer block P4.
+Earlier status paragraph (superseded 2026-12-05): PR #48 provides an
+experimental peripheral link and diagnostics; a single 20-second Android
+connection and a matched first-window capture established that traffic can
+pass, not that establishment is reliable; later runs recorded first-anchor
+failures, late TX and an early disconnect. Evidence and constraints:
+`examples/ch573-peripheral/README.md`,
 `local-docs/results/ch573-p4-review2-20261204/observations.md` and
 `local-docs/results/ch573-p4-clock-comparison-20261204/observations.md` (the
 local results are not tracked).
 
+A bounded 2026-12-05 round on the default image (10 Android launches, two
+preflight-verified runs) recorded 24 accepted connection requests, 7 first
+anchors, 17 establishment failures and 15 late transmissions. Six requests
+were associated with on-air data access addresses by AA and time order (board
+and sniffer clocks are not synchronized; this is not a byte-identical CI
+match); five of those showed the central's first data PDU repeated without a
+peripheral ACK. Requests seen
+by only the capture or only the board remain unassociated; the six associated
+cases use AA and time order with unsynchronized clocks, not byte-identical
+captures. Step 2 was attempted with a vendor overall control, a retargeted
+CH585 fake central, and a fixed-frame AA/CRC/channel data test. Neither
+attempt established a comparable receive condition: the synthetic transmitter
+was not confirmed by a third-party receiver, and both candidate receivers
+reported zero. Details:
+`local-docs/results/ch573-p4-bounded-20261205/analysis.md` (not tracked).
+
+A same-day follow-up used the prebuilt vendor EVT Peripheral as the on-air
+baseline under the same phone, app, probe and nRF follow capture. The vendor
+image was not more stable: 11 connect-only launches produced 17 captured
+`CONNECT_IND` AAs, of which only one showed peripheral-direction frames, and 6
+GATT-enabled launches gave 3 successful service discoveries, 1 no-connection
+and 2 supervision timeouts. The default CH573 image under the same GATT
+conditions completed service discovery on 5/5 launches (board:
+`13/13` accepted, `first_anchor=5`, `connect_fail=8`, `supervision=0`). The
+three-central-Empty-PDU first-window signature, confirmed by the Nordic
+`direction` field, therefore also occurs on the vendor baseline and on links
+whose GATT discovery succeeds; it is not evidence of a P4-specific receive
+defect. Android `status=0` plus RSSI is an HCI-level result, not proof that the
+link-layer peer answered. Samples are small and the app disconnects early when
+its service is absent; this evidence corrected the first-window interpretation,
+and P4 was subsequently accepted under the revised single-connection criterion.
+Evidence: `local-docs/results/ch573-p4-bounded-20261205/evt-follow/` and
+`p4-gatt/`.
+
+The following items were exit blockers under the superseded repeated-stability
+criterion. They are retained as non-blocking quality/P5 follow-ups.
+
 - [ ] Investigate first-window misses and late transmissions with an
-  independently verified on-air peer and matched board/sniffer traces. Check
-  the receiver and synchronization path against the working vendor baseline;
-  avoid treating synthetic traffic that has not been independently captured
-  as proof of a receive failure.
+  independently verified on-air peer and matched board/sniffer traces. Compare
+  the receiver and synchronization path with the vendor EVT baseline under the
+  same phone/sniffer conditions; the 2026-12-05 follow run showed the same
+  first-window signature there, so do not treat the vendor image as a cleanly
+  working reference. Avoid treating synthetic traffic that has not been
+  independently captured as proof of a receive failure.
 - [ ] Measure and evaluate RAM/Flash placement of the generated TX, stop,
   clock and copy paths, the cost of always-on counters, and a minimal
   per-window stop. Check RAM/stack headroom and use controlled hardware
@@ -133,8 +198,44 @@ local results are not tracked).
   measurements perturb timing. Investigate the previously intermittent
   parallel HCI unit-test failure before relying on parallel test results.
 
-P5 prototyping may proceed, but results that depend on an unstable P4 link
-must be identified as experimental; moving on does not close the P4 gate.
+P5 prototyping has started (2026-12-05) on the revised P4 basis. Results that
+depend on the P4 link remain experimental for production; the superseded
+repeated-stability items above are follow-ups, not P5 prerequisites.
+
+## CH573 P5 — controller / soft HCI / Host / GATT (started 2026-12-05)
+
+Scope: connect `wchble::hci` SoftRunner + the shared link layer to the CH57x
+family and run a real Trouble Host. The optional local execution entry is
+`local-docs/ch573-p5-current-stage.md` (not tracked); its first milestone is
+bounded and does not include security or multi-role work.
+
+- [ ] Build a minimal CH573 Host example (`examples/ch573-trouble-gatt`),
+  reusing the CH573 P4 radio/clock/IRQ pump and the non-secure single-connection
+  Host subset of `examples/ch585-trouble-gatt`. Single connection, one custom
+  GATT service.
+- [ ] Verify Host-driven advertising and connection on air, then Android
+  service discovery, read, write and notification, with an independent capture
+  and board-side evidence.
+  - 2026-12-05: Host-driven advertising and a maintained connection are
+    demonstrated on `examples/ch573-trouble-adv` (ELF
+    `ccdcf816b7f3dd3339a421d2fa015956273993da1c48bbb05aa739821c139453`):
+    a macOS peer connected at 10:40:11 HKT and held ~13 s; the board accepted
+    the connection and served 480 events before supervision close 0x08.
+    Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
+    GATT discovery/read/write/notify and Android observation remain open.
+- [ ] Resolve why the Android probe app does not receive the CH573
+    advertisement although the ADV is on air (other scanners send SCAN_REQ) and
+    the app's control device matches in 109 ms. Blocks the Android GATT
+    acceptance step; application-side 8-result log cap and no HCI snoop are
+    known unknowns. Evidence in the same 2026-12-05 record.
+- [ ] Record image hash, commands, probe, peer, failures and raw captures;
+  keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
+  CSA #2 and OTA.
+- [ ] Proposed budget for the first milestone: ≤8 actual hours, pending user
+  confirmation; stop and report at the limit or on a concrete blocker.
+
+`wchble` builds with `--features ch573,controller,phy` as of 2026-12-05; that
+is a compile check, not a board or Host result.
 
 ## Protocol-priority work queue (2026-11-25)
 

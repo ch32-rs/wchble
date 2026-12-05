@@ -45,13 +45,14 @@ Pass `--diagnostics` to `read_stats.py` to print any available raw trace arrays.
 
 ## Timing and evidence
 
-**P4 is in progress and is not accepted.** The advertising-AA capture gate has
-one 16-frame sample correlated with an independent sniffer. One data-channel
-diagnostic sample matched a first-window air packet and board RX/CRC observation;
-it does not establish repeatability and was taken with a different image.
-First-anchor failures, late transmissions and the controlled
-silent-peer supervision test remain open. The current test-only features are
-bring-up instrumentation and need review and cleanup before final acceptance.
+**P4 is accepted under the user's 2026-12-05 revised criterion: one established
+connection is maintained.** A default-image run held one connection for 61.2 s
+with `supervision=0` and a normal peer termination (`tx_ok=1223`, `tx_late=2`);
+evidence is in the local `results/` tree. The advertising-AA capture gate,
+first-anchor failures, late transmissions and the controlled silent-peer
+supervision test remain quality follow-ups, not P4 exit gates. The current
+test-only features are bring-up instrumentation and need review and cleanup
+before product use.
 
 The advertising path uses a chained receive window and responds to a valid
 `SCAN_REQ` at a calibrated software deadline. After a valid `CONNECT_IND`,
@@ -66,9 +67,9 @@ connection for 20 seconds and requested a priority change. A sniffer captured
 bidirectional data and FEATURE, VERSION, channel-map and connection-update
 control PDUs. The captured peripheral responses were 149–152 µs after the
 preceding packet. The capture is a single run, not a conformance or reliability
-claim: establishment retries and late transmit attempts were observed. Further
-acceptance, including peer disappearance, repeatability and the full LL control
-matrix, remains in progress.
+claim: establishment retries and late transmit attempts were observed. Peer
+disappearance, repeatability and the full LL control matrix remain follow-ups
+under P5/quality; the revised P4 criterion does not require them.
 
 Test-only features in `Cargo.toml` select bring-up experiments rather than the
 default peripheral flow. Build and flash a fresh image for each experiment;

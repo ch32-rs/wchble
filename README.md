@@ -24,11 +24,18 @@ wchble::rf            # pure Rust MMIO radio HAL
 ch32-hal / ch5xx-hal  # RCC BLE clock, HSE trim, IRQ install, time
 ```
 
+For chip-specific code, examples and roadmap scope, see [chip and family navigation](FAMILIES.md).
+Open work and acceptance gates are in [BACKLOG](BACKLOG.md).
+
+The connected CH57x bring-up board is **CH573** (recorded probe
+`1a86:8010:5CED8F06E1D2`); CH572 is a separate chip, not this board.
+Verify the target and probe before a hardware session.
+
 RF backends (cfg-per-family under `src/rf/family/`):
 
 | Feature | Status |
 | --- | --- |
-| `ch32v208` | DevInit/cal + channel/shut/tx_basic/rx_basic/ISR (open `wch_rf`); HAL smoke next |
+| `ch32v208` | DevInit/cal + channel/shut/tx_basic/rx_basic/ISR (open `wch_rf`); [on-target RF smoke](examples/ch32v208-rf-smoke/README.md) records a 2026-11-08 run |
 | `ch572` | CH5xx map + unique new-table constants (`0x64` / `0x16000F`); MMIO TBD |
 | `ch573` | DevInit/cal + DMA-block TX/RX; **DMA window `@0x20004000..0x20008000`**; **ADV TX verified on air** (`examples/ch573-rf-smoke`); **legacy broadcaster** `ADV_IND` 37/38/39 with 20 ms + advDelay, verified by nRF sniffer and macOS scan (`examples/ch573-adv`); 10-level TX power (`TxPower` / `set_tx_power`, applied by `init()`); **ADV RX verified byte-exact** against a known transmitter + RSSI, served by the real LLE IRQ (`install_ble_irq`, PFIC VTF slots 2/3), with the vendor CRC verdict (`BB+0x38` bit5, the `ble_ll_chkcrc` predicate) in `Done { crc_ok }` (`examples/ch573-rx-smoke`); **passive observer** (37/38/39, 15 ms windows, no TX) (`examples/ch573-observer`); 2026-11-29 same-board vendor A/B (vendor library linked into Rust, diagnostic-only) identified and closed an RX driver gap: preserving `RFCTRL.SHUT` in channel program and using `BB_DevInit` OR `0x0100_8000` restores focus RSSI from ~−89 dBm to ~−60 dBm, matching vendor/sniffer (~−62/~−61) |
 | `ch583` | iSLER-based polling RF init/cal + LE 1M TX/RX — **verified on CH582M** ([RF smoke](examples/ch582-rf-smoke)) |
