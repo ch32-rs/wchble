@@ -1,13 +1,10 @@
-//! CH32V208 BLE framework skeleton.
-//!
-//! Brings up HAL clocks, the BLE AHB clock / HSE trim, the V208 radio, the
-//! Soft HCI controller + SoftRunner and a Trouble Host stack. Role logic
-//! (advertising, connections, GATT) is left as TODOs; the working legacy-ADV
-//! slice lives in `examples/ch32v208-trouble-adv`.
+//! CH32V208 BLE peripheral: SoftRunner + Trouble Host drive the shared link
+//! engine over `Ch32v208Radio`. No GATT services in this image.
 
 #![no_std]
 #![no_main]
 
+use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,16 +17,20 @@ use ch32_hal::rcc::{
 use ch32_hal::time::Hertz;
 use ch32_hal::try_println as println;
 use embassy_executor::Spawner;
-use embassy_futures::join::join3;
 use embassy_time::{Duration, Instant, Timer};
+use qingke_rt as _;
 use static_cell::StaticCell;
+use trouble_host::advertise::{Advertisement, AdvertisementParameters};
 use trouble_host::prelude::*;
+use wchble::crypto::Aes128;
+use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
+use wchble::ll::conn::ConnectParams;
+use wchble::ll::link::{self, Control, RxResult, Session, X1Snapshot};
 use wchble::rf::family::ch32v208::Ch32v208Radio;
-use wchble::rf::txrx::{DmaBuf, RX_DMA_MIN};
-use wchble::rf::{PhyMode, Radio};
+use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
+use wchble::rf::{LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
-use {panic_halt as _, qingke_rt as _};
 
 /// `RCC_AHBPeriph_BLE_CRC` — AHBPCENR bits 17/18 (BLE) + bit 6 (CRC).
 const RCC_AHB_BLE_CRC: u32 = 0x0003_0040;
@@ -43,31 +44,231 @@ const ADV_CRC_INIT: u32 = 0x55_5555;
 /// Static random address C1:FF:EE:00:00:42 (last octet bits 7..6 = 11).
 const RAND_ADDR: [u8; 6] = [0x42, 0x00, 0x00, 0xEE, 0xFF, 0xC1];
 
-/// RX scratch: the LLE DMAs through `RXBUFPTR`, so it must be word-aligned.
-static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+/// Listen window after an ADV_IND: T_IFS plus the longest CONNECT_IND.
+const LISTEN_US: u32 = 150 + 352 + 98;
+/// Capture-to-completion allowance for an advertising-channel PDU.
+const CAPTURE_US: u32 = 500;
+/// Hard cap on one connection, counted from acceptance.
+const BUDGET_US: u32 = 30 * 60 * 1_000_000;
 
-/// Bring-up counters, RAM-readable with `probe-rs` while halted.
-/// 0 = init complete, 1 = HCI poll loops.
+type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
+
+static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+static RADIO: StaticCell<Ch32v208Radio> = StaticCell::new();
+static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
+static SOFT: StaticCell<SoftRunner> = StaticCell::new();
+static STACK: StaticCell<BleStack> = StaticCell::new();
+
+// RAM-readable counters; the slot map is in README.md. `wlink dump` the symbol
+// after halting, then reset before the next run.
 #[no_mangle]
 #[used]
-pub static FRAMEWORK_STATS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+pub static V208STATS: [AtomicU32; 72] = [const { AtomicU32::new(0) }; 72];
+
+/// Anchor of the event the engine is about to serve, for trace offsets.
+static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
+
+/// SCAN_RSP answers sent; failures are counted per error kind in `V208STATS`.
+#[no_mangle]
+#[used]
+static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
 
 fn stat(slot: usize, value: u32) {
-    FRAMEWORK_STATS[slot].store(value, Ordering::Relaxed);
+    V208STATS[slot].store(value, Ordering::Relaxed);
 }
 
-/// `InstantUs` over the Embassy time driver (SysTick). Do not steal SYSTICK.
-struct EmbassyClock;
+fn stat_add(slot: usize) {
+    V208STATS[slot].fetch_add(1, Ordering::Relaxed);
+}
 
-impl InstantUs for EmbassyClock {
+/// Current stack pointer, for locating the controller task's high-water mark.
+fn sp() -> u32 {
+    let v: u32;
+    // SAFETY: `sp` is a plain integer read; no memory is touched.
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) v) };
+    v
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    V208STATS[29].store(sp(), Ordering::Relaxed);
+    if let Some(loc) = info.location() {
+        V208STATS[18].store(loc.line(), Ordering::Relaxed);
+        V208STATS[19].store(loc.column(), Ordering::Relaxed);
+        let file = loc.file().as_bytes();
+        for (i, chunk) in file.chunks(4).take(4).enumerate() {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            V208STATS[20 + i].store(u32::from_le_bytes(word), Ordering::Relaxed);
+        }
+    }
+    V208STATS[17].store(0xdead_0001, Ordering::Relaxed);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Shared-link engine counters, separate from the example's stage slots.
+#[no_mangle]
+#[used]
+static LINKSTATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+/// Example-side extras for the shared Peripheral engine. No security, no
+/// persistence, no app future: the Host runs as a separate embassy task.
+struct Extras;
+
+impl LinkExtras for Extras {
+    type Aes = Aes128;
+
+    fn local_features(&self) -> [u8; 8] {
+        [0; 8]
+    }
+
+    fn stat_inc(&mut self, slot: usize) {
+        if let Some(s) = LINKSTATS.get(slot) {
+            s.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn stat_put(&mut self, slot: usize, value: u32) {
+        if let Some(s) = LINKSTATS.get(slot) {
+            s.store(value, Ordering::Relaxed);
+        }
+    }
+    fn stat_get(&self, slot: usize) -> u32 {
+        LINKSTATS.get(slot).map_or(0, |s| s.load(Ordering::Relaxed))
+    }
+    fn sec_inc(&mut self, _slot: usize) {}
+    fn sec_put(&mut self, _slot: usize, _value: u32) {}
+
+    fn trace(
+        &mut self,
+        now_us: u32,
+        kind: u32,
+        event: u16,
+        _channel: u8,
+        _header: u8,
+        _len: u8,
+        a: u32,
+        b: u32,
+    ) {
+        // Kind 8 is the missed first exchange: `a` is the receive entry time and
+        // `b` the post-arm time, both relative to the predicted anchor.
+        if kind == 8 {
+            let anchor = STEP_ANCHOR.load(Ordering::Relaxed);
+            V208STATS[63].store(now_us.wrapping_sub(anchor), Ordering::Relaxed);
+            if event == 0 {
+                V208STATS[42].store(a.wrapping_sub(anchor), Ordering::Relaxed);
+                V208STATS[43].store(b.wrapping_sub(anchor), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
+    fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
+    fn diag_control_opcode(&mut self, _opcode: u8) {}
+    fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
+    fn note_rx_frame(&mut self, _len: usize) {}
+    fn note_rx_oversize(&mut self) {}
+    fn note_start_req_queued(&mut self) {}
+    fn note_start_rsp_queued(&mut self) {}
+    fn diag_skipped_event(&mut self) {}
+
+    fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
+
+    fn idle_gap(&mut self, _soft: &mut SoftRunner, _deadline: u32, _until: u32) {
+        // Return to the async loop so the Host task can run between events.
+    }
+    fn after_close(&mut self, _soft: &mut SoftRunner) {}
+    fn on_disconnect_request(&mut self, reason: u8) {
+        V208STATS[31].store(u32::from(reason), Ordering::Relaxed);
+    }
+    fn pre_iteration(&mut self) {}
+}
+
+/// µs clock over the free-running SysTick counter: one MMIO read plus a
+/// multiply, which the polled link loop pays on every iteration.
+struct FastClock {
+    state: UnsafeCell<ClockState>,
+}
+
+struct ClockState {
+    last: u32,
+    elapsed: u64,
+    micros_q32: u32,
+}
+
+// SAFETY: the executor is single-threaded, all callers run in thread mode,
+// and no interrupt touches this clock.
+unsafe impl Sync for FastClock {}
+
+fn raw_ticks() -> u32 {
+    hal::pac::SYSTICK.cntl().read()
+}
+
+impl FastClock {
+    const fn new() -> Self {
+        Self {
+            state: UnsafeCell::new(ClockState {
+                last: 0,
+                elapsed: 0,
+                micros_q32: 1,
+            }),
+        }
+    }
+
+    fn start(&self) {
+        let hz = (hal::rcc::clocks().hclk.0 / 8).max(1_000_000);
+        // SAFETY: called once from `main` before the clock is shared.
+        let st = unsafe { &mut *self.state.get() };
+        st.last = raw_ticks();
+        st.elapsed = 0;
+        st.micros_q32 = ((1_000_000u64 << 32) / u64::from(hz)) as u32;
+    }
+}
+
+impl InstantUs for FastClock {
     fn now_us(&self) -> u32 {
-        Instant::now().as_micros() as u32
+        // SAFETY: same single-threaded contract as `start`.
+        let st = unsafe { &mut *self.state.get() };
+        let raw = raw_ticks();
+        st.elapsed = st
+            .elapsed
+            .wrapping_add(u64::from(raw.wrapping_sub(st.last)));
+        st.last = raw;
+        (st.elapsed.wrapping_mul(u64::from(st.micros_q32)) >> 32) as u32
     }
 
     fn delay_us(&self, us: u32) {
-        let start = Instant::now();
-        let wait = Duration::from_micros(u64::from(us));
-        while Instant::now().duration_since(start) < wait {}
+        let start = self.now_us();
+        while self.now_us().wrapping_sub(start) < us {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+static CLOCK: FastClock = FastClock::new();
+
+/// xorshift32 for the 0-10 ms advertising delay; reseeded from SysTick.
+static ADV_RAND: AtomicU32 = AtomicU32::new(0x2545_f491);
+
+fn adv_delay_us() -> u32 {
+    let mut x = ADV_RAND.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    ADV_RAND.store(x, Ordering::Relaxed);
+    (x >> 8) % 10_001
+}
+
+/// Park the controller after a stop that did not confirm idle: the session and
+/// the DMA buffers stay owned and nothing re-arms the radio until a reset.
+async fn park(site: u32) -> ! {
+    stat(0, 8);
+    stat(65, site);
+    println!("parked: radio not idle (site {})", site);
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
     }
 }
 
@@ -84,26 +285,380 @@ fn enable_ble_clock_and_hse_trim() {
     }
 }
 
-/// HCI pump. Role radio requests (adv TX, connection RX/TX) go here.
-async fn controller_task(soft: &mut SoftRunner, _radio: &mut Ch32v208Radio) -> ! {
+#[embassy_executor::task]
+async fn controller_task(
+    soft: &'static mut SoftRunner,
+    radio: &'static mut Ch32v208Radio,
+    clock: &'static FastClock,
+    rx: &'static mut DmaBuf<RX_DMA_MIN>,
+) -> ! {
+    let mut next_tx = Instant::now();
+    let mut was_enabled = false;
+    let mut adv_buf = DmaBuf::<64>::zeroed();
+    let mut adv_len = 0usize;
+    let mut rsp_buf = [0u8; 16];
+    let mut tx_buf = DmaBuf::<MAX_PDU>::zeroed();
+    let mut session: Option<Session<Aes128>> = None;
+    // Hard cap on a connection; the engine reports `Finish` once it is reached.
+    let mut finish = 0u32;
+    let mut terminate_at = 0u32;
+    let mut terminating = false;
+    let mut sp_min = u32::MAX;
+
     loop {
-        let _ = soft.poll_once().await;
-        FRAMEWORK_STATS[1].fetch_add(1, Ordering::Relaxed);
-        // TODO(role): execute SoftRunner radio requests on `_radio`.
-        Timer::after(Duration::from_millis(1)).await;
+        stat_add(1);
+        stat(24, clock.now_us());
+        sp_min = sp_min.min(sp());
+        stat(26, sp_min);
+        let _ = soft.pump_once();
+        stat(7, soft.last_command_failure().unwrap_or(0));
+        for (i, cmd) in soft.command_log().iter().enumerate() {
+            stat(8 + i, *cmd);
+        }
+
+        if let Some(s) = session.as_mut() {
+            stat(30, 1);
+            stat_add(46);
+            STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
+            let now = clock.now_us();
+            if !terminating && now.wrapping_sub(terminate_at) as i32 >= 0 {
+                // Budget: let the engine send LL_TERMINATE_IND so the peer sees
+                // the link end instead of waiting for its supervision timeout.
+                let mut host = RunnerHost::new(soft, Extras);
+                s.request_terminate(&mut host, 0x16, now);
+                terminating = true;
+                stat(64, 1);
+            }
+            let control = {
+                let mut host = RunnerHost::new(soft, Extras);
+                link::step(s, &mut host, radio, clock, rx, &mut tx_buf, finish)
+            };
+            let next_anchor = s.event_start_us();
+            if s.take_event_served() {
+                stat_add(48);
+            }
+            match control {
+                Control::Continue => stat_add(47),
+                Control::Closed(reason) => {
+                    stat(31, u32::from(reason));
+                    println!("link closed reason={:02x}", reason);
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
+                }
+                Control::Finish => {
+                    // Hard cap: the terminate handshake did not finish, so close
+                    // locally (0x16) without a PDU the peer could act on.
+                    let closed = {
+                        let mut host = RunnerHost::new(soft, Extras);
+                        link::close_session(&mut host, radio, clock, s, 0x16)
+                    };
+                    if !closed {
+                        park(7).await;
+                    }
+                    stat(31, 0x16);
+                    println!("link finished (budget)");
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
+                }
+                Control::Reset => {
+                    stat(31, 0xfffe);
+                    println!("link reset");
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
+                }
+                Control::StopTimeout => park(1).await,
+            }
+            // Sleep until shortly before the next anchor, then let `step` spin
+            // into its prepare point; a fixed 100 us yield reads as a deaf link.
+            if session.is_some() {
+                let now = clock.now_us();
+                let wake = next_anchor.wrapping_sub(2_000);
+                let delta = wake.wrapping_sub(now) as i32;
+                let wait = if delta > 100 { delta as u64 } else { 100 };
+                Timer::after(Duration::from_micros(wait)).await;
+                stat(62, clock.now_us().wrapping_sub(wake));
+            }
+            continue;
+        }
+
+        stat(30, 0);
+        if !soft.adv_enabled() {
+            was_enabled = false;
+            adv_len = 0;
+            Timer::after(Duration::from_millis(5)).await;
+            continue;
+        }
+
+        stat(2, 1);
+        if !was_enabled {
+            was_enabled = true;
+            next_tx = Instant::now();
+            if let Some(n) = soft.build_adv_pdu(&mut adv_buf.0) {
+                adv_len = n;
+            }
+            stat(3, adv_len as u32);
+        }
+
+        if adv_len == 0 || Instant::now() < next_tx {
+            Timer::after(Duration::from_millis(1)).await;
+            continue;
+        }
+
+        stat(40, 1);
+        stat(41, clock.now_us());
+        // The advertising interval is start-to-start; capture the event start
+        // before the channels are serviced, not the time this loop resumes.
+        let event_start = Instant::now();
+        radio.shut();
+        stat(40, 2);
+        let mut channels = [0u8; 3];
+        let mut channel_count = 0usize;
+        for ch in soft.adv_channels() {
+            if channel_count < channels.len() {
+                channels[channel_count] = ch;
+                channel_count += 1;
+            }
+        }
+
+        let mut connected = None;
+        for &ch in &channels[..channel_count] {
+            stat(44, u32::from(ch));
+            if radio.set_channel(ch).is_err() {
+                continue;
+            }
+            radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+            stat(40, 3);
+            stat(41, clock.now_us());
+            // SAFETY: `adv_buf` stays alive and unchanged for the call.
+            let sent = match unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, None) } {
+                Ok(()) => true,
+                Err(wchble::Error::Busy) => {
+                    stat_add(38);
+                    false
+                }
+                Err(wchble::Error::Timeout) => {
+                    stat_add(39);
+                    false
+                }
+                Err(wchble::Error::Late) => {
+                    stat_add(50);
+                    false
+                }
+                Err(_) => {
+                    stat_add(5);
+                    false
+                }
+            };
+            if !sent {
+                stat_add(5);
+                // A failed TX only requests a stop; re-arming needs idle confirmed.
+                if !radio.stop(clock) {
+                    park(2).await;
+                }
+                continue;
+            }
+            stat_add(4);
+            let tx_end = clock.now_us();
+            // CONNECT_IND / SCAN_REQ arrive one T_IFS after the advertisement,
+            // so the listen window has to be armed straight behind the TX.
+            let stopped = radio.stop(clock);
+            stat(61, clock.now_us().wrapping_sub(tx_end));
+            if !stopped {
+                stat_add(27);
+                stat_add(5);
+                park(3).await;
+            }
+            stat(40, 4);
+            stat(41, clock.now_us());
+
+            let until = tx_end.wrapping_add(LISTEN_US);
+            let expires = until.wrapping_add(50);
+            let mut arm_times = [0u32; 2];
+            let result = {
+                let mut host = RunnerHost::new(soft, Extras);
+                link::receive(
+                    radio,
+                    clock,
+                    &mut host,
+                    rx,
+                    until,
+                    expires,
+                    CAPTURE_US,
+                    &mut arm_times,
+                )
+            };
+            stat(60, arm_times[1].wrapping_sub(tx_end));
+            stat(40, 5);
+            stat(41, clock.now_us());
+
+            match result {
+                RxResult::Packet(pkt) => {
+                    let pdu = &rx.0[..pkt.len];
+                    if !pdu.is_empty() && pdu[0] & 0x0f == 0x05 {
+                        stat_add(32);
+                        let own = soft.ll.adv.own_addr;
+                        let random = soft.ll.adv.random_addr;
+                        match ConnectParams::parse(pdu, pkt.crc_ok, own, random) {
+                            Ok(params) => {
+                                stat_add(33);
+                                stat(
+                                    49,
+                                    u32::from_le_bytes([
+                                        params.channel_map[0],
+                                        params.channel_map[1],
+                                        params.channel_map[2],
+                                        params.channel_map[3],
+                                    ]),
+                                );
+                                stat(59, u32::from(params.channel_map[4]));
+                                // The link engine expects the radio to carry
+                                // the connection AA/CRC from the first event.
+                                radio.set_aa_crc(params.access_addr, params.crc_init);
+                                connected = Some((params, pkt.end));
+                            }
+                            Err(_) => stat_add(34),
+                        }
+                    } else if !pdu.is_empty() && pdu[0] & 0x0f == 0x03 {
+                        // A scannable advertiser answers SCAN_REQ with a
+                        // SCAN_RSP one T_IFS after the request completes.
+                        if soft.ll.adv.validate_scan_req(pdu, pkt.crc_ok) {
+                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf) {
+                                let result = unsafe {
+                                    radio.tx_basic(
+                                        clock,
+                                        &rsp_buf[..n],
+                                        0,
+                                        Some(pkt.end.wrapping_add(120)),
+                                    )
+                                };
+                                if !radio.stop(clock) {
+                                    park(5).await;
+                                }
+                                match result {
+                                    Ok(()) => {
+                                        SCAN_RSP_TX.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(wchble::Error::Busy) => stat_add(37),
+                                    Err(wchble::Error::Timeout) => stat_add(25),
+                                    Err(wchble::Error::Late) => stat_add(22),
+                                    Err(_) => stat_add(23),
+                                }
+                            }
+                        }
+                    } else {
+                        stat_add(35);
+                    }
+                }
+                RxResult::Missed => stat_add(36),
+                RxResult::Stopped => {
+                    stat_add(28);
+                    park(4).await;
+                }
+            }
+            if !radio.stop(clock) {
+                park(6).await;
+            }
+            radio.shut();
+            if connected.is_some() {
+                break;
+            }
+            clock.delay_us(500);
+        }
+
+        if let Some((params, end)) = connected {
+            stat(40, 7);
+            let chsel = soft.ll.adv.chsel;
+            // `end` is the CONNECT_IND completion time the anchor is built
+            // from; the budget starts at acceptance, not at task startup.
+            let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
+            finish = clock.now_us().wrapping_add(BUDGET_US);
+            // Start the terminate handshake one termination window plus a few
+            // intervals early so it completes before the hard cap.
+            let term_us =
+                u32::from(params.timeout) * 10_000 + 4 * u32::from(params.interval) * 1_250;
+            terminate_at = finish.wrapping_sub(term_us);
+            terminating = false;
+            stat(51, s.event_start_us().wrapping_sub(end));
+            stat(52, u32::from(params.interval));
+            stat(
+                53,
+                u32::from(params.win_offset) | (u32::from(params.win_size) << 16),
+            );
+            stat(54, params.access_addr);
+            stat(55, params.crc_init);
+            stat(56, u32::from(params.hop));
+            stat(57, u32::from(params.chsel));
+            stat(58, u32::from(params.timeout));
+            session = Some(s);
+            continue;
+        }
+
+        stat_add(6);
+        stat(40, 6);
+        stat(41, clock.now_us());
+        // Start-to-start: the requested interval plus a fresh 0-10 ms advDelay,
+        // anchored at the event start (not at the end of the last channel).
+        let interval_us = soft.adv_interval_us().clamp(20_000, 200_000) + adv_delay_us();
+        stat(45, interval_us);
+        next_tx = event_start + Duration::from_micros(u64::from(interval_us));
     }
 }
 
-/// Application task: role logic and GATT services belong here.
-async fn app_task<C, P>(_peripheral: Peripheral<'_, C, P>) -> !
-where
-    C: Controller,
-    P: PacketPool,
-{
-    println!("app task up (role logic TODO)");
-    // TODO(role): advertising / scanning / connections and GATT server setup.
+#[embassy_executor::task]
+async fn host_task(stack: &'static BleStack) -> ! {
+    let mut runner = stack.runner();
+    let _ = runner.run().await;
     loop {
         Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn advertise_task(stack: &'static BleStack) -> ! {
+    let mut peripheral = stack.peripheral();
+    let adv_data = [
+        0x02, 0x01, 0x06, // Flags: LE General Discoverable + BR/EDR Not Supported
+        0x09, 0x09, b'c', b'h', b'3', b'2', b'v', b'2', b'0', b'8',
+    ];
+
+    let mut params = AdvertisementParameters::default();
+    params.interval_min = Duration::from_millis(100);
+    params.interval_max = Duration::from_millis(100);
+    params.own_addr_kind = Some(AddrKind::RANDOM);
+
+    loop {
+        match peripheral
+            .advertise(
+                &params,
+                Advertisement::ConnectableScannableUndirected {
+                    adv_data: &adv_data,
+                    scan_data: &[],
+                },
+            )
+            .await
+        {
+            Ok(advertiser) => {
+                stat(16, 2);
+                match advertiser.accept().await {
+                    Ok(connection) => {
+                        stat(16, 3);
+                        // Keep the Host's client state alive until the link
+                        // ends, then release the slot and advertise again.
+                        while connection.is_connected() {
+                            Timer::after(Duration::from_millis(200)).await;
+                        }
+                        drop(connection);
+                    }
+                    Err(_) => stat(16, 4),
+                }
+            }
+            Err(_) => stat(16, 1),
+        }
+        // Let the controller retire the link before re-arming advertising.
+        Timer::after(Duration::from_millis(100)).await;
     }
 }
 
@@ -115,7 +670,7 @@ async fn halt(msg: &str) -> ! {
 }
 
 #[embassy_executor::main(entry = "ch32_hal::entry")]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     hal::debug::SDIPrint::enable();
     let _p = hal::init(hal::Config {
         rcc: RccConfig {
@@ -141,6 +696,9 @@ async fn main(_spawner: Spawner) -> ! {
         release_swd_pins: false,
     });
     unsafe { hal::embassy::init() };
+    CLOCK.start();
+    ADV_RAND.store(raw_ticks() | 1, Ordering::Relaxed);
+    stat(0, 1);
 
     println!("wchble ch32v208 ble framework");
     println!("chip {}", hal::signature::chip_id().name());
@@ -150,54 +708,55 @@ async fn main(_spawner: Spawner) -> ! {
     let hclk = hal::rcc::clocks().hclk.0;
     println!("hclk={} Hz", hclk);
 
-    let clock = EmbassyClock;
-    let rx = &mut RX_DMA.init(DmaBuf::zeroed()).0;
-    let mut radio = match Ch32v208Radio::new(rx) {
-        Ok(r) => r,
+    // The radio keeps its seeded RX scratch; the link engine owns the receive
+    // window buffer, so both borrows stay `'static`.
+    let scratch = SCRATCH.init(DmaBuf::zeroed());
+    let rx = RX_DMA.init(DmaBuf::zeroed());
+    let radio = match Ch32v208Radio::new(&mut scratch.0) {
+        Ok(r) => RADIO.init(r),
         Err(_) => halt("radio new err").await,
     };
-
-    match radio.init(&clock) {
-        Ok(()) => println!("rf init ok"),
-        Err(_) => halt("rf init err").await,
+    if radio.init(&CLOCK).is_err() {
+        halt("rf init err").await;
     }
-
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
     radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+    println!("rf init ok");
+    stat(0, 2);
 
     let controller = wchble::hci::new();
-    let mut soft = SoftRunner::new();
-    soft.set_bd_addr([0x00, 0x00, 0x00, 0xc1, 0xff, 0xee]);
+    let soft = SOFT.init(SoftRunner::new());
+    soft.set_bd_addr([0x00, 0x00, 0x00, 0xC1, 0xFF, 0xEE]);
     // Trouble sends HCI 0x2005 after Reset for this address; seeding
     // SoftRunner is a HAL fallback. Both sides use the same bytes.
     soft.set_random_addr(RAND_ADDR);
+    stat(0, 3);
 
     let address = Address::random(RAND_ADDR);
-    let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
-    let stack = trouble_host::new(controller, &mut resources)
-        .set_random_address(address)
-        .build();
-
+    let resources = RESOURCES.init_with(HostResources::new);
+    let stack: &'static BleStack = STACK.init_with(|| {
+        trouble_host::new(controller, resources)
+            .set_random_address(address)
+            .build()
+    });
     println!("hci host up");
-    stat(0, 1);
+    stat(0, 4);
 
-    let mut runner = stack.runner();
-    let peripheral = stack.peripheral();
+    match controller_task(soft, radio, &CLOCK, rx) {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => stat(66, 2),
+    }
+    match host_task(stack) {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => stat(67, 2),
+    }
+    match advertise_task(stack) {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => stat(68, 2),
+    }
+    stat(0, 7);
 
-    join3(
-        controller_task(&mut soft, &mut radio),
-        async {
-            if let Err(_e) = runner.run().await {
-                println!("host runner err");
-            }
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-            }
-        },
-        app_task(peripheral),
-    )
-    .await;
-
-    #[allow(unreachable_code)]
-    halt("framework exited").await
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
 }

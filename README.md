@@ -35,7 +35,7 @@ RF backends (cfg-per-family under `src/rf/family/`):
 
 | Feature | Status |
 | --- | --- |
-| `ch32v208` | DevInit/cal + channel/shut/tx_basic/rx_basic/ISR (open `wch_rf`); [on-target RF smoke](examples/ch32v208-rf-smoke/README.md) records a 2026-11-08 run |
+| `ch32v208` | DevInit/cal + channel/shut/tx_basic/rx_basic/ISR (open `wch_rf`); [on-target RF smoke](examples/ch32v208-rf-smoke/README.md) records a 2026-11-08 run; `LinkRadio` backend drives the shared link engine in [`examples/ch32v208-ble`](examples/ch32v208-ble) — advertising, SCAN_RSP and one accepted connection verified on air (2026-12-05, Android and macOS peers, nRF sniffer T_IFS 150 µs) |
 | `ch572` | CH5xx map + unique new-table constants (`0x64` / `0x16000F`); MMIO TBD |
 | `ch573` | DevInit/cal + DMA-block TX/RX; **DMA window `@0x20004000..0x20008000`**; **ADV TX verified on air** (`examples/ch573-rf-smoke`); **legacy broadcaster** `ADV_IND` 37/38/39 with 20 ms + advDelay, verified by nRF sniffer and macOS scan (`examples/ch573-adv`); 10-level TX power (`TxPower` / `set_tx_power`, applied by `init()`); **ADV RX verified byte-exact** against a known transmitter + RSSI, served by the real LLE IRQ (`install_ble_irq`, PFIC VTF slots 2/3), with the vendor CRC verdict (`BB+0x38` bit5, the `ble_ll_chkcrc` predicate) in `Done { crc_ok }` (`examples/ch573-rx-smoke`); **passive observer** (37/38/39, 15 ms windows, no TX) (`examples/ch573-observer`); 2026-11-29 same-board vendor A/B (vendor library linked into Rust, diagnostic-only) identified and closed an RX driver gap: preserving `RFCTRL.SHUT` in channel program and using `BB_DevInit` OR `0x0100_8000` restores focus RSSI from ~−89 dBm to ~−60 dBm, matching vendor/sniffer (~−62/~−61) |
 | `ch583` | iSLER-based polling RF init/cal + LE 1M TX/RX — **verified on CH582M** ([RF smoke](examples/ch582-rf-smoke)) |
@@ -106,9 +106,10 @@ let mut soft = SoftRunner::new();
 For on-target RF smoke before Trouble, see
 [`examples/ch32v208-rf-smoke`](examples/ch32v208-rf-smoke),
 [`examples/ch582-rf-smoke`](examples/ch582-rf-smoke), and the CH585 and CH592
-RF smoke examples. The CH32V208 BLE framework skeleton
+RF smoke examples. The CH32V208 BLE example
 ([`examples/ch32v208-ble`](examples/ch32v208-ble)) brings up the same init
-chain plus SoftRunner/Trouble Host and leaves the role logic as TODOs.
+chain plus SoftRunner/Trouble Host and runs the shared link engine as a
+connectable scannable advertiser; it has no GATT services yet.
 Verify transmitted packets with a second receiver.
 
 ## Status

@@ -245,6 +245,43 @@ bounded and does not include security or multi-role work.
 `wchble` builds with `--features ch573,controller,phy` as of 2026-12-05; that
 is a compile check, not a board or Host result.
 
+## CH32V208 LinkRadio — connection role bring-up (started 2026-12-05)
+
+`Ch32v208Radio` implements the `LinkRadio` primitives (`clear_rx_status`,
+`rx_state`, `note_capture`, `stop`) for the shared connection-event loop in
+`src/ll/link.rs`, and `examples/ch32v208-ble` drives that engine as a
+connectable scannable advertiser. The verified V208 slices are
+`ch32v208-rf-smoke` (RF), `ch32v208-trouble-adv` (Host-driven ADV_IND) and the
+peripheral connection run below; none of them is a GATT or product result.
+
+- [x] Drive the shared link engine from `examples/ch32v208-ble` (advertising,
+  CONNECT_IND, connection events) and verify RX/TX, turnaround and
+  capture-reload timing on air with an independent capture. 2026-12-05,
+  branch `ch32v208-link-radio` (base `99e9afe`), image SHA256
+  `b232d421…dc375c`: one Android hold and one macOS cycle, 0 TX errors,
+  sniffer T_IFS 150.4 / 150.3 µs after adding a 5 µs trigger lead in
+  `tx_basic`. The image `c0ff8dda…` (before the review fixes) passed one
+  Android hold, one macOS cycle and a 20 s soak; `60db3d63…` passed two
+  Android holds and three macOS cycles. The per-run table is in the example
+  README; raw captures and logs are local-only under
+  `local-docs/results/ch32v208-connection-20261205/`.
+- [x] Measure whether the stop/arm path needs RAM placement on V208. The image
+  has no `.highcode` section and the hot path runs from flash; it met the
+  timing on this board (TX pre-latency 15 µs). One board, not a worst-case
+  guarantee.
+- [x] Record image hash, commands, probe, peer, failures and raw captures for
+  the first V208 connection run; kept separate from CH573 P4/P5 and the CH585
+  milestones (same local-only directory).
+- [ ] Open for this role: supervision-timeout recovery, connection parameter
+  and PHY updates, CSA #2, encryption, the 30-minute budget run, links longer
+  than 11 s, and a GATT service. The budget terminate path ran once with a
+  shortened budget (8 s diagnostic image): `LL_TERMINATE_IND` on air, close
+  reason `0x16`, phone status 22. Not exercised: the 30-minute run, the local
+  close at the cap, and the park path for a stop that does not confirm idle.
+  Without an ATT/GATT server a client that discovers services waits for its
+  own timeout (30 s on Android, then status 22). The Android scan miss in
+  `local-docs/pitfalls.md` #24 appeared again with the review-fix image.
+
 ## Protocol-priority work queue (2026-11-25)
 
 The Core spec makes a feature mandatory only when its role, command or
