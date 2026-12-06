@@ -791,14 +791,17 @@ impl<E: AesEngine> Session<E> {
 
 /// Arm RX and wait for this exchange's frame.
 ///
-/// Callers must pass a static `rx`; a stop failure leaves the window armed.
+/// # Safety
+///
+/// `rx` must stay valid and unmodified until `stop` confirms idle or the
+/// device resets; the `LinkRadio` implementation's `stop` must be truthful.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
 )]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
+pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
     clock: &C,
     host: &mut H,
@@ -816,8 +819,8 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     }
     // `until` allows packet completion, not just its latest preamble start.
     let window = until.wrapping_sub(now).saturating_mul(2);
-    // SAFETY: `rx` is a static DMA buffer and every path below stops the
-    // engine before returning, so no window outlives this call.
+    // SAFETY: the unsafe caller keeps `rx` valid until a later `stop`
+    // confirms idle; this window may outlive the call on `Stopped`.
     if unsafe { radio.rx_basic(clock, &mut rx.0, window) }.is_err() {
         host.stat_inc(STAT_RX_ARM_ERR);
         return if radio.stop(clock) {
@@ -918,14 +921,16 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 
 /// Transmit one frame and stop the engine.
 ///
-/// On `TxResult::Stopped` the LLE may still read `frame`; the caller must
-/// keep its storage valid until `stop` confirms idle or the device is reset.
+/// # Safety
+///
+/// `frame` must stay valid and unmodified until `stop` confirms idle or the
+/// device resets; the `LinkRadio` implementation's `stop` must be truthful.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
 )]
 #[inline(never)]
-pub fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
+pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
     clock: &C,
     host: &mut H,
@@ -981,14 +986,18 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 
 /// Run one connection event.
 ///
-/// After a stop failure the engine may still DMA `tx`/`rx`; keep both static.
+/// # Safety
+///
+/// `rx` and `tx` must stay valid and unmodified at the same address until
+/// `stop` confirms idle or the device resets; the radio must not be moved,
+/// reused or dropped in the meantime, and its `stop` must be truthful.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
 )]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
     clock: &C,
     rx: &mut DmaBuf<RX_DMA_MIN>,
@@ -1066,16 +1075,19 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             .unwrap_or_else(|| s.conn.rx_complete_allowance_us() + 64);
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_begin_snapshot(event == 0 && first_exchange);
-        let rx_result = receive(
-            radio,
-            clock,
-            host,
-            rx,
-            until,
-            expires,
-            capture_us,
-            &mut arm_times,
-        );
+        // SAFETY: forwarded from this unsafe entry point's caller.
+        let rx_result = unsafe {
+            receive(
+                radio,
+                clock,
+                host,
+                rx,
+                until,
+                expires,
+                capture_us,
+                &mut arm_times,
+            )
+        };
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_end_snapshot();
         let packet = match rx_result {
@@ -1143,7 +1155,9 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
             s.link
                 .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
             let frame_len = s.link.write_tx_pdu(&mut tx.0);
-            let sent = match transmit(radio, clock, host, &tx.0[..frame_len], packet.end) {
+            // SAFETY: forwarded from this unsafe entry point's caller.
+            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], packet.end) }
+            {
                 TxResult::Sent => true,
                 TxResult::NotSent => false,
                 TxResult::Stopped => return EventEnd::Stopped,
@@ -1467,7 +1481,8 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
         s.link
             .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
         let frame_len = s.link.write_tx_pdu(&mut tx.0);
-        let sent = match transmit(radio, clock, host, &tx.0[..frame_len], packet.end) {
+        // SAFETY: forwarded from this unsafe entry point's caller.
+        let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], packet.end) } {
             TxResult::Sent => true,
             TxResult::NotSent => false,
             TxResult::Stopped => return EventEnd::Stopped,
@@ -2107,10 +2122,15 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 /// Covers the missed-event catch-up, deferred services, the idle gap, the
 /// connection event and the shared close. On [`Control::Closed`] the caller
 /// drops the session, resets its re-advertise timer and must let the Host
-/// re-enable advertising through its own disconnect path. On
-/// [`Control::StopTimeout`] the caller keeps `tx` alive until reset.
+/// re-enable advertising through its own disconnect path.
+///
+/// # Safety
+///
+/// `rx` and `tx` must stay valid and unmodified at the same address until
+/// `stop` confirms idle or the device resets; the radio must not be moved,
+/// reused or dropped in the meantime, and its `stop` must be truthful.
 #[allow(clippy::too_many_arguments)]
-pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     s: &mut Session<E>,
     host: &mut H,
     radio: &mut R,
@@ -2222,7 +2242,8 @@ pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
         return Control::Continue;
     }
     if reason.is_none() {
-        reason = match connection_event(radio, clock, rx, tx, s, host, finish) {
+        // SAFETY: forwarded from this unsafe entry point's caller.
+        reason = match unsafe { connection_event(radio, clock, rx, tx, s, host, finish) } {
             EventEnd::Continue => {
                 s.event_served = true;
                 None

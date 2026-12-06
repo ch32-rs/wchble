@@ -78,8 +78,9 @@ pub trait Radio {
     /// - `Err(Late)`: no transmission started; no DMA is in flight, but
     ///   `TXBUFPTR` may still name `frame` until the next call.
     /// - Any other error: a transmission may have started and the LLE may
-    ///   still be reading `frame`; keep it valid at the same address until
-    ///   `stop` confirms idle, and do not reuse the radio otherwise.
+    ///   still be reading `frame` (or a TX bounce inside the radio); keep
+    ///   both at the same address until `stop` confirms idle, and do not
+    ///   reuse, move or drop the radio otherwise.
     unsafe fn tx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
@@ -164,7 +165,8 @@ pub trait LinkRadio: Radio {
     /// Latch the capture instant and reload the window (once per window).
     fn note_capture(&mut self, now_us: u32);
     /// Shut the engine down and wait, bounded, until it reports idle.
-    /// `false` means the engine did not confirm idle.
+    /// `false` means the engine did not confirm idle; `true` must mean it can
+    /// no longer read TX or write RX storage.
     fn stop<T: InstantUs>(&mut self, clock: &T) -> bool;
 }
 
