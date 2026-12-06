@@ -245,9 +245,18 @@ The pre-fix capture contains `CONNECT_IND`, the GAP/GATT/NUS discovery, the
 CCCD write `0100`, the Write Request/Response and the notification, then the
 terminate and re-advertising on the same boot.
 
-Limits: one client type, one connection, MTU 23 (no exchange), no reads, no
-security, no macOS run. Raw logs, pcap, counters and the ELF are local-only
-under `local-docs/results/ch32v208-gatt-20261206/`.
+macOS cross-check: `tools/nus_central.swift` (`swiftc -O nus_central.swift`)
+connects by name, discovers NUS, subscribes to TX, writes `hello` to RX and
+waits for the echo. Two runs passed; CoreBluetooth requested ATT MTU 185 and
+the board reported `last_att_mtu=185`; both links closed `0x13` with
+`TERMINATED_ACK` 1 and `SUPERVISION` 0, and the board re-advertised 0.8 s
+after the terminate. CoreBluetooth did not return the GAP service when asked
+for it together with NUS, so the device-name read was skipped.
+
+Limits: one connection, MTU 185 on macOS / 23 on Android, no read
+characteristic (the GAP name read was skipped), no security. Raw logs, pcap,
+counters and the ELF are local-only under
+`local-docs/results/ch32v208-gatt-20261206/`.
 
 ## Build / flash
 

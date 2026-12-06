@@ -293,8 +293,14 @@ peripheral connection run below, and a minimal NUS GATT server in
   regression test `a_remote_terminate_survives_a_late_ack`. Fixed image
   `4fee955c…` closes `0x13` with `TERMINATED_ACK` 1 and `SUPERVISION` 0 in a
   GATT run and a connection-only control; 524 default / 488 small-ram tests
-  pass. Still untested: MAC client, ATT MTU exchange, reads, multi-connection,
-  and security.
+  pass. Still untested: reads, multi-connection, and security.
+- [x] macOS NUS cross-check with `examples/ch32v208-ble/tools/nus_central.swift`:
+  two runs discovered NUS, subscribed, wrote `hello` and received the echo;
+  CoreBluetooth requested ATT MTU 185 (`last_att_mtu=185`), and both links
+  closed `0x13` with `TERMINATED_ACK` 1 and `SUPERVISION` 0. The board
+  re-advertised 0.8 s after the terminate. CoreBluetooth did not return the
+  GAP service when asked together with NUS, so the device-name read was
+  skipped. Evidence in the same local-only directory.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   and PHY updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two
