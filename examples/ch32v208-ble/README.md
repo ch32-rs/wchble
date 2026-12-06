@@ -25,8 +25,8 @@ A connection runs for at most 30 minutes. Before that cap the controller asks
 the engine to send `LL_TERMINATE_IND`, so the peer sees the link end instead of
 waiting for its supervision timeout; the cap closes locally only if that
 handshake has not finished. Any stop that does not confirm idle parks the
-controller (stage 8, site in slot 65) until reset: the session and the DMA
-buffers are left untouched and nothing re-arms the radio.
+controller (stage 8, site in slot 65) until reset: the session and the static
+DMA buffers are left untouched and nothing re-arms the radio.
 
 SDI markers: `wchble ch32v208 ble framework`, `chip CH32V208WBU6`,
 `hclk=…`, `rf init ok`, `hci host up`.
@@ -103,11 +103,22 @@ disconnected, with 0 TX errors. The macOS row's capture had 0 connection
 frames with a bad CRC; a separate macOS run without the sniffer also connected
 and served 355 events.
 
+Repeated connects (2026-12-06, same image): ten Android cycles and ten macOS
+cycles, one board run each and no resets between cycles, passed 10/10 each and
+re-advertised after every link. In the Android series the board served 892
+events and 909 PDUs across ten connections (`TERMINATED_ACK` 10).
+
+The park path was fault-injected (diagnostic image `7b0952…`, not shipped): a
+`LinkRadio` stop that fails on its third call parked the controller at site 6;
+the counters stayed frozen for 8 s with no reset and no re-arm.
+
 Three macOS attempts in a row did not connect: CoreBluetooth never reported the
 advertiser (`attempts=0` in all three), and one of those captures shows the
 board advertising normally throughout. The same board connected from macOS
 immediately in the two runs after that, and from Android before. This is the
-peer-miss family of project pitfalls #24, now seen on macOS; unresolved.
+peer-miss family of project pitfalls #24, now seen on macOS; unresolved. It did
+not reproduce in 15 further controlled attempts (five macOS scans and ten
+macOS connect cycles), nor in the ten Android cycles.
 
 A diagnostic image with the budget shortened to 8 s (SHA256 `1ee8936e…`, not
 the shipped constant) ended an Android link 2.9 s after acceptance: the board
@@ -115,9 +126,23 @@ logged the request (slot 64) and close reason `0x16`, the capture shows the
 2-byte peripheral-to-central terminate PDU, and the phone reported status 22
 at 3.2 s.
 
-Not verified: the 30-minute budget itself, the local close at the cap, the
-park path (no stop failure occurred), supervision-timeout recovery, connection
-parameter or PHY updates, CSA #2, encryption, and links longer than 11 s.
+A second diagnostic build with the budget at 20 s (SHA256 `85e48050…`, not the
+shipped constant) ended a macOS link from the board side: `budget_terminate`
+1, close reason `0x16`, `MAX_CONNECTION_US` 19.20 s, and CoreBluetooth raised
+`CBErrorDomain` code 7 (remote disconnect) without its own hold timer firing.
+Both peers drop an ATT-idle link at about 30 s (Android status 22; CoreBluetooth
+at 30.0 s after acceptance and 1008 link events), so the shipped 30-minute
+duration cannot be exercised end to end with these peers.
+
+On 2026-12-06 one run started right after `wlink flash` left the board silent:
+an 80 s sniffer capture held no ADV frames and the macOS peer never reported
+it over 120 s; re-flashing restored advertising. The WCH-Link debug path is the common
+factor, and post-hoc counters cannot identify the cause: under that condition
+a debug attach resets the core and the counters read a 27.6 ms-old boot.
+
+Not verified: the 30-minute duration itself, the local close at the cap,
+supervision-timeout recovery, connection parameter or PHY updates, CSA #2,
+encryption, and links longer than 30 s.
 
 Earlier images with the same radio logic: `b232d421…` (before the second
 review's fixes) passed one Android hold, one macOS cycle and a 20 s soak;
@@ -135,6 +160,17 @@ T_IFS.
 - `LINKSTATS` and `SCAN_RSP_TX` are exported like `V208STATS`.
 - `V208STATS` has 72 slots; the spawn-failure markers moved off slots 37–39,
   which the advertising counters use.
+
+### Changes after the third review (2026-12-06)
+
+- The ADV, SCAN_RSP and connection TX buffers are `static` cells, so a stop
+  that cannot confirm idle never frees a frame the LLE may still read. The
+  `Radio::tx_basic` contract now states that on a timeout `frame` must stay
+  valid until `stop` confirms idle.
+- The `LISTEN_US` comment spells out the 98 µs margin; slot 60 notes that an
+  arm timestamp of exactly 0 is indistinguishable from "not armed".
+- Image `00993c3a…` smoke: macOS 10/10 connect cycles, Android 10 s hold
+  (0.5 s scan), 20 s no-peer soak with 857 ADV, 80 SCAN_RSP and 0 TX errors.
 
 ### Changes after the second review (2026-12-06)
 

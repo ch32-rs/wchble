@@ -274,15 +274,37 @@ peripheral connection run below; none of them is a GATT or product result.
   milestones (same local-only directory).
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   and PHY updates, CSA #2, encryption, the 30-minute budget run, links longer
-  than 11 s, and a GATT service. The budget terminate path ran once with a
-  shortened budget (8 s diagnostic image): `LL_TERMINATE_IND` on air, close
-  reason `0x16`, phone status 22. Not exercised: the 30-minute run, the local
-  close at the cap, and the park path for a stop that does not confirm idle.
+  than 30 s, and a GATT service. The budget terminate path passed with two
+  shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
+  `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped
+  30-minute duration is blocked by the test peers, not the board: both Android
+  and CoreBluetooth drop an ATT-idle link at about 30 s (CoreBluetooth sends
+  `LL_TERMINATE_IND` 0x13 after 1008 events). Re-advertising after a link ends
+  passed ten Android and ten macOS cycles (10/10 each, one board run each);
+  the park path passed a fault-injected stop (diagnostic image `7b0952…`). Not
+  exercised: the local close at the cap and a real stop failure.
   Without an ATT/GATT server a client that discovers services waits for its
-  own timeout (30 s on Android, then status 22). The peer-miss in
+  own timeout (30 s on Android and macOS). The peer-miss in
   `local-docs/pitfalls.md` #24 appeared again: Android once, and three
   consecutive macOS attempts that never reported the advertiser; one of those
-  captures shows the board advertising throughout.
+  captures shows the board advertising throughout. It did not reproduce in 25
+  further controlled attempts. A third read-only review (2026-12-06) required
+  the TX DMA lifetime to be explicit; the ADV/SCAN_RSP/connection buffers are
+  now `static` cells and `Radio::tx_basic` documents the stop contract. Image
+  `00993c3a…` smoke: macOS 10/10 cycles, Android 10 s hold, 20 s soak with 0 TX
+  errors; the full table above remains the `be97be67…` evidence.
+- [ ] Library-wide (not V208-specific): `link::{transmit, receive,
+  connection_event, step}` are safe functions whose TX/RX DMA storage must
+  outlive a stop failure; that is now documented on each entry point but not
+  enforceable by the type system, and CH573/CH585 callers rely on the same
+  assumption. Needs an ownership or `unsafe` API decision before adding more
+  safe consumers.
+- [ ] Open: one 2026-12-06 run left the board silent right after `wlink flash`
+  (80 s capture, no ADV frames; macOS peer saw nothing for 120 s). Re-flashing
+  restored it. A debug attach in that state resets the core, so counters read a
+  27.6 ms-old boot and cannot show the cause; the WCH-Link debug path is the
+  only common factor seen. Needs a non-debug observer (SDI banner count) before
+  it can be attributed to firmware.
 
 ## Protocol-priority work queue (2026-11-25)
 

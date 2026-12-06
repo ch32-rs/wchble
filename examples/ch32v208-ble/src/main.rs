@@ -44,7 +44,7 @@ const ADV_CRC_INIT: u32 = 0x55_5555;
 /// Static random address C1:FF:EE:00:00:42 (last octet bits 7..6 = 11).
 const RAND_ADDR: [u8; 6] = [0x42, 0x00, 0x00, 0xEE, 0xFF, 0xC1];
 
-/// Listen window after an ADV_IND: T_IFS plus the longest CONNECT_IND.
+/// Listen window after an ADV_IND: 150 µs T_IFS + 352 µs CONNECT_IND + 98 µs margin.
 const LISTEN_US: u32 = 150 + 352 + 98;
 /// Capture-to-completion allowance for an advertising-channel PDU.
 const CAPTURE_US: u32 = 500;
@@ -55,6 +55,11 @@ type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
 
 static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+// TX storage is static: a stop that cannot confirm idle must not free a frame
+// the LLE may still be reading (see `Radio::tx_basic`).
+static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
+static RSP_BUF: StaticCell<[u8; 16]> = StaticCell::new();
+static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Ch32v208Radio> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
@@ -291,13 +296,13 @@ async fn controller_task(
     radio: &'static mut Ch32v208Radio,
     clock: &'static FastClock,
     rx: &'static mut DmaBuf<RX_DMA_MIN>,
+    adv_buf: &'static mut DmaBuf<64>,
+    rsp_buf: &'static mut [u8; 16],
+    tx_buf: &'static mut DmaBuf<MAX_PDU>,
 ) -> ! {
     let mut next_tx = Instant::now();
     let mut was_enabled = false;
-    let mut adv_buf = DmaBuf::<64>::zeroed();
     let mut adv_len = 0usize;
-    let mut rsp_buf = [0u8; 16];
-    let mut tx_buf = DmaBuf::<MAX_PDU>::zeroed();
     let mut session: Option<Session<Aes128>> = None;
     // Hard cap on a connection; the engine reports `Finish` once it is reached.
     let mut finish = 0u32;
@@ -331,7 +336,7 @@ async fn controller_task(
             }
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
-                link::step(s, &mut host, radio, clock, rx, &mut tx_buf, finish)
+                link::step(s, &mut host, radio, clock, rx, tx_buf, finish)
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -487,6 +492,7 @@ async fn controller_task(
                     &mut arm_times,
                 )
             };
+            // 0 is the engine's "not armed" sentinel; an arm time of exactly 0 is skipped.
             if arm_times[1] != 0 {
                 stat(60, arm_times[1].wrapping_sub(tx_end));
             }
@@ -524,7 +530,7 @@ async fn controller_task(
                         // A scannable advertiser answers SCAN_REQ with a
                         // SCAN_RSP one T_IFS after the request completes.
                         if soft.ll.adv.validate_scan_req(pdu, pkt.crc_ok) {
-                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf) {
+                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf[..]) {
                                 let result = unsafe {
                                     radio.tx_basic(
                                         clock,
@@ -741,7 +747,10 @@ async fn main(spawner: Spawner) -> ! {
     println!("hci host up");
     stat(0, 4);
 
-    match controller_task(soft, radio, &CLOCK, rx) {
+    let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
+    let rsp_buf = RSP_BUF.init([0u8; 16]);
+    let tx_buf = TX_BUF.init(DmaBuf::zeroed());
+    match controller_task(soft, radio, &CLOCK, rx, adv_buf, rsp_buf, tx_buf) {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(66, 2),
     }
