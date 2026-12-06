@@ -172,6 +172,21 @@ T_IFS.
 - Image `00993c3a…` smoke: macOS 10/10 connect cycles, Android 10 s hold
   (0.5 s scan), 20 s no-peer soak with 857 ADV, 80 SCAN_RSP and 0 TX errors.
 
+### Shared-interface hardening (2026-12-06)
+
+- The shared DMA entries are now `unsafe fn` with explicit storage,
+  radio-lifetime and truthful-`stop` obligations: `link::{receive, transmit,
+  connection_event, step}`, `central::{step, connection_event}` and
+  `CpLink::step`. Every in-tree caller was audited.
+- The central TX-error and terminate-ACK paths now return `EventEnd::Stopped`
+  when `stop` fails, instead of reporting a close while the DMA may still run.
+- The CH573 example keeps its TX frames in static cells and parks on
+  `StopTimeout`, like this one.
+- Rebuilt image `6a9ce15c…`: `cargo test --features ch32v208,controller --lib`
+  passed 523 tests; host harnesses passed (hid 2, trouble 6, secure 9 with
+  features). One macOS CoreBluetooth cycle connected on the first attempt
+  (1008 events, close `0x13` when CoreBluetooth dropped the ATT-idle link).
+
 ### Changes after the second review (2026-12-06)
 
 - The advertising interval is clamped to the HCI range (20 ms–10.24 s) instead

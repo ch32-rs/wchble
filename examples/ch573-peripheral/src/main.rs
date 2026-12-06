@@ -358,7 +358,12 @@ mod probe {
                 break;
             }
             let until = clock.now_us().wrapping_add(20_000);
-            let result = link::receive(radio, clock, host, rx, until, until, 700, &mut [0u32; 2]);
+            // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+            let result =
+                unsafe { link::receive(radio, clock, host, rx, until, until, 700, &mut [0u32; 2]) };
+            if matches!(result, RxResult::Stopped) {
+                park();
+            }
             if let RxResult::Packet(packet) = result {
                 let header = if packet.len >= 2 { rx.0[0] } else { 0 };
                 unsafe {
@@ -438,7 +443,10 @@ mod blind {
         let stop = end.wrapping_add(300_000);
         while !reached(clock.now_us(), stop) {
             let until = clock.now_us().wrapping_add(20_000);
-            match link::receive(radio, clock, host, rx, until, until, 700, &mut [0u32; 2]) {
+            // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+            match unsafe {
+                link::receive(radio, clock, host, rx, until, until, 700, &mut [0u32; 2])
+            } {
                 RxResult::Packet(packet) => unsafe {
                     BLIND_HITS += 1;
                     if (BLIND_LOGN as usize) < BLIND_LOG.len() {
@@ -452,6 +460,7 @@ mod blind {
                         BLIND_LOGN += 1;
                     }
                 },
+                RxResult::Stopped => park(),
                 _ => radio.shut(),
             }
         }
@@ -491,7 +500,10 @@ mod deaf {
         let mut first = 0u32;
         while !reached(clock.now_us(), stop) {
             let until = clock.now_us().wrapping_add(10_000);
-            match link::receive(radio, clock, host, rx, until, until, 700, &mut [0u32; 2]) {
+            // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+            match unsafe {
+                link::receive(radio, clock, host, rx, until, until, 700, &mut [0u32; 2])
+            } {
                 RxResult::Packet(packet) => {
                     if packet.crc_ok
                         && packet.len == 8
@@ -510,6 +522,7 @@ mod deaf {
                         }
                     }
                 }
+                RxResult::Stopped => park(),
                 _ => radio.shut(),
             }
         }
@@ -1039,7 +1052,8 @@ fn run_connection(
     put(FIRST_EVENT, session.event_start_us());
     put(STAGE, STAGE_CONNECTED);
     loop {
-        match link::step(&mut session, &mut host, radio, clock, rx, tx, finish) {
+        // SAFETY: rx/tx are static cells; StopTimeout parks without reuse.
+        match unsafe { link::step(&mut session, &mut host, radio, clock, rx, tx, finish) } {
             Control::Continue => {}
             Control::Closed(reason) => {
                 put(RECONNECTS, u32::from(reason));
@@ -1112,8 +1126,10 @@ fn run_data_gate(
                 break RxResult::Missed;
             }
             let until = now.wrapping_add(end.wrapping_sub(now).min(30_000));
-            let result =
-                link::receive(radio, clock, &mut host, rx, until, end, 700, &mut arm_times);
+            // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+            let result = unsafe {
+                link::receive(radio, clock, &mut host, rx, until, end, 700, &mut arm_times)
+            };
             if !matches!(result, RxResult::Missed) {
                 break result;
             }
@@ -1155,6 +1171,7 @@ fn run_data_gate(
                     }
                 }
             }
+            RxResult::Stopped => park(),
             _ => radio.shut(),
         }
         k = (k + 1) % GATE_AAS.len();
@@ -1187,16 +1204,19 @@ fn run_aa_oracle(
     while !reached(clock.now_us(), run_end) {
         radio.set_aa_crc(ORACLE_AAS[k], ORACLE_CRC);
         let now = clock.now_us();
-        let result = link::receive(
-            radio,
-            clock,
-            &mut host,
-            rx,
-            now.wrapping_add(10_000),
-            now.wrapping_add(10_000),
-            700,
-            &mut arm_times,
-        );
+        // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+        let result = unsafe {
+            link::receive(
+                radio,
+                clock,
+                &mut host,
+                rx,
+                now.wrapping_add(10_000),
+                now.wrapping_add(10_000),
+                700,
+                &mut arm_times,
+            )
+        };
         let end = now.wrapping_add(10_000);
         while (clock.now_us().wrapping_sub(end) as i32) < 0 {
             core::hint::spin_loop();
@@ -1213,6 +1233,7 @@ fn run_aa_oracle(
                     }
                 }
             }
+            RxResult::Stopped => park(),
             _ => radio.shut(),
         }
         k = (k + 1) % ORACLE_AAS.len();
@@ -1295,16 +1316,20 @@ fn run_peer_spy(
         }
         let before = link_capture_reloads();
         let mut arms = [0u32; 2];
-        let outcome = link::receive(
-            radio,
-            clock,
-            &mut host,
-            data_rx,
-            conn.rx_complete_end_us(),
-            conn.supervision_deadline_us(),
-            700,
-            &mut arms,
-        );
+        // SAFETY: data_rx is a static DMA buffer; Stopped is reported and
+        // the loop calls finish() without re-arming.
+        let outcome = unsafe {
+            link::receive(
+                radio,
+                clock,
+                &mut host,
+                data_rx,
+                conn.rx_complete_end_us(),
+                conn.supervision_deadline_us(),
+                700,
+                &mut arms,
+            )
+        };
         let (result, len, end, crc) = match outcome {
             RxResult::Packet(packet) => {
                 (1, packet.len as u32, packet.end, u32::from(packet.crc_ok))
@@ -1358,16 +1383,19 @@ fn run_capture_gate(
             let ch = [37u8, 38, 39][sweep % 3];
             sweep += 1;
             let _ = radio.set_channel(ch);
-            let result = link::receive(
-                radio,
-                clock,
-                &mut host,
-                rx,
-                now.wrapping_add(20_000),
-                now.wrapping_add(20_000),
-                700,
-                &mut arm_times,
-            );
+            // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+            let result = unsafe {
+                link::receive(
+                    radio,
+                    clock,
+                    &mut host,
+                    rx,
+                    now.wrapping_add(20_000),
+                    now.wrapping_add(20_000),
+                    700,
+                    &mut arm_times,
+                )
+            };
             match result {
                 RxResult::Packet(packet) => {
                     put(LAST_RX_LEN, packet.len as u32);
@@ -1375,6 +1403,7 @@ fn run_capture_gate(
                         gate_inc(GATE_PACKETS);
                     }
                 }
+                RxResult::Stopped => park(),
                 _ => radio.shut(),
             }
             continue;
@@ -1382,16 +1411,19 @@ fn run_capture_gate(
         #[cfg(not(feature = "rx-sweep"))]
         let reloads_before = link_capture_reloads();
         #[cfg(not(feature = "rx-sweep"))]
-        let result = link::receive(
-            radio,
-            clock,
-            &mut host,
-            rx,
-            now.wrapping_add(2_000),
-            now.wrapping_add(10_000),
-            700,
-            &mut arm_times,
-        );
+        // SAFETY: rx is a static DMA buffer; Stopped parks without reuse.
+        let result = unsafe {
+            link::receive(
+                radio,
+                clock,
+                &mut host,
+                rx,
+                now.wrapping_add(2_000),
+                now.wrapping_add(10_000),
+                700,
+                &mut arm_times,
+            )
+        };
         #[cfg(not(feature = "rx-sweep"))]
         match result {
             RxResult::Packet(packet) => {
@@ -1419,6 +1451,7 @@ fn run_capture_gate(
                     }
                 }
             }
+            RxResult::Stopped => park(),
             _ => {
                 radio.shut();
                 clock.delay_us(1_000);

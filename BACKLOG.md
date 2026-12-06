@@ -294,11 +294,17 @@ peripheral connection run below; none of them is a GATT or product result.
   `00993c3a…` smoke: macOS 10/10 cycles, Android 10 s hold, 20 s soak with 0 TX
   errors; the full table above remains the `be97be67…` evidence.
 - [ ] Library-wide (not V208-specific): `link::{transmit, receive,
-  connection_event, step}` are safe functions whose TX/RX DMA storage must
-  outlive a stop failure; that is now documented on each entry point but not
-  enforceable by the type system, and CH573/CH585 callers rely on the same
-  assumption. Needs an ownership or `unsafe` API decision before adding more
-  safe consumers.
+  connection_event, step}`, `central::{step, connection_event}` and
+  `CpLink::step` are now `unsafe fn`; each `# Safety` section states that the
+  TX/RX storage must stay valid at the same address until `stop` confirms
+  idle or the device resets, that the radio must not be moved or reused, and
+  that the implementation's `stop` must be truthful. The central TX-error and
+  terminate paths now propagate `EventEnd::Stopped` instead of dropping the
+  stop result. Callers audited: V208, CH573 peripheral/trouble-adv, CH585
+  peripheral/HID/trouble-gatt (including the CP table), host test harnesses.
+  Long-term open item: a driver-owned fixed DMA workspace (copy in/out, poison
+  on a failed stop) would remove the caller obligation; evaluate RAM, copy and
+  T_IFS cost per chip before adopting it.
 - [ ] Open: one 2026-12-06 run left the board silent right after `wlink flash`
   (80 s capture, no ADV frames; macOS peer saw nothing for 120 s). Re-flashing
   restored it. A debug attach in that state resets the core, so counters read a

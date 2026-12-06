@@ -1059,7 +1059,9 @@ fn main() -> ! {
                     att_store: &mut att_store,
                 },
             );
-            match wchble::ll::link::step(s, &mut host, &mut radio, &clock, rx, data, finish) {
+            // SAFETY: rx/data are static cells; StopTimeout parks without reuse.
+            match unsafe { wchble::ll::link::step(s, &mut host, &mut radio, &clock, rx, data, finish) }
+            {
                 wchble::ll::link::Control::Continue => continue,
                 wchble::ll::link::Control::Closed(_) => {
                     session = None;
@@ -1154,16 +1156,19 @@ fn main() -> ! {
                         att_store: &mut att_store,
                     },
                 );
-                wchble::ll::link::receive(
-                    &mut radio,
-                    &clock,
-                    &mut host,
-                    rx,
-                    clock.now_us().wrapping_add(600),
-                    finish,
-                    700,
-                    &mut [0; 2],
-                )
+                // SAFETY: rx is a static cell; Stopped parks without reuse.
+                unsafe {
+                    wchble::ll::link::receive(
+                        &mut radio,
+                        &clock,
+                        &mut host,
+                        rx,
+                        clock.now_us().wrapping_add(600),
+                        finish,
+                        700,
+                        &mut [0; 2],
+                    )
+                }
             };
             let packet = match packet {
                 wchble::ll::link::RxResult::Packet(packet) => packet,

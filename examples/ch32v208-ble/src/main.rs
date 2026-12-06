@@ -336,7 +336,8 @@ async fn controller_task(
             }
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
-                link::step(s, &mut host, radio, clock, rx, tx_buf, finish)
+                // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
+                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -481,16 +482,19 @@ async fn controller_task(
             let mut arm_times = [0u32; 2];
             let result = {
                 let mut host = RunnerHost::new(soft, Extras);
-                link::receive(
-                    radio,
-                    clock,
-                    &mut host,
-                    rx,
-                    until,
-                    expires,
-                    CAPTURE_US,
-                    &mut arm_times,
-                )
+                // SAFETY: rx is a static cell and this task parks on Stopped.
+                unsafe {
+                    link::receive(
+                        radio,
+                        clock,
+                        &mut host,
+                        rx,
+                        until,
+                        expires,
+                        CAPTURE_US,
+                        &mut arm_times,
+                    )
+                }
             };
             // 0 is the engine's "not armed" sentinel; an arm time of exactly 0 is skipped.
             if arm_times[1] != 0 {

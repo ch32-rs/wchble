@@ -39,6 +39,11 @@ type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
 
 static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
+// TX storage is static: a stop that cannot confirm idle must not free a frame
+// the LLE may still be reading (see `Radio::tx_basic`).
+static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
+static RSP_BUF: StaticCell<[u8; 16]> = StaticCell::new();
+static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Ch573Radio> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
@@ -246,13 +251,13 @@ async fn controller_task(
     radio: &'static mut Ch573Radio,
     clock: &'static EmbassyClock,
     rx: &'static mut DmaBuf<RX_DMA_MIN>,
+    adv_buf: &'static mut DmaBuf<64>,
+    rsp_buf: &'static mut [u8; 16],
+    tx_buf: &'static mut DmaBuf<MAX_PDU>,
 ) -> ! {
     let mut next_tx = Instant::now();
     let mut was_enabled = false;
-    let mut adv_buf = DmaBuf::<64>::zeroed();
     let mut adv_len = 0usize;
-    let mut rsp_buf = [0u8; 16];
-    let mut tx_buf = DmaBuf::<MAX_PDU>::zeroed();
     let mut session: Option<Session<Aes128>> = None;
     // The single-link milestone runs for at most 30 minutes per connection.
     let mut finish = 0u32;
@@ -271,7 +276,8 @@ async fn controller_task(
             STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
-                link::step(s, &mut host, radio, clock, rx, &mut tx_buf, finish)
+                // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
+                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -300,10 +306,14 @@ async fn controller_task(
                         adv_len = 0;
                     }
                 }
+                Control::StopTimeout => {
+                    // Unconfirmed stop: park with the radio and buffers untouched.
+                    stat(31, 0xfffc);
+                    core::future::pending::<()>().await
+                }
                 other => {
                     let code = match other {
                         Control::Reset => 0xfffe,
-                        Control::StopTimeout => 0xfffc,
                         _ => 0xfffb,
                     };
                     stat(31, code);
@@ -450,7 +460,7 @@ async fn controller_task(
                         // A scannable advertiser answers SCAN_REQ with a
                         // SCAN_RSP one T_IFS after the request completes.
                         if soft.ll.adv.validate_scan_req(pdu, crc_ok) {
-                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf) {
+                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf[..]) {
                                 let sent = unsafe {
                                     radio.tx_basic(
                                         clock,
@@ -644,7 +654,10 @@ async fn main(spawner: Spawner) -> ! {
     stat(0, 6);
     stat(28, sp());
 
-    match controller_task(soft, radio, &CLOCK, rx) {
+    let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
+    let rsp_buf = RSP_BUF.init([0u8; 16]);
+    let tx_buf = TX_BUF.init(DmaBuf::zeroed());
+    match controller_task(soft, radio, &CLOCK, rx, adv_buf, rsp_buf, tx_buf) {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(37, 2),
     }
