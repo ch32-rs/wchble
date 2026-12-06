@@ -790,6 +790,8 @@ impl<E: AesEngine> Session<E> {
 }
 
 /// Arm RX and wait for this exchange's frame.
+///
+/// Callers must pass a static `rx`; a stop failure leaves the window armed.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
@@ -915,6 +917,9 @@ pub fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 }
 
 /// Transmit one frame and stop the engine.
+///
+/// On `TxResult::Stopped` the LLE may still read `frame`; the caller must
+/// keep its storage valid until `stop` confirms idle or the device is reset.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
@@ -929,8 +934,8 @@ pub fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
 ) -> TxResult {
     host.stat_put(STAT_TX_PRE_LATENCY, clock.now_us().wrapping_sub(end));
     // The command deadline is platform-specific and must be calibrated on air.
-    // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
-    // the engine on a failed send; `frame` only has to live for the call.
+    // SAFETY: `tx_basic` completes the DMA or starts none on `Late`; on any
+    // other error the caller keeps `frame` alive past `stop`, see above.
     let result = unsafe { radio.tx_basic(clock, frame, 0, Some(end.wrapping_add(120))) };
     host.stat_put(STAT_TX_POST_LATENCY, clock.now_us().wrapping_sub(end));
     match result {
@@ -975,6 +980,8 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 }
 
 /// Run one connection event.
+///
+/// After a stop failure the engine may still DMA `tx`/`rx`; keep both static.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
@@ -2100,7 +2107,8 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 /// Covers the missed-event catch-up, deferred services, the idle gap, the
 /// connection event and the shared close. On [`Control::Closed`] the caller
 /// drops the session, resets its re-advertise timer and must let the Host
-/// re-enable advertising through its own disconnect path.
+/// re-enable advertising through its own disconnect path. On
+/// [`Control::StopTimeout`] the caller keeps `tx` alive until reset.
 #[allow(clippy::too_many_arguments)]
 pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     s: &mut Session<E>,

@@ -72,17 +72,14 @@ pub trait Radio {
     /// # Safety
     ///
     /// The LLE DMAs `frame` while the transmission is in flight, so the
-    /// caller must keep it valid and unmodified for the whole call.
+    /// caller must keep it valid and unmodified until the DMA has ended.
     ///
-    /// - `Ok`: the DMA has completed.
-    /// - `Err(Late)`: no transmission was started; there is no DMA in
-    ///   flight, but `TXBUFPTR` may still name `frame` until the next call.
-    /// - Any other error: the implementation requests an engine stop and
-    ///   waits a bounded time (debug-asserted) for the LLE to report idle
-    ///   before returning. A controller that does not idle within that
-    ///   bound is already unusable; the call still returns.
-    ///
-    /// Once the call returns, the borrow may end.
+    /// - `Ok`: the DMA has completed; the borrow may end.
+    /// - `Err(Late)`: no transmission started; no DMA is in flight, but
+    ///   `TXBUFPTR` may still name `frame` until the next call.
+    /// - Any other error: a transmission may have started and the LLE may
+    ///   still be reading `frame`; keep it valid at the same address until
+    ///   `stop` confirms idle, and do not reuse the radio otherwise.
     unsafe fn tx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
