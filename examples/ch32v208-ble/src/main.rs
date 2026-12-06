@@ -393,11 +393,11 @@ async fn controller_task(
         }
 
         stat(2, 1);
-        if !was_enabled {
+        if !was_enabled || adv_len == 0 {
             was_enabled = true;
-            next_tx = Instant::now();
             if let Some(n) = soft.build_adv_pdu(&mut adv_buf.0) {
                 adv_len = n;
+                next_tx = Instant::now();
             }
             stat(3, adv_len as u32);
         }
@@ -447,10 +447,7 @@ async fn controller_task(
                     stat_add(50);
                     false
                 }
-                Err(_) => {
-                    stat_add(5);
-                    false
-                }
+                Err(_) => false,
             };
             if !sent {
                 stat_add(5);
@@ -490,7 +487,9 @@ async fn controller_task(
                     &mut arm_times,
                 )
             };
-            stat(60, arm_times[1].wrapping_sub(tx_end));
+            if arm_times[1] != 0 {
+                stat(60, arm_times[1].wrapping_sub(tx_end));
+            }
             stat(40, 5);
             stat(41, clock.now_us());
 
@@ -599,9 +598,9 @@ async fn controller_task(
         stat_add(6);
         stat(40, 6);
         stat(41, clock.now_us());
-        // Start-to-start: the requested interval plus a fresh 0-10 ms advDelay,
-        // anchored at the event start (not at the end of the last channel).
-        let interval_us = soft.adv_interval_us().clamp(20_000, 200_000) + adv_delay_us();
+        // Start-to-start, anchored at the event start. The clamp keeps the HCI
+        // range (0x0020-0x4000 slots) instead of overriding the Host.
+        let interval_us = soft.adv_interval_us().clamp(20_000, 10_240_000) + adv_delay_us();
         stat(45, interval_us);
         next_tx = event_start + Duration::from_micros(u64::from(interval_us));
     }

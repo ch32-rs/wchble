@@ -85,24 +85,29 @@ after changing the board or the PHY.
 The hot path runs from flash: the default link script keeps `.highcode` in
 flash. On this board it met the timing with a 15 µs TX pre-latency.
 
-## Verified on 2026-12-05
+## Verified on 2026-12-06
 
-Image SHA256 `b232d421bf3eaffc7afcff6ded871482b3bd47212a35b78b4c6fcd1e82dc375c`
+Image SHA256 `be97be67e06bd37e7b1a3e19cf5ff2d136f6fac345fcaabf70b5d05fe4f482a9`
 built from the branch `ch32v208-link-radio` (base `99e9afe`). T_IFS is from
 the nRF sniffer; the rest are board counters plus the peer log. "CRC errors"
 is the board's count of received frames with a bad CRC.
 
 | Run | Peer | Connections | Events | RX / TX PDUs | Duplicates | CRC errors | T_IFS |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Android, 10 s hold | `dev.wchble.probe` | 1 | 233 | 239 / 239 | 1 | 0 | 150.4 µs (149–151) |
-| macOS, 10 s hold | CoreBluetooth | 1 | 361 | 360 / 360 | 0 | 3 | 150.3 µs (149–151) |
-| 20 s, no peer | — | 0 | — | 573 ADV, 68 SCAN_RSP, 0 errors | — | 13 | — |
+| Android, 10 s hold | `dev.wchble.probe` | 1 | 234 | 242 / 242 | 0 | 0 | 150.4 µs (149–151) |
+| macOS, 10 s hold | CoreBluetooth | 1 | 355 | 354 / 354 | 0 | — | 150.3 µs (149–152) |
+| 20 s, no peer | — | 0 | — | 576 ADV, 47 SCAN_RSP, 0 errors | — | 3 | — |
 
 All links closed with reason `0x13` (remote user terminated) after the peer
-disconnected, with 0 TX errors. The sniffer logged 3 (Android) and 1 (macOS)
-connection frames with a bad CRC. The no-peer run heard more ambient traffic
-than the earlier ones (91 receive completions for 68 `SCAN_RSP`); the higher
-CRC count was not investigated.
+disconnected, with 0 TX errors. The macOS row's capture had 0 connection
+frames with a bad CRC; a separate macOS run without the sniffer also connected
+and served 355 events.
+
+Three macOS attempts in a row did not connect: CoreBluetooth never reported the
+advertiser (`attempts=0` in all three), and one of those captures shows the
+board advertising normally throughout. The same board connected from macOS
+immediately in the two runs after that, and from Android before. This is the
+peer-miss family of project pitfalls #24, now seen on macOS; unresolved.
 
 A diagnostic image with the budget shortened to 8 s (SHA256 `1ee8936e…`, not
 the shipped constant) ended an Android link 2.9 s after acceptance: the board
@@ -112,15 +117,14 @@ at 3.2 s.
 
 Not verified: the 30-minute budget itself, the local close at the cap, the
 park path (no stop failure occurred), supervision-timeout recovery, connection
-parameter or PHY updates, CSA #2, encryption, and links longer than 11 s. On
-one Android attempt the phone did not report the advertiser for 20 s while the
-sniffer saw it; the next attempt found it in 93 ms. That miss is unresolved
-(project pitfalls #24).
+parameter or PHY updates, CSA #2, encryption, and links longer than 11 s.
 
-Earlier images with the same radio logic: `c0ff8dda…` (before the review fixes
-below) passed one Android hold, one macOS cycle and a 20 s soak; `60db3d63…`
-(before comments and counter slots were tidied) passed two Android holds and
-three macOS cycles with a 150.4 µs T_IFS.
+Earlier images with the same radio logic: `b232d421…` (before the second
+review's fixes) passed one Android hold, one macOS cycle and a 20 s soak;
+`c0ff8dda…` (before the first review's fixes) passed one Android hold, one
+macOS cycle and a 20 s soak; `60db3d63…` (before comments and counter slots
+were tidied) passed two Android holds and three macOS cycles with a 150.4 µs
+T_IFS.
 
 ### Changes after the Codex review of PR #51
 
@@ -131,6 +135,18 @@ three macOS cycles with a 150.4 µs T_IFS.
 - `LINKSTATS` and `SCAN_RSP_TX` are exported like `V208STATS`.
 - `V208STATS` has 72 slots; the spawn-failure markers moved off slots 37–39,
   which the advertising counters use.
+
+### Changes after the second review (2026-12-06)
+
+- The advertising interval is clamped to the HCI range (20 ms–10.24 s) instead
+  of 200 ms, which silently overrode a Host interval above 200 ms.
+- The advertising PDU is rebuilt when `adv_len` is 0 even if advertising was
+  already enabled, so a Host enable that raced a failed build cannot leave the
+  loop idle.
+- Slot 5 counts every failed ADV transmit once (the unclassified-error branch
+  added it a second time).
+- Slot 60 is left untouched when the listen window was never armed instead of
+  recording a wrapped "0 − tx_end" value.
 
 ## Known behavior with a GATT client
 
