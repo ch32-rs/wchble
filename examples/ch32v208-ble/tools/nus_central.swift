@@ -2,22 +2,20 @@ import Foundation
 import CoreBluetooth
 
 // Minimal macOS NUS client for the ch32v208-ble GATT milestone.
-// Discovers GAP + NUS, reads the device name, subscribes to TX, writes
-// "hello" to RX and expects the same bytes back as a notification.
+// Discovers NUS, subscribes to TX, writes "hello" to RX, reads RX back and
+// expects the same bytes as a notification. Output is JSONL.
 
 let targetName = "ch32v208"
 let nusServiceID = CBUUID(string: "6e400001-b5a3-f393-e0a9-e50e24dcca9e")
 let rxID = CBUUID(string: "6e400002-b5a3-f393-e0a9-e50e24dcca9e")
 let txID = CBUUID(string: "6e400003-b5a3-f393-e0a9-e50e24dcca9e")
-let gapServiceID = CBUUID(string: "1800")
-let nameID = CBUUID(string: "2a00")
 let payload = Data("hello".utf8)
 
 let usage = """
 Usage: nus_central [--cycles COUNT] [--timeout SECONDS]
 Defaults: 1 cycle, 20-second total timeout.
-Matches the exact advertised name "ch32v208", then runs one NUS round trip.
-Output is JSONL.
+Matches the exact advertised name "ch32v208", then subscribes to TX, writes
+hello to RX, reads RX back and waits for the notification. Output is JSONL.
 """
 
 struct CLIError: Error, CustomStringConvertible {
@@ -87,15 +85,11 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var notifications = 0
     var subscriptions = 0
     var nus: CBService?
-    var gap: CBService?
     var rx: CBCharacteristic?
     var tx: CBCharacteristic?
-    var name: CBCharacteristic?
-    var nusDiscoveryDone = false
-    var gapDiscoveryDone = false
     var writeAcknowledged = false
+    var readBack = false
     var notificationReceived = false
-    var reportedName = ""
 
     init(options: Options) { self.options = options; super.init() }
 
@@ -138,12 +132,11 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         target = nil
         lockedID = nil
         nus = nil
-        gap = nil
         rx = nil
         tx = nil
-        name = nil
-        nusDiscoveryDone = false
-        gapDiscoveryDone = false
+        writeAcknowledged = false
+        readBack = false
+        notificationReceived = false
         manager.scanForPeripherals(withServices: nil,
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         emit("scan_started")
@@ -168,8 +161,7 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         manager?.stopScan()
         emit("summary", ["exit_code": code, "reason": reason, "connections": connections,
                          "reads": reads, "writes": writes, "notifications": notifications,
-                         "subscriptions": subscriptions, "device_name": reportedName,
-                         "elapsed_seconds": monotonic() - started])
+                         "subscriptions": subscriptions, "elapsed_seconds": monotonic() - started])
         exit(code)
     }
 
@@ -209,7 +201,7 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         connections += 1
         phase = "services"
         emit("connected", ["id": peripheral.identifier.uuidString])
-        peripheral.discoverServices([nusServiceID, gapServiceID])
+        peripheral.discoverServices([nusServiceID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
@@ -234,88 +226,34 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             fail(reason: "service_discovery_failed")
             return
         }
-        for service in peripheral.services ?? [] {
-            if service.uuid == nusServiceID { nus = service }
-            if service.uuid == gapServiceID { gap = service }
-        }
-        guard let nus = nus else { fail(reason: "nus_service_missing"); return }
-        emit("services_discovered", ["nus": nus.uuid.uuidString.lowercased(),
-                                     "gap": gap?.uuid.uuidString.lowercased() as Any? ?? NSNull()])
-        phase = "characteristics_nus"
-        peripheral.discoverCharacteristics([rxID, txID], for: nus)
-        if let gap = gap {
-            peripheral.discoverCharacteristics([nameID], for: gap)
-        } else {
-            gapDiscoveryDone = true
-        }
+        let matches = peripheral.services?.filter { $0.uuid == nusServiceID } ?? []
+        guard matches.count == 1 else { fail(reason: "nus_service_missing"); return }
+        nus = matches[0]
+        emit("services_discovered", ["nus": nusServiceID.uuidString.lowercased()])
+        phase = "characteristics"
+        peripheral.discoverCharacteristics([rxID, txID], for: matches[0])
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
-        guard peripheral.identifier == lockedID, error == nil else {
+        guard phase == "characteristics", peripheral.identifier == lockedID,
+              service.uuid == nusServiceID, error == nil else {
             fail(reason: "characteristic_discovery_failed")
             return
         }
-        if service.uuid == nusServiceID {
-            guard phase == "characteristics_nus" else { return }
-            for characteristic in service.characteristics ?? [] {
-                if characteristic.uuid == rxID { rx = characteristic }
-                if characteristic.uuid == txID { tx = characteristic }
-            }
-            nusDiscoveryDone = true
-            emit("nus_characteristics", [
-                "rx": rx != nil, "tx": tx != nil,
-                "rx_write": rx?.properties.contains(.write) as Any? ?? false,
-                "tx_notify": tx?.properties.contains(.notify) as Any? ?? false,
-            ])
-        } else if service.uuid == gapServiceID {
-            for characteristic in service.characteristics ?? [] {
-                if characteristic.uuid == nameID { name = characteristic }
-            }
-            gapDiscoveryDone = true
-            emit("gap_characteristics", ["name": name != nil])
+        for characteristic in service.characteristics ?? [] {
+            if characteristic.uuid == rxID { rx = characteristic }
+            if characteristic.uuid == txID { tx = characteristic }
         }
-        if nusDiscoveryDone && gapDiscoveryDone {
-            guard let rx = rx, let tx = tx,
-                  rx.properties.contains(.write), tx.properties.contains(.notify) else {
-                fail(reason: "nus_properties_invalid")
-                return
-            }
-            phase = "read_name"
-            if let name = name {
-                emit("read_requested", ["characteristic": "2a00"])
-                peripheral.readValue(for: name)
-            } else {
-                subscribe(peripheral, tx: tx)
-            }
-        }
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor changed: CBCharacteristic,
-                    error: Error?) {
-        guard phase != "cleanup", phase != "done", peripheral.identifier == lockedID,
-              error == nil else {
-            fail(reason: "value_update_failed")
+        guard let rx = rx, let tx = tx,
+              rx.properties.contains(.read),
+              rx.properties.contains(.write),
+              tx.properties.contains(.notify) else {
+            fail(reason: "nus_properties_invalid")
             return
         }
-        if changed.uuid == nameID && phase == "read_name" {
-            reads += 1
-            reportedName = changed.value.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            emit("read_result", ["characteristic": "2a00", "value": reportedName])
-            guard let tx = tx else { fail(reason: "tx_missing"); return }
-            subscribe(peripheral, tx: tx)
-        } else if changed.uuid == txID && phase == "waiting_notify" {
-            guard !notificationReceived, let data = changed.value, data == payload else {
-                fail(reason: "notification_wrong_value")
-                return
-            }
-            notificationReceived = true
-            notifications += 1
-            emit("notification", ["hex": data.map { String(format: "%02x", $0) }.joined()])
-            phase = "cancelling"
-            emit("cancel_requested")
-            manager.cancelPeripheralConnection(peripheral)
-        }
+        emit("characteristics_discovered", ["rx_read": true, "rx_write": true, "tx_notify": true])
+        subscribe(peripheral, tx: tx)
     }
 
     func subscribe(_ peripheral: CBPeripheral, tx: CBCharacteristic) {
@@ -349,8 +287,43 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         writeAcknowledged = true
         writes += 1
-        phase = "waiting_notify"
+        phase = "reading"
         emit("write_ack")
+        emit("read_requested", ["characteristic": "6e400002"])
+        peripheral.readValue(for: changed)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor changed: CBCharacteristic,
+                    error: Error?) {
+        guard phase != "cleanup", phase != "done", peripheral.identifier == lockedID,
+              error == nil, let data = changed.value else {
+            fail(reason: "value_update_failed")
+            return
+        }
+        if changed.uuid == rxID && (phase == "reading" || phase == "waiting_notify") {
+            guard !readBack, data == payload else { fail(reason: "readback_wrong_value"); return }
+            readBack = true
+            reads += 1
+            emit("read_result", ["hex": data.map { String(format: "%02x", $0) }.joined()])
+            if notificationReceived { finish(peripheral) } else { phase = "waiting_notify" }
+        } else if changed.uuid == txID && phase != "writing" {
+            guard !notificationReceived, data == payload else {
+                fail(reason: "notification_wrong_value")
+                return
+            }
+            notificationReceived = true
+            notifications += 1
+            emit("notification", ["hex": data.map { String(format: "%02x", $0) }.joined()])
+            if readBack { finish(peripheral) }
+        } else {
+            fail(reason: "unexpected_value")
+        }
+    }
+
+    func finish(_ peripheral: CBPeripheral) {
+        phase = "cancelling"
+        emit("cancel_requested")
+        manager.cancelPeripheralConnection(peripheral)
     }
 }
 

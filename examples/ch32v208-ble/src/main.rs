@@ -671,7 +671,7 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
     let rx: Characteristic<Vec<u8, 64>> = nus
         .add_characteristic(
             NUS_RX_UUID,
-            &[CharacteristicProp::Write],
+            &[CharacteristicProp::Read, CharacteristicProp::Write],
             Vec::new(),
             &mut rx_storage,
         )
