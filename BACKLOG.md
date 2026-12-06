@@ -282,13 +282,19 @@ peripheral connection run below, and a minimal NUS GATT server in
   re-advertising after the link ended. The nRF capture contains `CONNECT_IND`,
   the service discovery, CCCD write `0100`, Write Request/Response and the
   notification. Raw logs, pcap, counters and the ELF are local-only under
-  `local-docs/results/ch32v208-gatt-20261206/`. The code is not committed.
-- [ ] Open from the GATT run: the app reports a clean disconnect (status 0),
-  but the board closes with `0x08` (supervision) and no terminate ACK; the
-  capture shows two central `LL_TERMINATE_IND` frames 97 ms apart. A
-  connection-only control run also closes `0x08`, so the GATT path is not the
-  cause. Root cause unverified. Also untested: MAC client, ATT MTU exchange,
-  reads, multi-connection, and security.
+  `local-docs/results/ch32v208-gatt-20261206/`.
+- [x] Fix the GATT-run disconnect: the app reported status 0 but the board
+  closed with `0x08` and no terminate ACK. `LINKSTATS[38]` was 2, so
+  `LL_TERMINATE_IND` had been received; `connection_event` kept the remote
+  terminate in an event-local and dropped it when that event's ACK transmit
+  returned `NotSent`. The central's retransmission was a duplicate, so no
+  close was scheduled. `Session::remote_terminate` now persists across events,
+  suppresses further traffic while pending, and closes after the ACK is sent;
+  regression test `a_remote_terminate_survives_a_late_ack`. Fixed image
+  `4fee955c…` closes `0x13` with `TERMINATED_ACK` 1 and `SUPERVISION` 0 in a
+  GATT run and a connection-only control; 524 default / 488 small-ram tests
+  pass. Still untested: MAC client, ATT MTU exchange, reads, multi-connection,
+  and security.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   and PHY updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two

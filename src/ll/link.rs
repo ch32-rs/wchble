@@ -502,6 +502,8 @@ pub struct Session<E: AesEngine> {
     pending_acl_reply: Option<AclReply>,
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
+    /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
+    remote_terminate: Option<u8>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
     terminate_after_control: Option<u8>,
     terminate_requested: Option<u8>,
@@ -574,6 +576,7 @@ impl<E: AesEngine> Session<E> {
             pending_acl_reply: None,
             acl_tag: None,
             terminating: None,
+            remote_terminate: None,
             terminate_after_control: None,
             terminate_requested: None,
             update_instant: None,
@@ -1255,7 +1258,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         host.stat_inc(STAT_RX_PDUS);
         host.stat_put(STAT_LAST_HEADER, u32::from(header));
         host.stat_put(STAT_LAST_LEN, payload.len() as u32);
-        let mut remote_terminate = None;
         let mut deliver_acl = false;
         match outcome.status {
             RxStatus::Accepted => {
@@ -1341,7 +1343,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                                 // A closing link must not send
                                                 // a business reply it still holds.
                                                 s.pending_acl_reply = None;
-                                                remote_terminate = Some(reason)
+                                                s.remote_terminate = Some(reason);
                                             }
                                             ControlAction::None => {
                                                 if payload[0] == 0 && payload.len() == 12 {
@@ -1460,6 +1462,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         s.request_terminate(host, 0x1e, packet.end);
                     }
                 }
+            } else if s.remote_terminate.is_some() {
+                // The peer closed the link: leave the empty continuation that
+                // acknowledges its terminate instead of queueing more traffic.
             } else if let Some(reason) = s.terminate_requested.take() {
                 s.link.queue(3, &[2, reason]).unwrap();
                 s.terminating = Some(reason);
@@ -1563,7 +1568,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             host.stat_inc(STAT_BRIDGE_FAIL);
             return EventEnd::Close(0x1f);
         }
-        if let Some(reason) = remote_terminate {
+        if let Some(reason) = s.remote_terminate.take() {
             host.stat_inc(STAT_TERMINATED_ACK);
             return EventEnd::Close(reason);
         }

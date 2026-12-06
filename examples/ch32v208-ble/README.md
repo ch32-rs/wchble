@@ -222,30 +222,28 @@ T_IFS.
 
 ## GATT milestone (2026-12-06)
 
-Image SHA256 `e200ea65d082ff1f608640cfdf9f58933d3dd1f3a20a1a4612eb045fa439e8fb`
-(168008 bytes of text; the tail rodata spills into non-zero-wait flash and
+Fixed image SHA256 `4fee955c8c99c4c7560b4e89f5e05ccf0360399dfbd3cb793a0a5aeb6b9fd7ec`
+(167956 bytes of text; the tail rodata spills into non-zero-wait flash and
 `wlink` accepted it). `dev.wchble.probe` on the OnePlus CPH2411 connected,
 discovered GAP (name `ch32v208-gatt`), GATT and NUS, enabled TX notifications,
 wrote `68656c6c6f` to RX and received the same bytes back as a notification.
 
-Two consecutive Android runs passed (scan match 91–147 ms, services status 0,
-characteristic properties `rx=8` write and `tx=16` notify, CCCD and write
-status 0, summary 1 write / 1 notification, app disconnect status 0). Board
-counters after the second run: `GATTSTATS (1,0,1,1,0,5,23,0)`, `LINKSTATS`
-close reason 8, 362 events, 0 stop failures, `V208STATS` park site 0. The
-nRF capture contains `CONNECT_IND`, the GAP/GATT/NUS discovery, the CCCD write
-`0100`, the `hello` Write Request/Response and the peripheral's
-Handle Value Notification.
+The first acceptance image `e200ea65…` passed two Android runs but closed with
+`0x08` after the peer's terminate. `LINKSTATS[38]` (last control) was 2, so the
+board had received `LL_TERMINATE_IND`; the cause was the peripheral engine
+keeping the remote terminate in an event-local and dropping it when that
+event's ACK transmit returned `NotSent`. A retransmitted terminate was then a
+duplicate and no close was scheduled, so the link waited for supervision.
+`Session::remote_terminate` now survives the late TX, suppresses further
+traffic while pending, and closes after the ACK is sent. Regression test
+`a_remote_terminate_survives_a_late_ack` fails without the fix.
 
-Open anomaly: the app reports a clean disconnect (status 0), while the board
-records close reason `0x08` (supervision timeout) and no terminate ACK. The
-capture shows the central's `LL_TERMINATE_IND` about 8 s after `CONNECT_IND`,
-retransmitted once 97 ms later, and no peripheral ACK; the board's
-`MAX_CONNECTION_US` then records 12.4–13.5 s, consistent with a missed
-terminate plus the 5 s supervision timeout. A connection-only control run with
-the same image (no GATT writes) also closes with `0x08`, so the GATT path is
-not the cause. Root cause is unverified. After the close the same boot
-re-advertised (`ADV_IND` in the capture 2 s later).
+Fixed-image runs: GATT echo `GATTSTATS (1,0,1,1,0,5,23,0)`, `LINKSTATS` close
+`0x13` (19), `TERMINATED_ACK` 1, `SUPERVISION` 0, 295 events, 0 stop failures,
+park site 0; a connection-only control run also closes `0x13` (298 events).
+The pre-fix capture contains `CONNECT_IND`, the GAP/GATT/NUS discovery, the
+CCCD write `0100`, the Write Request/Response and the notification, then the
+terminate and re-advertising on the same boot.
 
 Limits: one client type, one connection, MTU 23 (no exchange), no reads, no
 security, no macOS run. Raw logs, pcap, counters and the ELF are local-only

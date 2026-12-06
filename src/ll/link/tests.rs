@@ -1691,6 +1691,28 @@ fn a_remote_terminate_drops_a_held_reply_and_closes() {
 }
 
 #[test]
+fn a_remote_terminate_survives_a_late_ack() {
+    let mut h = Harness::new();
+    h.session.pending_acl_reply = Some(AclReply::new(2, &[0x66]).unwrap());
+    // The acknowledge cannot go on air in this event.
+    h.radio.late = true;
+    h.radio
+        .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
+
+    // The first event left its spare window queued; start this event clean.
+    h.radio.windows.clear();
+    h.radio
+        .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+    assert_eq!(h.radio.sent.len(), 1, "the late PDU was retransmitted");
+    assert_eq!(h.radio.sent[0][0] & 3, 1, "empty PDU, not a held reply");
+}
+
+#[test]
 fn establishment_limit_closes_at_the_configured_event_and_counts_once() {
     let mut h = Harness::new();
     h.host.establishment_limit = Some(6);
