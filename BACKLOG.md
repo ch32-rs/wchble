@@ -293,7 +293,7 @@ peripheral connection run below, and a minimal NUS GATT server in
   regression test `a_remote_terminate_survives_a_late_ack`. Fixed image
   `4fee955c…` closes `0x13` with `TERMINATED_ACK` 1 and `SUPERVISION` 0 in a
   GATT run and a connection-only control; 524 default / 488 small-ram tests
-  pass. Still untested: reads, multi-connection, and security.
+  pass. Reads, multi-connection and security were still untested at that point.
 - [x] macOS NUS cross-check with `examples/ch32v208-ble/tools/nus_central.swift`:
   two runs discovered NUS, subscribed, wrote `hello` and received the echo;
   CoreBluetooth requested ATT MTU 185 (`last_att_mtu=185`), and both links
@@ -301,6 +301,15 @@ peripheral connection run below, and a minimal NUS GATT server in
   re-advertised 0.8 s after the terminate. CoreBluetooth did not return the
   GAP service when asked together with NUS, so the device-name read was
   skipped. Evidence in the same local-only directory.
+- [x] ATT Read on the same GATT slice: NUS RX is now Read+Write (no new
+  attribute), and `nus_central.swift` reads RX after the write and checks the
+  bytes before finishing. Image `1416c17a…`, macOS `mac-read`: 1 read,
+  1 write, 1 notification, ATT MTU 185, close `0x13`, `TERMINATED_ACK` 1,
+  `SUPERVISION` 0. An Android regression (`gatt5`) still did 1 write and
+  1 notification at MTU 23 and closed `0x13`. The `AttributeTable<12>`
+  capacity is still too small for a DIS service: an earlier attempt panicked
+  in `push().unwrap()` and was reverted. Evidence in the same local-only
+  directory.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   and PHY updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two

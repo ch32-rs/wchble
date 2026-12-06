@@ -222,11 +222,11 @@ T_IFS.
 
 ## GATT milestone (2026-12-06)
 
-Fixed image SHA256 `4fee955c8c99c4c7560b4e89f5e05ccf0360399dfbd3cb793a0a5aeb6b9fd7ec`
-(167956 bytes of text; the tail rodata spills into non-zero-wait flash and
-`wlink` accepted it). `dev.wchble.probe` on the OnePlus CPH2411 connected,
-discovered GAP (name `ch32v208-gatt`), GATT and NUS, enabled TX notifications,
-wrote `68656c6c6f` to RX and received the same bytes back as a notification.
+Current image SHA256 `1416c17a2d4c922ebd2bfa94379e6e696ac8b68e3f6a4931934365d856909a3c`
+(430848-byte ELF; adds a readable NUS RX on top of the terminate fix below).
+`dev.wchble.probe` on the OnePlus CPH2411 connected, discovered GAP (name
+`ch32v208-gatt`), GATT and NUS, enabled TX notifications, wrote `68656c6c6f`
+to RX and received the same bytes back as a notification.
 
 The first acceptance image `e200ea65…` passed two Android runs but closed with
 `0x08` after the peer's terminate. `LINKSTATS[38]` (last control) was 2, so the
@@ -238,7 +238,7 @@ duplicate and no close was scheduled, so the link waited for supervision.
 traffic while pending, and closes after the ACK is sent. Regression test
 `a_remote_terminate_survives_a_late_ack` fails without the fix.
 
-Fixed-image runs: GATT echo `GATTSTATS (1,0,1,1,0,5,23,0)`, `LINKSTATS` close
+Terminate-fix image runs (`4fee955c…`): GATT echo `GATTSTATS (1,0,1,1,0,5,23,0)`, `LINKSTATS` close
 `0x13` (19), `TERMINATED_ACK` 1, `SUPERVISION` 0, 295 events, 0 stop failures,
 park site 0; a connection-only control run also closes `0x13` (298 events).
 The pre-fix capture contains `CONNECT_IND`, the GAP/GATT/NUS discovery, the
@@ -246,17 +246,26 @@ CCCD write `0100`, the Write Request/Response and the notification, then the
 terminate and re-advertising on the same boot.
 
 macOS cross-check: `tools/nus_central.swift` (`swiftc -O nus_central.swift`)
-connects by name, discovers NUS, subscribes to TX, writes `hello` to RX and
-waits for the echo. Two runs passed; CoreBluetooth requested ATT MTU 185 and
-the board reported `last_att_mtu=185`; both links closed `0x13` with
-`TERMINATED_ACK` 1 and `SUPERVISION` 0, and the board re-advertised 0.8 s
-after the terminate. CoreBluetooth did not return the GAP service when asked
-for it together with NUS, so the device-name read was skipped.
+connects by name, discovers NUS, subscribes to TX, writes `hello` to RX,
+reads RX back, then waits for the echo. Two write/notify runs passed;
+CoreBluetooth requested ATT MTU 185 and the board reported
+`last_att_mtu=185`; both links closed `0x13` with `TERMINATED_ACK` 1 and
+`SUPERVISION` 0, and the board re-advertised 0.8 s after the terminate.
+CoreBluetooth did not return the GAP service when asked for it together with
+NUS, so the device-name read was skipped; reads are exercised through the NUS
+RX characteristic instead.
 
-Limits: one connection, MTU 185 on macOS / 23 on Android, no read
-characteristic (the GAP name read was skipped), no security. Raw logs, pcap,
-counters and the ELF are local-only under
-`local-docs/results/ch32v208-gatt-20261206/`.
+Read image `1416c17a…`: NUS RX is Read+Write (no new attribute), so
+`AttributeTable` stays at 12 entries. The `mac-read` run did 1 read, 1 write,
+1 notification and 1 subscription at MTU 185; an Android regression (`gatt5`)
+still did 1 write and 1 notification at MTU 23. Both closed `0x13` with
+`TERMINATED_ACK` 1 and `SUPERVISION` 0. A DIS service does not fit this
+table: adding it panicked in Trouble's `attributes.push(...).unwrap()`, and
+that attempt was reverted.
+
+Limits: one connection, MTU 185 on macOS / 23 on Android, no security, and no
+service beyond GAP/GATT/NUS. Raw logs, pcap, counters and the ELF are
+local-only under `local-docs/results/ch32v208-gatt-20261206/`.
 
 ## Build / flash
 
