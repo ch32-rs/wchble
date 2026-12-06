@@ -793,8 +793,10 @@ impl<E: AesEngine> Session<E> {
 ///
 /// # Safety
 ///
-/// `rx` must stay valid and unmodified until `stop` confirms idle or the
-/// device resets; the `LinkRadio` implementation's `stop` must be truthful.
+/// `rx` must stay valid, unmodified and exclusively owned until `stop`
+/// confirms idle or the device resets: the CPU must not read or write it
+/// while the window may be active. The radio must not be moved, reused or
+/// dropped in the meantime, and its `stop` must be truthful.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
@@ -924,7 +926,9 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 /// # Safety
 ///
 /// `frame` must stay valid and unmodified until `stop` confirms idle or the
-/// device resets; the `LinkRadio` implementation's `stop` must be truthful.
+/// device resets. The radio must not be moved, reused or dropped in the
+/// meantime (an internal TX bounce may be the DMA source), and its `stop`
+/// must be truthful.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"

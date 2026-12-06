@@ -1959,10 +1959,12 @@ fn cp_receive_scan(
         return None;
     }
     let window = until.wrapping_sub(now).saturating_mul(2);
-    // SAFETY: `rx` is a static DMA buffer and every path below stops the
-    // engine before returning, so no window outlives this call.
+    // SAFETY: `rx` is a static DMA buffer; every path returns only after
+    // `stop` confirms idle or parks, so no window outlives this call.
     if unsafe { radio.rx_basic(clock, &mut rx.0, window) }.is_err() {
-        let _ = radio.stop(clock);
+        if !radio.stop(clock) {
+            park();
+        }
         return None;
     }
     let mut capture = None;
@@ -1970,7 +1972,9 @@ fn cp_receive_scan(
         let status = radio.rx_state();
         let now = clock.now_us();
         if reached(now, expires) {
-            let _ = radio.stop(clock);
+            if !radio.stop(clock) {
+                park();
+            }
             return None;
         }
         if status.done {
@@ -1985,7 +1989,9 @@ fn cp_receive_scan(
             None => reached(now, until),
         };
         if expired {
-            let _ = radio.stop(clock);
+            if !radio.stop(clock) {
+                park();
+            }
             return None;
         }
     };
@@ -2082,7 +2088,10 @@ fn cp_receive_scan(
             }
         }
     }
-    let _ = radio.stop(clock);
+    // The packet was read only after `done`; no further use without idle.
+    if !radio.stop(clock) {
+        park();
+    }
     if let (Some(init), Some(address)) = (initiator, late_resolve) {
         // Outside the RX window: one AES block per peer IRK is far more than
         // the 150 us T_IFS budget allows.

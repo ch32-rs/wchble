@@ -385,7 +385,7 @@ mod probe {
                     }
                 }
             }
-            radio.shut();
+            stop_or_park(radio, clock);
         }
     }
 }
@@ -415,6 +415,9 @@ mod blind {
     #[no_mangle]
     #[used]
     pub static mut BLIND_LOGN: u32 = 0;
+    /// Fixed TX storage: the DMA may still read it after a failed stop.
+    #[link_section = ".dma_buffer"]
+    static BLIND_FRAME: DmaCell<2> = DmaCell::new();
 
     /// One Empty PDU at `anchor + 278` (150 us T_IFS after an 8-byte PDU),
     /// then listen on the same channel to see the Central's reaction.
@@ -436,10 +439,12 @@ mod blind {
         radio.set_aa_crc(params.access_addr, params.crc_init);
         let _ = radio.set_channel(channel);
         // LLID=1 empty, NESN=1 (ack the Central's SN=0 first PDU).
-        let frame = [0x05u8, 0x00];
-        let result = unsafe { radio.tx_basic(clock, &frame, 0, Some(anchor.wrapping_add(278))) };
+        // SAFETY: single-threaded use of fixed DMA storage.
+        let frame = unsafe { &mut *BLIND_FRAME.0.get() };
+        frame.0 = [0x05, 0x00];
+        let result = unsafe { radio.tx_basic(clock, &frame.0, 0, Some(anchor.wrapping_add(278))) };
         unsafe { BLIND_TX_RESULT = u32::from(result.is_ok()) };
-        radio.shut();
+        stop_or_park(radio, clock);
         let stop = end.wrapping_add(300_000);
         while !reached(clock.now_us(), stop) {
             let until = clock.now_us().wrapping_add(20_000);
@@ -461,7 +466,7 @@ mod blind {
                     }
                 },
                 RxResult::Stopped => park(),
-                _ => radio.shut(),
+                _ => stop_or_park(radio, clock),
             }
         }
     }
@@ -523,7 +528,7 @@ mod deaf {
                     }
                 }
                 RxResult::Stopped => park(),
-                _ => radio.shut(),
+                _ => stop_or_park(radio, clock),
             }
         }
     }
@@ -558,6 +563,13 @@ fn inc(i: usize) {
 fn park() -> ! {
     loop {
         core::hint::spin_loop();
+    }
+}
+/// Stop the engine and park unless idle is confirmed; callers must not reuse DMA.
+fn stop_or_park(radio: &mut Ch573Radio, clock: &Clock) {
+    if !radio.stop(clock) {
+        put(STAGE, STAGE_STOP_FAIL);
+        park();
     }
 }
 fn reached(now: u32, deadline: u32) -> bool {
@@ -1064,6 +1076,11 @@ fn run_connection(
     }
 }
 
+/// Fixed TX storage: the DMA may still read it after a failed stop.
+#[cfg(feature = "tx-sweep")]
+#[link_section = ".dma_buffer"]
+static TXS_FRAME: DmaCell<8> = DmaCell::new();
+
 /// Cross-chip control: transmit the six-AA sweep so the CH585 receiver can
 /// replay the comparison with this board's TX path.
 #[cfg(feature = "tx-sweep")]
@@ -1074,15 +1091,20 @@ fn run_tx_sweep(radio: &mut Ch573Radio, clock: &Clock, run_start: u32, run_end: 
     while !reached(clock.now_us(), run_end) {
         radio.set_aa_crc(TXS_AAS[k].0, TXS_AAS[k].1);
         // Payload byte 2 carries the TX slot for the receiver's tag mask.
-        let frame = [0x07u8, 0x06, 0xa0 | k as u8, 0x09, 0x00, 0x00, 0x00, 0x00];
+        // SAFETY: single-threaded use of fixed DMA storage; rewritten only
+        // after the previous stop confirmed idle.
+        let frame = unsafe { &mut *TXS_FRAME.0.get() };
+        frame.0 = [0x07, 0x06, 0xa0 | k as u8, 0x09, 0x00, 0x00, 0x00, 0x00];
         let start = Some(clock.now_us().wrapping_add(500));
-        let ok = unsafe { radio.tx_basic(clock, &frame, 0, start) }.is_ok();
+        let ok = unsafe { radio.tx_basic(clock, &frame.0, 0, start) }.is_ok();
         unsafe {
             TXS_SENT[k] += 1;
             if !ok {
                 TXS_ERR[k] += 1;
             }
         }
+        // The frame and TX DMA stay live until idle is confirmed.
+        stop_or_park(radio, clock);
         k = (k + 1) % TXS_AAS.len();
         clock.delay_us(5_000);
     }
@@ -1172,7 +1194,7 @@ fn run_data_gate(
                 }
             }
             RxResult::Stopped => park(),
-            _ => radio.shut(),
+            _ => stop_or_park(radio, clock),
         }
         k = (k + 1) % GATE_AAS.len();
     }
@@ -1234,7 +1256,7 @@ fn run_aa_oracle(
                 }
             }
             RxResult::Stopped => park(),
-            _ => radio.shut(),
+            _ => stop_or_park(radio, clock),
         }
         k = (k + 1) % ORACLE_AAS.len();
     }
@@ -1262,7 +1284,7 @@ fn run_peer_spy(
         radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
         let _ = radio.set_channel(38);
         if unsafe { radio.rx_basic(clock, &mut adv_rx.0, 20_000) }.is_err() {
-            radio.shut();
+            stop_or_park(radio, clock);
             continue;
         }
         if let Some(end) = previous_target_end.take() {
@@ -1280,7 +1302,7 @@ fn run_peer_spy(
                 RxPoll::Armed => {}
             }
         };
-        radio.shut();
+        stop_or_park(radio, clock);
         if len > 0 {
             unsafe {
                 SPY_DEBUG[0] += 1;
@@ -1330,12 +1352,17 @@ fn run_peer_spy(
                 &mut arms,
             )
         };
-        let (result, len, end, crc) = match outcome {
-            RxResult::Packet(packet) => {
-                (1, packet.len as u32, packet.end, u32::from(packet.crc_ok))
-            }
-            RxResult::Missed => (2, 0, 0, 0),
-            RxResult::Stopped => (3, 0, 0, 0),
+        let (result, len, end, crc, first) = match outcome {
+            RxResult::Packet(packet) => (
+                1,
+                packet.len as u32,
+                packet.end,
+                u32::from(packet.crc_ok),
+                u32::from(data_rx.0[0]),
+            ),
+            // No done bit: do not read the DMA buffer before stop is confirmed.
+            RxResult::Missed => (2, 0, 0, 0, 0),
+            RxResult::Stopped => (3, 0, 0, 0, 0),
         };
         unsafe {
             SPY_RESULT = [
@@ -1347,7 +1374,7 @@ fn run_peer_spy(
                 arms[1],
                 result,
                 len,
-                u32::from(data_rx.0[0]),
+                first,
                 crc,
                 link_capture_reloads().wrapping_sub(before),
                 end,
@@ -1404,7 +1431,7 @@ fn run_capture_gate(
                     }
                 }
                 RxResult::Stopped => park(),
-                _ => radio.shut(),
+                _ => stop_or_park(radio, clock),
             }
             continue;
         }
@@ -1453,7 +1480,7 @@ fn run_capture_gate(
             }
             RxResult::Stopped => park(),
             _ => {
-                radio.shut();
+                stop_or_park(radio, clock);
                 clock.delay_us(1_000);
             }
         }
@@ -1586,7 +1613,7 @@ fn main() -> ! {
             channel_index = (channel_index + 1) % CHANNELS.len();
             if radio.set_channel(ch).is_err() {
                 inc(ADV_TX_ERR);
-                radio.shut();
+                stop_or_park(&mut radio, &clock);
                 clock.delay_us(STOP_DELAY_US);
                 break 'adv;
             }
@@ -1603,7 +1630,7 @@ fn main() -> ! {
             .is_err()
             {
                 inc(ADV_TX_ERR);
-                radio.shut();
+                stop_or_park(&mut radio, &clock);
                 clock.delay_us(STOP_DELAY_US);
                 break 'adv;
             }
@@ -1638,7 +1665,7 @@ fn main() -> ! {
                 }
             }
             // The polling path consumes the frame; stop before touching DMA again.
-            radio.shut();
+            stop_or_park(&mut radio, &clock);
             // No settle delay here: it would eat the first-event window when
             // the Central picks a small WinOffset. Non-connect paths delay
             // just before returning to advertising.
@@ -1679,7 +1706,7 @@ fn main() -> ! {
                         Err(_) => SCAN_DIAG[4] += 1,
                     }
                 }
-                radio.shut();
+                stop_or_park(&mut radio, &clock);
                 clock.delay_us(STOP_DELAY_US);
                 break 'adv;
             }

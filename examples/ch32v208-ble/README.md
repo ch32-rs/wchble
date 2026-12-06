@@ -177,15 +177,20 @@ T_IFS.
 - The shared DMA entries are now `unsafe fn` with explicit storage,
   radio-lifetime and truthful-`stop` obligations: `link::{receive, transmit,
   connection_event, step}`, `central::{step, connection_event}` and
-  `CpLink::step`. Every in-tree caller was audited.
+  `CpLink::step`. Every shared-engine caller was audited.
 - The central TX-error and terminate-ACK paths now return `EventEnd::Stopped`
   when `stop` fails, instead of reporting a close while the DMA may still run.
-- The CH573 example keeps its TX frames in static cells and parks on
-  `StopTimeout`, like this one.
-- Rebuilt image `6a9ce15c…`: `cargo test --features ch32v208,controller --lib`
+- Direct-DMA paths in the touched CH573/CH585 examples now use a bounded
+  `stop` and park if idle cannot be confirmed: the CH573 advertising loop,
+  peer-spy preamble, blind-tx and tx-sweep, plus the CH585 CP background scan.
+  The blind-tx/tx-sweep frames use `.dma_buffer` static cells so the DMA source
+  outlives an unconfirmed stop. Older diagnostic examples that call
+  `tx_basic`/`rx_basic` directly were not re-audited in this change.
+- Final image `4f24b6c2…`: `cargo test --features ch32v208,controller --lib`
   passed 523 tests; host harnesses passed (hid 2, trouble 6, secure 9 with
   features). One macOS CoreBluetooth cycle connected on the first attempt
-  (1008 events, close `0x13` when CoreBluetooth dropped the ATT-idle link).
+  (1009 events served, close `0x13` when CoreBluetooth dropped the ATT-idle
+  link, 0 stop failures).
 
 ### Changes after the second review (2026-12-06)
 

@@ -395,6 +395,11 @@ async fn controller_task(
             };
             if armed.is_err() {
                 stat_add(5);
+                // The failed arm may have left TX/RX DMA active.
+                if !radio.stop(clock) {
+                    stat(31, 0xfffc);
+                    core::future::pending::<()>().await
+                }
                 radio.shut();
                 continue;
             }
@@ -484,7 +489,11 @@ async fn controller_task(
                 }
                 None => stat_add(36),
             }
-            radio.stop(clock);
+            // SCAN_RSP or the listen window may still own the DMA.
+            if !radio.stop(clock) {
+                stat(31, 0xfffc);
+                core::future::pending::<()>().await
+            }
             radio.shut();
             if connected.is_some() {
                 break;

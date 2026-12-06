@@ -292,7 +292,10 @@ peripheral connection run below; none of them is a GATT or product result.
   the TX DMA lifetime to be explicit; the ADV/SCAN_RSP/connection buffers are
   now `static` cells and `Radio::tx_basic` documents the stop contract. Image
   `00993c3a…` smoke: macOS 10/10 cycles, Android 10 s hold, 20 s soak with 0 TX
-  errors; the full table above remains the `be97be67…` evidence.
+  errors; the full table above remains the `be97be67…` evidence. Final
+  hardening image `4f24b6c2…` passed one macOS connect cycle (1009 events
+  served, close `0x13`, 0 stop failures); the earlier `6a9ce15c…` run covered
+  the pre-fix code.
 - [ ] Library-wide (not V208-specific): `link::{transmit, receive,
   connection_event, step}`, `central::{step, connection_event}` and
   `CpLink::step` are now `unsafe fn`; each `# Safety` section states that the
@@ -300,8 +303,19 @@ peripheral connection run below; none of them is a GATT or product result.
   idle or the device resets, that the radio must not be moved or reused, and
   that the implementation's `stop` must be truthful. The central TX-error and
   terminate paths now propagate `EventEnd::Stopped` instead of dropping the
-  stop result. Callers audited: V208, CH573 peripheral/trouble-adv, CH585
-  peripheral/HID/trouble-gatt (including the CP table), host test harnesses.
+  stop result. Shared-engine callers audited: V208, CH573 peripheral/
+  trouble-adv, CH585 peripheral/HID/trouble-gatt (including the CP table),
+  host test harnesses. A merge review then closed the direct-DMA paths in the
+  CH573 P4 diagnostic example: every `radio.shut()` there is now a bounded
+  `stop` that parks on an unconfirmed idle, covering the advertising loop,
+  the peer-spy preamble, blind-tx, and tx-sweep; the CH585 CP background scan
+  and CH573 trouble-adv advertising do the same. The blind-tx and tx-sweep
+  frames now live in `.dma_buffer` static cells so a direct-DMA source
+  outlives an unconfirmed stop; each single-feature release image placed its
+  frame at 0x2000_7800. The CH573 post-`stop` T_IFS/SCAN_RSP
+  timing is not yet measured on hardware. Direct
+  `tx_basic`/`rx_basic` callers added before this hardening (other diagnostic
+  examples) were not re-audited here.
   Long-term open item: a driver-owned fixed DMA workspace (copy in/out, poison
   on a failed stop) would remove the caller obligation; evaluate RAM, copy and
   T_IFS cost per chip before adopting it.
