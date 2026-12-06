@@ -310,8 +310,19 @@ peripheral connection run below, and a minimal NUS GATT server in
   capacity is still too small for a DIS service: an earlier attempt panicked
   in `push().unwrap()` and was reverted. Evidence in the same local-only
   directory.
+- [ ] LE Data Length Extension and 2M are not usable yet (tried 2026-12-06).
+  The LL procedures complete (`DataLengthUpdated`, `PhyUpdated`), but 56-64
+  byte ATT responses miss the 150 µs T-IFS window: `TX_LATE` 38-39, `TX_OK`
+  14, `TX_PRE_LATENCY` near 120 µs (max 486 µs), then supervision `0x08`.
+  The failure threshold moves with code size, so it is a timing-margin
+  problem, not a length limit; a pre-staged LL payload or a RAM data path is
+  needed. 2M passed one short macOS 5-byte run but Android failed three
+  connections with supervision, and the capture shows the central repeating
+  `LL_PHY_UPDATE_IND` at 2M (peripheral ACK not received). Code was reverted
+  to the verified read image `1416c17a…`. Evidence in the same local-only
+  directory; see pitfalls #34/#35.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
-  and PHY updates, CSA #2, encryption, the 30-minute budget run, and links
+  updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two
   shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
   `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped

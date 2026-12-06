@@ -246,8 +246,8 @@ CCCD write `0100`, the Write Request/Response and the notification, then the
 terminate and re-advertising on the same boot.
 
 macOS cross-check: `tools/nus_central.swift` (`swiftc -O nus_central.swift`)
-connects by name, discovers NUS, subscribes to TX, writes `hello` to RX,
-reads RX back, then waits for the echo. Two write/notify runs passed;
+connects by name, discovers NUS, subscribes to TX, writes a 5-byte payload
+(`--length 1...64`), reads RX back, then waits for the echo. Two write/notify runs passed;
 CoreBluetooth requested ATT MTU 185 and the board reported
 `last_att_mtu=185`; both links closed `0x13` with `TERMINATED_ACK` 1 and
 `SUPERVISION` 0, and the board re-advertised 0.8 s after the terminate.
@@ -264,7 +264,9 @@ table: adding it panicked in Trouble's `attributes.push(...).unwrap()`, and
 that attempt was reverted.
 
 Limits: one connection, MTU 185 on macOS / 23 on Android, no security, and no
-service beyond GAP/GATT/NUS. Raw logs, pcap, counters and the ELF are
+service beyond GAP/GATT/NUS. LE 2M and Data
+Length Extension are not enabled: a 2026-12-06 trial completed the LL
+procedures but did not pass reliability (see `BACKLOG.md`). Raw logs, pcap, counters and the ELF are
 local-only under `local-docs/results/ch32v208-gatt-20261206/`.
 
 ## Build / flash
