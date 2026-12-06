@@ -17,7 +17,9 @@ use ch32_hal::rcc::{
 use ch32_hal::time::Hertz;
 use ch32_hal::try_println as println;
 use embassy_executor::Spawner;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Instant, Timer};
+use heapless::Vec;
 use qingke_rt as _;
 use static_cell::StaticCell;
 use trouble_host::advertise::{Advertisement, AdvertisementParameters};
@@ -40,6 +42,12 @@ const OSC_HSE_CAL_CTRL: *mut u32 = 0x4002_202C as *mut u32;
 
 const ADV_AA: u32 = 0x8e89_bed6;
 const ADV_CRC_INIT: u32 = 0x55_5555;
+
+/// Nordic UART Service: the Android probe writes RX and subscribes to TX.
+const NUS_SERVICE_UUID: Uuid =
+    Uuid::new_long(0x6e400001_b5a3_f393_e0a9_e50e24dcca9eu128.to_le_bytes());
+const NUS_RX_UUID: Uuid = Uuid::new_long(0x6e400002_b5a3_f393_e0a9_e50e24dcca9eu128.to_le_bytes());
+const NUS_TX_UUID: Uuid = Uuid::new_long(0x6e400003_b5a3_f393_e0a9_e50e24dcca9eu128.to_le_bytes());
 
 /// Static random address C1:FF:EE:00:00:42 (last octet bits 7..6 = 11).
 const RAND_ADDR: [u8; 6] = [0x42, 0x00, 0x00, 0xEE, 0xFF, 0xC1];
@@ -78,6 +86,19 @@ static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 #[used]
 static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
+
+/// GATT counters; the slot map is in README.md.
+#[no_mangle]
+#[used]
+pub static GATTSTATS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+fn gatt_inc(slot: usize) {
+    GATTSTATS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+fn gatt_set(slot: usize, value: u32) {
+    GATTSTATS[slot].store(value, Ordering::Relaxed);
+}
 
 fn stat(slot: usize, value: u32) {
     V208STATS[slot].store(value, Ordering::Relaxed);
@@ -638,6 +659,34 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
     params.interval_max = Duration::from_millis(100);
     params.own_addr_kind = Some(AddrKind::RANDOM);
 
+    // Minimal GATT database: GAP, GATT and a Nordic UART write/notify pipe.
+    let mut rx_storage = [0u8; 64];
+    let mut tx_storage = [0u8; 64];
+    let mut table: AttributeTable<'_, NoopRawMutex, 12> = AttributeTable::new();
+    let mut gap = table.add_service(Service::new(0x1800u16));
+    gap.add_characteristic_ro(0x2a00u16, b"ch32v208-gatt");
+    gap.build();
+    table.add_service(Service::new(0x1801u16)).build();
+    let mut nus = table.add_service(Service::new(NUS_SERVICE_UUID));
+    let rx: Characteristic<Vec<u8, 64>> = nus
+        .add_characteristic(
+            NUS_RX_UUID,
+            &[CharacteristicProp::Write],
+            Vec::new(),
+            &mut rx_storage,
+        )
+        .build();
+    let tx: Characteristic<Vec<u8, 64>> = nus
+        .add_characteristic(
+            NUS_TX_UUID,
+            &[CharacteristicProp::Notify],
+            Vec::new(),
+            &mut tx_storage,
+        )
+        .build();
+    nus.build();
+    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 12, 1>::new(table);
+
     loop {
         match peripheral
             .advertise(
@@ -654,11 +703,58 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                 match advertiser.accept().await {
                     Ok(connection) => {
                         stat(16, 3);
-                        // Keep the Host's client state alive until the link
-                        // ends, then release the slot and advertise again.
-                        while connection.is_connected() {
-                            Timer::after(Duration::from_millis(200)).await;
+                        gatt_inc(0);
+                        let connection = match connection.with_attribute_server(&server) {
+                            Ok(connection) => connection,
+                            Err(_) => {
+                                stat(16, 5);
+                                continue;
+                            }
+                        };
+                        loop {
+                            match connection.next().await {
+                                GattConnectionEvent::Disconnected { .. } => {
+                                    stat(16, 2);
+                                    break;
+                                }
+                                GattConnectionEvent::Gatt { event } => {
+                                    let write = matches!(&event, GattEvent::Write(event) if event.handle() == rx.handle);
+                                    match event.accept() {
+                                        Ok(reply) => reply.send().await,
+                                        Err(_) => {
+                                            stat(16, 5);
+                                            break;
+                                        }
+                                    }
+                                    gatt_set(6, u32::from(connection.raw().att_mtu()));
+                                    if write {
+                                        let bytes = match connection.get(&rx) {
+                                            Ok(bytes) => bytes,
+                                            Err(_) => {
+                                                stat(16, 5);
+                                                break;
+                                            }
+                                        };
+                                        gatt_inc(2);
+                                        gatt_set(5, bytes.len() as u32);
+                                        if tx.should_notify(&connection) {
+                                            if tx.notify(&connection, &bytes, false).await.is_ok() {
+                                                gatt_inc(3);
+                                            } else {
+                                                gatt_inc(7);
+                                            }
+                                        } else {
+                                            gatt_inc(4);
+                                        }
+                                    }
+                                }
+                                GattConnectionEvent::RequestConnectionParams(request) => {
+                                    let _ = request.reject(&stack).await;
+                                }
+                                _ => {}
+                            }
                         }
+                        // Release the Host's client slot before re-advertising.
                         drop(connection);
                     }
                     Err(_) => stat(16, 4),

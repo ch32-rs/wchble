@@ -251,8 +251,9 @@ is a compile check, not a board or Host result.
 `rx_state`, `note_capture`, `stop`) for the shared connection-event loop in
 `src/ll/link.rs`, and `examples/ch32v208-ble` drives that engine as a
 connectable scannable advertiser. The verified V208 slices are
-`ch32v208-rf-smoke` (RF), `ch32v208-trouble-adv` (Host-driven ADV_IND) and the
-peripheral connection run below; none of them is a GATT or product result.
+`ch32v208-rf-smoke` (RF), `ch32v208-trouble-adv` (Host-driven ADV_IND), the
+peripheral connection run below, and a minimal NUS GATT server in
+`ch32v208-ble` (2026-12-06); none of them is a product result.
 
 - [x] Drive the shared link engine from `examples/ch32v208-ble` (advertising,
   CONNECT_IND, connection events) and verify RX/TX, turnaround and
@@ -272,9 +273,25 @@ peripheral connection run below; none of them is a GATT or product result.
 - [x] Record image hash, commands, probe, peer, failures and raw captures for
   the first V208 connection run; kept separate from CH573 P4/P5 and the CH585
   milestones (same local-only directory).
+- [x] Minimal GATT server in `examples/ch32v208-ble`: GAP/GATT/NUS, a write to
+  NUS RX echoed as a TX notification, and the Host per-connection loop.
+  2026-12-06, branch `ch32v208-gatt-bringup` (base `c627640`), image
+  `e200ea65…e8fb`: two Android `dev.wchble.probe` runs discovered
+  GAP/GATT/NUS, enabled notifications, wrote `68656c6c6f` and received the
+  echo; board `GATTSTATS (1,0,1,1,0,5,23,0)`, MTU 23, 0 stop failures, and
+  re-advertising after the link ended. The nRF capture contains `CONNECT_IND`,
+  the service discovery, CCCD write `0100`, Write Request/Response and the
+  notification. Raw logs, pcap, counters and the ELF are local-only under
+  `local-docs/results/ch32v208-gatt-20261206/`. The code is not committed.
+- [ ] Open from the GATT run: the app reports a clean disconnect (status 0),
+  but the board closes with `0x08` (supervision) and no terminate ACK; the
+  capture shows two central `LL_TERMINATE_IND` frames 97 ms apart. A
+  connection-only control run also closes `0x08`, so the GATT path is not the
+  cause. Root cause unverified. Also untested: MAC client, ATT MTU exchange,
+  reads, multi-connection, and security.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
-  and PHY updates, CSA #2, encryption, the 30-minute budget run, links longer
-  than 30 s, and a GATT service. The budget terminate path passed with two
+  and PHY updates, CSA #2, encryption, the 30-minute budget run, and links
+  longer than 30 s. The budget terminate path passed with two
   shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
   `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped
   30-minute duration is blocked by the test peers, not the board: both Android
@@ -283,8 +300,9 @@ peripheral connection run below; none of them is a GATT or product result.
   passed ten Android and ten macOS cycles (10/10 each, one board run each);
   the park path passed a fault-injected stop (diagnostic image `7b0952…`). Not
   exercised: the local close at the cap and a real stop failure.
-  Without an ATT/GATT server a client that discovers services waits for its
-  own timeout (30 s on Android and macOS). The peer-miss in
+  Before the GATT slice above, a client that discovered services waited for
+  its own timeout (30 s on Android and macOS) because no ATT server existed.
+  The peer-miss in
   `local-docs/pitfalls.md` #24 appeared again: Android once, and three
   consecutive macOS attempts that never reported the advertiser; one of those
   captures shows the board advertising throughout. It did not reproduce in 25

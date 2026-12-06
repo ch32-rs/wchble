@@ -5,8 +5,9 @@ the same init chain as [`ch32v208-trouble-adv`](../ch32v208-trouble-adv/README.m
 and drives the shared link engine (`src/ll/link.rs`) through the `LinkRadio`
 backend of `Ch32v208Radio`.
 
-There are no GATT services, no security and no central role; one connection at
-a time. The verified legacy-ADV slice remains `ch32v208-trouble-adv`.
+A minimal GATT server exposes the Nordic UART Service (write → notify echo);
+there is no security and no central role, one connection at a time. The
+verified legacy-ADV slice remains `ch32v208-trouble-adv`.
 
 ## What it does
 
@@ -15,6 +16,9 @@ a time. The verified legacy-ADV slice remains `ch32v208-trouble-adv`.
 3. `Ch32v208Radio::new` + `init`, 1M PHY
 4. `SoftRunner` + Trouble Host with static random address `c1:ff:ee:00:00:42`
 5. Three joined tasks: controller pump, Host runner, advertiser
+6. On accept, `with_attribute_server` runs the Host's per-connection GATT loop:
+   GAP (`ch32v208-gatt`), GATT and NUS services; a write to NUS RX
+   (`6e400002…`) is echoed as a notification on NUS TX (`6e400003…`)
 
 Each advertising event sends `ADV_IND` on 37/38/39 and then opens a 600 µs
 listen window for `SCAN_REQ` / `CONNECT_IND`. `SCAN_RSP` goes out one T_IFS
@@ -33,8 +37,8 @@ SDI markers: `wchble ch32v208 ble framework`, `chip CH32V208WBU6`,
 
 ## Board counters
 
-`V208STATS`, `LINKSTATS` and `SCAN_RSP_TX` are `#[no_mangle]` statics. Get
-their addresses with `llvm-nm` on the ELF, then read them with
+`V208STATS`, `LINKSTATS`, `GATTSTATS` and `SCAN_RSP_TX` are `#[no_mangle]`
+statics. Get their addresses with `llvm-nm` on the ELF, then read them with
 `wlink -d <probe> dump <addr> <len>`.
 
 `V208STATS`:
@@ -68,6 +72,18 @@ their addresses with `llvm-nm` on the ELF, then read them with
 | 16 | connection events | 37 | close reason |
 | 17 / 18 | RX PDUs / TX ok | 41 | accepted PDUs |
 | 19 / 20 | TX late / TX error | 56 / 57 | TX pre / post latency, µs |
+
+`GATTSTATS`:
+
+| Slot | Meaning |
+| --- | --- |
+| 0 | connections accepted by the GATT loop |
+| 1 | reads (not counted yet) |
+| 2 / 3 | NUS RX writes / TX notifications sent |
+| 4 | writes while TX was not subscribed |
+| 5 | last write length |
+| 6 | last ATT MTU (23 = no exchange) |
+| 7 | notification errors |
 
 Reading counters halts the core and breaks the radio until the next reset, so
 the order is: reset → run → one dump at the end → reset. Do not leave SDI
@@ -204,14 +220,36 @@ T_IFS.
 - Slot 60 is left untouched when the listen window was never armed instead of
   recording a wrapped "0 − tx_end" value.
 
-## Known behavior with a GATT client
+## GATT milestone (2026-12-06)
 
-The example has no ATT/GATT server: it registers no services and does not run
-the Host's per-connection loop, so ATT requests go unanswered. A client that
-discovers services stays connected until its own timeout while the link keeps
-running events. On 2026-12-05 an Android client connected in 0.6 s, got no
-service-discovery result, and disconnected after 30 s with status 22; the
-board served 621 events in that window.
+Image SHA256 `e200ea65d082ff1f608640cfdf9f58933d3dd1f3a20a1a4612eb045fa439e8fb`
+(168008 bytes of text; the tail rodata spills into non-zero-wait flash and
+`wlink` accepted it). `dev.wchble.probe` on the OnePlus CPH2411 connected,
+discovered GAP (name `ch32v208-gatt`), GATT and NUS, enabled TX notifications,
+wrote `68656c6c6f` to RX and received the same bytes back as a notification.
+
+Two consecutive Android runs passed (scan match 91–147 ms, services status 0,
+characteristic properties `rx=8` write and `tx=16` notify, CCCD and write
+status 0, summary 1 write / 1 notification, app disconnect status 0). Board
+counters after the second run: `GATTSTATS (1,0,1,1,0,5,23,0)`, `LINKSTATS`
+close reason 8, 362 events, 0 stop failures, `V208STATS` park site 0. The
+nRF capture contains `CONNECT_IND`, the GAP/GATT/NUS discovery, the CCCD write
+`0100`, the `hello` Write Request/Response and the peripheral's
+Handle Value Notification.
+
+Open anomaly: the app reports a clean disconnect (status 0), while the board
+records close reason `0x08` (supervision timeout) and no terminate ACK. The
+capture shows the central's `LL_TERMINATE_IND` about 8 s after `CONNECT_IND`,
+retransmitted once 97 ms later, and no peripheral ACK; the board's
+`MAX_CONNECTION_US` then records 12.4–13.5 s, consistent with a missed
+terminate plus the 5 s supervision timeout. A connection-only control run with
+the same image (no GATT writes) also closes with `0x08`, so the GATT path is
+not the cause. Root cause is unverified. After the close the same boot
+re-advertised (`ADV_IND` in the capture 2 s later).
+
+Limits: one client type, one connection, MTU 23 (no exchange), no reads, no
+security, no macOS run. Raw logs, pcap, counters and the ELF are local-only
+under `local-docs/results/ch32v208-gatt-20261206/`.
 
 ## Build / flash
 
