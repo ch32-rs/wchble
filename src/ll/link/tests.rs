@@ -621,27 +621,33 @@ impl Harness {
     }
 
     fn event(&mut self, finish: u32) -> EventEnd {
-        connection_event(
-            &mut self.radio,
-            &self.clock,
-            &mut self.rx,
-            &mut self.tx,
-            &mut self.session,
-            &mut self.host,
-            finish,
-        )
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            connection_event(
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                &mut self.session,
+                &mut self.host,
+                finish,
+            )
+        }
     }
 
     fn step(&mut self, finish: u32) -> Control {
-        step(
-            &mut self.session,
-            &mut self.host,
-            &mut self.radio,
-            &self.clock,
-            &mut self.rx,
-            &mut self.tx,
-            finish,
-        )
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            step(
+                &mut self.session,
+                &mut self.host,
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                finish,
+            )
+        }
     }
 }
 
@@ -1033,23 +1039,9 @@ fn microsecond_clock_wrap_keeps_the_close_ordered() {
     let mut rx = DmaBuf::zeroed();
     let mut tx = DmaBuf::zeroed();
     radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
-    let end = connection_event(
-        &mut radio,
-        &clock,
-        &mut rx,
-        &mut tx,
-        &mut session,
-        &mut host,
-        FINISH,
-    );
-    assert_eq!(end, EventEnd::Continue);
-    assert_eq!(host.connections, 1);
-
-    // Wrap past FINISH into a supervision timeout.
-    let mut reason = None;
-    for _ in 0..200 {
-        radio.push(FakeRadio::missed());
-        if let EventEnd::Close(r) = connection_event(
+    // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+    let end = unsafe {
+        connection_event(
             &mut radio,
             &clock,
             &mut rx,
@@ -1057,7 +1049,27 @@ fn microsecond_clock_wrap_keeps_the_close_ordered() {
             &mut session,
             &mut host,
             FINISH,
-        ) {
+        )
+    };
+    assert_eq!(end, EventEnd::Continue);
+    assert_eq!(host.connections, 1);
+
+    // Wrap past FINISH into a supervision timeout.
+    let mut reason = None;
+    for _ in 0..200 {
+        radio.push(FakeRadio::missed());
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        if let EventEnd::Close(r) = unsafe {
+            connection_event(
+                &mut radio,
+                &clock,
+                &mut rx,
+                &mut tx,
+                &mut session,
+                &mut host,
+                FINISH,
+            )
+        } {
             reason = Some(r);
             break;
         }
@@ -1092,16 +1104,19 @@ fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
         let mut h = Harness::new();
         h.radio.push(FakeRadio::bad_frame(std::vec![0x21, air_len]));
         let mut arm = [0; 2];
-        let result = receive(
-            &mut h.radio,
-            &h.clock,
-            &mut h.host,
-            &mut h.rx,
-            CONNECT_END + 10_000,
-            FINISH,
-            64,
-            &mut arm,
-        );
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        let result = unsafe {
+            receive(
+                &mut h.radio,
+                &h.clock,
+                &mut h.host,
+                &mut h.rx,
+                CONNECT_END + 10_000,
+                FINISH,
+                64,
+                &mut arm,
+            )
+        };
         match result {
             RxResult::Packet(packet) => {
                 assert_eq!(packet.len, 2, "only the header is accessible");
@@ -1980,15 +1995,18 @@ fn table_mode_advance_applies_the_phy_on_the_instant_event() {
     h.radio.push(FakeRadio::missed());
     let mut control = Control::Continue;
     for _ in 0..5 {
-        control = step(
-            &mut link.session,
-            &mut h.host,
-            &mut h.radio,
-            &h.clock,
-            &mut h.rx,
-            &mut h.tx,
-            FINISH,
-        );
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        control = unsafe {
+            step(
+                &mut link.session,
+                &mut h.host,
+                &mut h.radio,
+                &h.clock,
+                &mut h.rx,
+                &mut h.tx,
+                FINISH,
+            )
+        };
         if !h.host.phy_events.is_empty() {
             break;
         }
@@ -2103,27 +2121,33 @@ impl CentralHarness {
     }
 
     fn event(&mut self) -> EventEnd {
-        central::connection_event(
-            &mut self.radio,
-            &self.clock,
-            &mut self.rx,
-            &mut self.tx,
-            &mut self.link,
-            &mut self.host,
-            FINISH,
-        )
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            central::connection_event(
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                &mut self.link,
+                &mut self.host,
+                FINISH,
+            )
+        }
     }
 
     fn step(&mut self) -> Control {
-        central::step(
-            &mut self.link,
-            &mut self.host,
-            &mut self.radio,
-            &self.clock,
-            &mut self.rx,
-            &mut self.tx,
-            FINISH,
-        )
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            central::step(
+                &mut self.link,
+                &mut self.host,
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                FINISH,
+            )
+        }
     }
 
     /// The table advances the counter before the next dispatch.

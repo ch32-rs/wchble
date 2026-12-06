@@ -519,15 +519,18 @@ mod tests {
         fn event(&mut self) -> EventEnd {
             let extras = self.extras();
             let mut host = RunnerHost::new(&mut self.soft, extras);
-            link::connection_event(
-                &mut self.radio,
-                &self.clock,
-                &mut self.rx,
-                &mut self.tx,
-                &mut self.session,
-                &mut host,
-                FINISH,
-            )
+            // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+            unsafe {
+                link::connection_event(
+                    &mut self.radio,
+                    &self.clock,
+                    &mut self.rx,
+                    &mut self.tx,
+                    &mut self.session,
+                    &mut host,
+                    FINISH,
+                )
+            }
         }
 
         fn stat(&self, slot: usize) -> u32 {
@@ -609,15 +612,18 @@ mod tests {
         let extras = b.extras();
         let mut host = RunnerHost::new(&mut b.soft, extras);
         assert_eq!(
-            link::step(
-                &mut b.session,
-                &mut host,
-                &mut b.radio,
-                &b.clock,
-                &mut b.rx,
-                &mut b.tx,
-                FINISH
-            ),
+            // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+            unsafe {
+                link::step(
+                    &mut b.session,
+                    &mut host,
+                    &mut b.radio,
+                    &b.clock,
+                    &mut b.rx,
+                    &mut b.tx,
+                    FINISH,
+                )
+            },
             Control::Reset
         );
         drop(host);
@@ -685,7 +691,10 @@ mod tests {
         };
         let mut host = RunnerHost::new(soft, extras);
         assert_eq!(
-            link::connection_event(radio, clock, rx, tx, &mut session, &mut host, FINISH),
+            // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+            unsafe {
+                link::connection_event(radio, clock, rx, tx, &mut session, &mut host, FINISH)
+            },
             EventEnd::Continue
         );
         session
@@ -758,16 +767,19 @@ mod tests {
             closes: closes.clone(),
         };
         let mut host = RunnerHost::new(&mut soft, extras);
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
         assert_eq!(
-            link::connection_event(
-                &mut radio,
-                &clock,
-                &mut rx,
-                &mut tx,
-                &mut session,
-                &mut host,
-                FINISH
-            ),
+            unsafe {
+                link::connection_event(
+                    &mut radio,
+                    &clock,
+                    &mut rx,
+                    &mut tx,
+                    &mut session,
+                    &mut host,
+                    FINISH,
+                )
+            },
             EventEnd::Close(0x1f),
             "bridge Full ends the attempt"
         );

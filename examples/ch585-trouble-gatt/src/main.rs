@@ -1174,16 +1174,19 @@ fn pp_adv_fragment<F: Future>(
                 att_store,
             },
         );
-        wchble::ll::link::receive(
-            radio,
-            clock,
-            &mut host,
-            rx,
-            clock.now_us().wrapping_add(600),
-            finish,
-            700,
-            &mut [0; 2],
-        )
+        // SAFETY: rx is a static cell; Stopped parks without reuse.
+        unsafe {
+            wchble::ll::link::receive(
+                radio,
+                clock,
+                &mut host,
+                rx,
+                clock.now_us().wrapping_add(600),
+                finish,
+                700,
+                &mut [0; 2],
+            )
+        }
     };
     let packet = match packet {
         wchble::ll::link::RxResult::Packet(packet) => packet,
@@ -1395,15 +1398,18 @@ fn pp_loop<F: Future>(
                             att_store,
                         },
                     );
-                    let control = wchble::ll::link::step(
-                        &mut link.session,
-                        &mut host,
-                        radio,
-                        clock,
-                        rx,
-                        tx,
-                        ticket.hard_end_us(),
-                    );
+                    // SAFETY: rx/tx are static cells; StopTimeout parks.
+                    let control = unsafe {
+                        wchble::ll::link::step(
+                            &mut link.session,
+                            &mut host,
+                            radio,
+                            clock,
+                            rx,
+                            tx,
+                            ticket.hard_end_us(),
+                        )
+                    };
                     let served = link.session.take_event_served();
                     (control, served, clock.now_us())
                 };
@@ -1953,10 +1959,12 @@ fn cp_receive_scan(
         return None;
     }
     let window = until.wrapping_sub(now).saturating_mul(2);
-    // SAFETY: `rx` is a static DMA buffer and every path below stops the
-    // engine before returning, so no window outlives this call.
+    // SAFETY: `rx` is a static DMA buffer; every path returns only after
+    // `stop` confirms idle or parks, so no window outlives this call.
     if unsafe { radio.rx_basic(clock, &mut rx.0, window) }.is_err() {
-        let _ = radio.stop(clock);
+        if !radio.stop(clock) {
+            park();
+        }
         return None;
     }
     let mut capture = None;
@@ -1964,7 +1972,9 @@ fn cp_receive_scan(
         let status = radio.rx_state();
         let now = clock.now_us();
         if reached(now, expires) {
-            let _ = radio.stop(clock);
+            if !radio.stop(clock) {
+                park();
+            }
             return None;
         }
         if status.done {
@@ -1979,7 +1989,9 @@ fn cp_receive_scan(
             None => reached(now, until),
         };
         if expired {
-            let _ = radio.stop(clock);
+            if !radio.stop(clock) {
+                park();
+            }
             return None;
         }
     };
@@ -2076,7 +2088,10 @@ fn cp_receive_scan(
             }
         }
     }
-    let _ = radio.stop(clock);
+    // The packet was read only after `done`; no further use without idle.
+    if !radio.stop(clock) {
+        park();
+    }
     if let (Some(init), Some(address)) = (initiator, late_resolve) {
         // Outside the RX window: one AES block per peer IRK is far more than
         // the 150 us T_IFS budget allows.
@@ -2301,7 +2316,10 @@ fn cp_loop<F: Future>(
                             att_store,
                         },
                     );
-                    let control = link.step(&mut host, radio, clock, rx, tx, ticket.hard_end_us());
+                    // SAFETY: rx/tx are static cells; StopTimeout parks.
+                    let control = unsafe {
+                        link.step(&mut host, radio, clock, rx, tx, ticket.hard_end_us())
+                    };
                     let served = link.take_event_served();
                     (control, served, clock.now_us())
                 };
@@ -2864,7 +2882,10 @@ fn main() -> ! {
                     att_store: &mut att_store,
                 },
             );
-            match wchble::ll::link::step(s, &mut host, &mut radio, &clock, rx, data, finish) {
+            // SAFETY: rx/data are static cells; StopTimeout parks without reuse.
+            match unsafe {
+                wchble::ll::link::step(s, &mut host, &mut radio, &clock, rx, data, finish)
+            } {
                 wchble::ll::link::Control::Continue => continue,
                 wchble::ll::link::Control::Closed(_) => {
                     session = None;
@@ -3009,16 +3030,19 @@ fn main() -> ! {
                             att_store: &mut att_store,
                         },
                     );
-                    wchble::ll::link::receive(
-                        &mut radio,
-                        &clock,
-                        &mut host,
-                        rx,
-                        clock.now_us().wrapping_add(600),
-                        finish,
-                        700,
-                        &mut [0; 2],
-                    )
+                    // SAFETY: rx is a static cell; Stopped parks without reuse.
+                    unsafe {
+                        wchble::ll::link::receive(
+                            &mut radio,
+                            &clock,
+                            &mut host,
+                            rx,
+                            clock.now_us().wrapping_add(600),
+                            finish,
+                            700,
+                            &mut [0; 2],
+                        )
+                    }
                 };
                 let packet = match packet {
                     wchble::ll::link::RxResult::Packet(packet) => packet,

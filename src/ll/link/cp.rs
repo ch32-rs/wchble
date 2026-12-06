@@ -52,8 +52,14 @@ impl<E: AesEngine> CpLink<E> {
     }
 
     /// Drive the held engine once; the table owns event advancement.
+    ///
+    /// # Safety
+    ///
+    /// `rx` and `tx` must stay valid and unmodified at the same address until
+    /// `stop` confirms idle or the device resets; the radio must not be moved,
+    /// reused or dropped in the meantime, and its `stop` must be truthful.
     #[allow(clippy::too_many_arguments)]
-    pub fn step<H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    pub unsafe fn step<H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
         &mut self,
         host: &mut H,
         radio: &mut R,
@@ -62,11 +68,14 @@ impl<E: AesEngine> CpLink<E> {
         tx: &mut DmaBuf<MAX_PDU>,
         finish: u32,
     ) -> Control {
+        // SAFETY: forwarded from this unsafe entry point's caller.
         match self {
-            Self::Peripheral(link) => {
+            Self::Peripheral(link) => unsafe {
                 peripheral_step(&mut link.session, host, radio, clock, rx, tx, finish)
-            }
-            Self::Central(link) => super::central::step(link, host, radio, clock, rx, tx, finish),
+            },
+            Self::Central(link) => unsafe {
+                super::central::step(link, host, radio, clock, rx, tx, finish)
+            },
         }
     }
 

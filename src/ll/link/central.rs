@@ -781,8 +781,14 @@ fn close<E: AesEngine, H: LinkHost, R: LinkRadio, C: InstantUs>(
 /// One outer-loop iteration for a Central link: deferred services, the idle
 /// gap, one connection event and the shared close. The table advances the
 /// event counter after the dispatch.
+///
+/// # Safety
+///
+/// `rx` and `tx` must stay valid and unmodified at the same address until
+/// `stop` confirms idle or the device resets; the radio must not be moved,
+/// reused or dropped in the meantime, and its `stop` must be truthful.
 #[allow(clippy::too_many_arguments)]
-pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     l: &mut CentralLink<E>,
     host: &mut H,
     radio: &mut R,
@@ -842,7 +848,8 @@ pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
         return Control::Continue;
     }
     if reason.is_none() {
-        reason = match connection_event(radio, clock, rx, tx, l, host, finish) {
+        // SAFETY: forwarded from this unsafe entry point's caller.
+        reason = match unsafe { connection_event(radio, clock, rx, tx, l, host, finish) } {
             EventEnd::Continue => {
                 l.event_served = true;
                 None
@@ -873,13 +880,19 @@ pub fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
 }
 
 /// Run one connection event. Returns a close reason when the link ends.
+///
+/// # Safety
+///
+/// `rx` and `tx` must stay valid and unmodified at the same address until
+/// `stop` confirms idle or the device resets; the radio must not be moved,
+/// reused or dropped in the meantime, and its `stop` must be truthful.
 #[cfg_attr(
     all(target_arch = "riscv32", not(feature = "small-ram")),
     link_section = ".highcode"
 )]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
     clock: &C,
     rx: &mut DmaBuf<RX_DMA_MIN>,
@@ -972,7 +985,10 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
         Err(_) => host.stat_inc(STAT_TX_ERR),
     }
     if sent.is_err() {
-        let _ = radio.stop(clock);
+        // A failed send may still own the TX DMA; do not report a close.
+        if !radio.stop(clock) {
+            return EventEnd::Stopped;
+        }
         return match l.expiration(host, clock.now_us()) {
             Some(reason) => EventEnd::Close(reason),
             None => EventEnd::Continue,
@@ -994,16 +1010,19 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
     let rx_until = earlier(tx_return.wrapping_add(RESPONSE_WINDOW_US), event_limit);
     let rx_expires = earlier(rx_until.wrapping_add(capture_us), expires);
     let mut arm_times = [0; 2];
-    let packet = match receive(
-        radio,
-        clock,
-        host,
-        rx,
-        rx_until,
-        rx_expires,
-        capture_us,
-        &mut arm_times,
-    ) {
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    let packet = match unsafe {
+        receive(
+            radio,
+            clock,
+            host,
+            rx,
+            rx_until,
+            rx_expires,
+            capture_us,
+            &mut arm_times,
+        )
+    } {
         RxResult::Packet(packet) => packet,
         RxResult::Missed => {
             host.stat_inc(STAT_EMPTY_EVENTS);
@@ -1096,7 +1115,9 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
         if let Some(reason) = l.terminating {
             // The peer's only packet acknowledges our LL_TERMINATE_IND.
             host.stat_inc(STAT_TERMINATED_ACK);
-            let _ = radio.stop(clock);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
             return EventEnd::Close(reason);
         }
     }
@@ -1217,8 +1238,8 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
         let ack = l.link.tx_pdu();
         let frame = ack.as_bytes();
         tx.0[..frame.len()].copy_from_slice(frame);
-        // SAFETY: the frame is a caller buffer that outlives the call;
-        // `tx_basic` either completes or reports the failure.
+        // SAFETY: `tx` is the caller's DMA storage, kept alive per this
+        // entry point's contract until a stop confirms idle.
         if unsafe {
             radio.tx_basic(
                 clock,
@@ -1231,7 +1252,10 @@ pub fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Ins
         {
             host.stat_inc(STAT_TX_OK);
         }
-        let _ = radio.stop(clock);
+        // The ACK may still own the TX DMA; do not report a close.
+        if !radio.stop(clock) {
+            return EventEnd::Stopped;
+        }
         return EventEnd::Close(reason);
     }
     match l.expiration(host, clock.now_us()) {

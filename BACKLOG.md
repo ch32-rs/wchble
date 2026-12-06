@@ -245,6 +245,87 @@ bounded and does not include security or multi-role work.
 `wchble` builds with `--features ch573,controller,phy` as of 2026-12-05; that
 is a compile check, not a board or Host result.
 
+## CH32V208 LinkRadio — connection role bring-up (started 2026-12-05)
+
+`Ch32v208Radio` implements the `LinkRadio` primitives (`clear_rx_status`,
+`rx_state`, `note_capture`, `stop`) for the shared connection-event loop in
+`src/ll/link.rs`, and `examples/ch32v208-ble` drives that engine as a
+connectable scannable advertiser. The verified V208 slices are
+`ch32v208-rf-smoke` (RF), `ch32v208-trouble-adv` (Host-driven ADV_IND) and the
+peripheral connection run below; none of them is a GATT or product result.
+
+- [x] Drive the shared link engine from `examples/ch32v208-ble` (advertising,
+  CONNECT_IND, connection events) and verify RX/TX, turnaround and
+  capture-reload timing on air with an independent capture. 2026-12-06,
+  branch `ch32v208-link-radio` (base `99e9afe`), image SHA256
+  `be97be67…f482a9`: one Android hold and one macOS cycle, 0 TX errors,
+  sniffer T_IFS 150.4 / 150.3 µs after adding a 5 µs trigger lead in
+  `tx_basic`. The image `b232d421…` (before the second review's fixes) passed
+  one Android hold, one macOS cycle and a 20 s soak; `c0ff8dda…` passed the
+  same; `60db3d63…` passed two Android holds and three macOS cycles. The
+  per-run table is in the example README; raw captures and logs are local-only
+  under `local-docs/results/ch32v208-connection-20261205/`.
+- [x] Measure whether the stop/arm path needs RAM placement on V208. The image
+  has no `.highcode` section and the hot path runs from flash; it met the
+  timing on this board (TX pre-latency 15 µs). One board, not a worst-case
+  guarantee.
+- [x] Record image hash, commands, probe, peer, failures and raw captures for
+  the first V208 connection run; kept separate from CH573 P4/P5 and the CH585
+  milestones (same local-only directory).
+- [ ] Open for this role: supervision-timeout recovery, connection parameter
+  and PHY updates, CSA #2, encryption, the 30-minute budget run, links longer
+  than 30 s, and a GATT service. The budget terminate path passed with two
+  shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
+  `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped
+  30-minute duration is blocked by the test peers, not the board: both Android
+  and CoreBluetooth drop an ATT-idle link at about 30 s (CoreBluetooth sends
+  `LL_TERMINATE_IND` 0x13 after 1008 events). Re-advertising after a link ends
+  passed ten Android and ten macOS cycles (10/10 each, one board run each);
+  the park path passed a fault-injected stop (diagnostic image `7b0952…`). Not
+  exercised: the local close at the cap and a real stop failure.
+  Without an ATT/GATT server a client that discovers services waits for its
+  own timeout (30 s on Android and macOS). The peer-miss in
+  `local-docs/pitfalls.md` #24 appeared again: Android once, and three
+  consecutive macOS attempts that never reported the advertiser; one of those
+  captures shows the board advertising throughout. It did not reproduce in 25
+  further controlled attempts. A third read-only review (2026-12-06) required
+  the TX DMA lifetime to be explicit; the ADV/SCAN_RSP/connection buffers are
+  now `static` cells and `Radio::tx_basic` documents the stop contract. Image
+  `00993c3a…` smoke: macOS 10/10 cycles, Android 10 s hold, 20 s soak with 0 TX
+  errors; the full table above remains the `be97be67…` evidence. Final
+  hardening image `4f24b6c2…` passed one macOS connect cycle (1009 events
+  served, close `0x13`, 0 stop failures); the earlier `6a9ce15c…` run covered
+  the pre-fix code.
+- [ ] Library-wide (not V208-specific): `link::{transmit, receive,
+  connection_event, step}`, `central::{step, connection_event}` and
+  `CpLink::step` are now `unsafe fn`; each `# Safety` section states that the
+  TX/RX storage must stay valid at the same address until `stop` confirms
+  idle or the device resets, that the radio must not be moved or reused, and
+  that the implementation's `stop` must be truthful. The central TX-error and
+  terminate paths now propagate `EventEnd::Stopped` instead of dropping the
+  stop result. Shared-engine callers audited: V208, CH573 peripheral/
+  trouble-adv, CH585 peripheral/HID/trouble-gatt (including the CP table),
+  host test harnesses. A merge review then closed the direct-DMA paths in the
+  CH573 P4 diagnostic example: every `radio.shut()` there is now a bounded
+  `stop` that parks on an unconfirmed idle, covering the advertising loop,
+  the peer-spy preamble, blind-tx, and tx-sweep; the CH585 CP background scan
+  and CH573 trouble-adv advertising do the same. The blind-tx and tx-sweep
+  frames now live in `.dma_buffer` static cells so a direct-DMA source
+  outlives an unconfirmed stop; each single-feature release image placed its
+  frame at 0x2000_7800. The CH573 post-`stop` T_IFS/SCAN_RSP
+  timing is not yet measured on hardware. Direct
+  `tx_basic`/`rx_basic` callers added before this hardening (other diagnostic
+  examples) were not re-audited here.
+  Long-term open item: a driver-owned fixed DMA workspace (copy in/out, poison
+  on a failed stop) would remove the caller obligation; evaluate RAM, copy and
+  T_IFS cost per chip before adopting it.
+- [ ] Open: one 2026-12-06 run left the board silent right after `wlink flash`
+  (80 s capture, no ADV frames; macOS peer saw nothing for 120 s). Re-flashing
+  restored it. A debug attach in that state resets the core, so counters read a
+  27.6 ms-old boot and cannot show the cause; the WCH-Link debug path is the
+  only common factor seen. Needs a non-debug observer (SDI banner count) before
+  it can be attributed to firmware.
+
 ## Protocol-priority work queue (2026-11-25)
 
 The Core spec makes a feature mandatory only when its role, command or

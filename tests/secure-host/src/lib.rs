@@ -1108,7 +1108,9 @@ mod tests {
             finish: u32,
         ) -> Control {
             let mut host = RunnerHost::new(soft, Extras { now: clock.handle() });
-            let control = link::step(session, &mut host, radio, clock, rx, tx, finish);
+            // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+            let control =
+                unsafe { link::step(session, &mut host, radio, clock, rx, tx, finish) };
             drop(host);
             pump(soft, future, stats);
             control

@@ -23,7 +23,7 @@ use crate::rf::regs::{
 };
 use crate::rf::timing::{self, v208_rx_capture_reload_half_us, v208_tx_window_half_us};
 use crate::rf::txrx::{tx_frame_valid, DmaBuf, MAX_PDU, RX_DMA_MIN};
-use crate::rf::{Channel, PhyMode, Radio, RfCallback, RfEvent};
+use crate::rf::{Channel, LinkRadio, PhyMode, Radio, RfCallback, RfEvent, RxState};
 use crate::time::InstantUs;
 use crate::{Error, Result};
 
@@ -51,6 +51,10 @@ pub const IRQ_LLE: u8 = 64;
 const TXCTUNE_BANDS: [u8; 3] = [0xbf, 0xe7, 0xd3];
 /// Maps TXCtune loop index → sample slot {low, mid, high} = {0, 2, 1}.
 const TXCTUNE_SAMPLE_INDEX: [usize; 3] = [0, 2, 1];
+
+/// How far ahead of a scheduled TX deadline the trigger is written, in µs.
+/// Measured on air: trigger to first bit is 35 µs, where the engine assumes 30 µs.
+const TX_AIR_LEAD_US: u32 = 5;
 
 /// `LLE_DevInit` timeout baselines from open `wch_rf.c` (before RXBUFPTR).
 pub const LLE_DEV_INIT: LleDevInit = LleDevInit {
@@ -809,10 +813,14 @@ impl Radio for Ch32v208Radio {
             unsafe {
                 regs::write(LLE_BASE, lle::WINDOW, 0);
             }
+            // The engine's deadline assumes 30 µs from trigger to air and this
+            // radio needs 35 µs; trigger early so the response lands on 150 µs.
+            let trigger = start.wrapping_sub(TX_AIR_LEAD_US);
             loop {
                 let now = clock.now_us();
-                if now.wrapping_sub(start) as i32 >= 0 {
-                    if now.wrapping_sub(start) > 10 {
+                if now.wrapping_sub(trigger) as i32 >= 0 {
+                    // Signed: the loop can exit up to `TX_AIR_LEAD_US` early.
+                    if now.wrapping_sub(start) as i32 > 10 {
                         self.guard_exit(saved);
                         return Err(Error::Late);
                     }
@@ -962,5 +970,59 @@ impl Radio for Ch32v208Radio {
 
     fn crc_ok(&self) -> bool {
         self.isr.rx_crc_ok
+    }
+}
+
+/// Primitives the shared connection-event loop polls between arm and capture.
+impl LinkRadio for Ch32v208Radio {
+    fn clear_rx_status(&mut self) {
+        // W1C: 0xf0 drops CRC_ERR, CLKCAP and both timer flags (bits 4/7), so
+        // a stale latch cannot be read as this window's capture or verdict.
+        unsafe { regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR) };
+    }
+
+    fn rx_state(&mut self) -> RxState {
+        let status = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+        // Basic mode: bit 0 is the only RX completion. Bit 13 (window expiry)
+        // is not one — the loop must see an expired window as a miss.
+        let done = status & lle_irq::RX_DONE != 0;
+        let mut bb = unsafe { regs::read(BB_BASE, bb::IRQSTAT) };
+        if done {
+            // The frame may have completed between the two reads; the CRC bit
+            // that matters is the one the RX_DONE frame left behind.
+            bb = unsafe { regs::read(BB_BASE, bb::IRQSTAT) };
+        }
+        RxState {
+            done,
+            crc_ok: bb & bb_irq::CRC_ERR == 0,
+            captured: bb & bb_irq::CLKCAP != 0,
+        }
+    }
+
+    fn note_capture(&mut self, now_us: u32) {
+        self.note_anchor_us(now_us);
+        self.bb_isr();
+    }
+
+    // Every RX/TX ends here, inside the response window. `.highcode` reaches
+    // RAM only when the image links with the highcode script.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
+    #[inline(never)]
+    fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
+        // Bound the whole call, not just the wait: `shut` requests the stop.
+        let entered = clock.now_us();
+        self.shut();
+        while unsafe { regs::read(LLE_BASE, lle::CMD) } & lle_cmd::BUSY_MASK != 0 {
+            if clock.now_us().wrapping_sub(entered) >= 100 {
+                return false;
+            }
+        }
+        unsafe {
+            core::arch::asm!("fence iorw, iorw", options(nostack));
+        }
+        true
     }
 }
