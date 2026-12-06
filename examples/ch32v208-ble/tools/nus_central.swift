@@ -9,13 +9,13 @@ let targetName = "ch32v208"
 let nusServiceID = CBUUID(string: "6e400001-b5a3-f393-e0a9-e50e24dcca9e")
 let rxID = CBUUID(string: "6e400002-b5a3-f393-e0a9-e50e24dcca9e")
 let txID = CBUUID(string: "6e400003-b5a3-f393-e0a9-e50e24dcca9e")
-let payload = Data("hello".utf8)
 
 let usage = """
-Usage: nus_central [--cycles COUNT] [--timeout SECONDS]
-Defaults: 1 cycle, 20-second total timeout.
+Usage: nus_central [--length BYTES] [--cycles COUNT] [--timeout SECONDS]
+Defaults: 5-byte payload, 1 cycle, 20-second total timeout.
 Matches the exact advertised name "ch32v208", then subscribes to TX, writes
-hello to RX, reads RX back and waits for the notification. Output is JSONL.
+the payload to RX, reads RX back and waits for the notification. Output is
+JSONL.
 """
 
 struct CLIError: Error, CustomStringConvertible {
@@ -24,6 +24,7 @@ struct CLIError: Error, CustomStringConvertible {
 }
 
 struct Options {
+    var length = 5
     var cycles = 1
     var timeout = 20.0
 
@@ -36,6 +37,11 @@ struct Options {
             guard index + 1 < arguments.count else { throw CLIError("missing value for \(flag)") }
             let value = arguments[index + 1]
             switch flag {
+            case "--length":
+                guard let count = Int(value), (1...64).contains(count) else {
+                    throw CLIError("--length must be in 1...64")
+                }
+                length = count
             case "--cycles":
                 guard let count = Int(value), (1...1000).contains(count) else {
                     throw CLIError("--cycles must be in 1...1000")
@@ -93,9 +99,14 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     init(options: Options) { self.options = options; super.init() }
 
+    /// Deterministic payload so the readback and notification can be compared.
+    var payload: Data {
+        Data((0..<options.length).map { UInt8(0x41 + $0 % 26) })
+    }
+
     func start() {
         emit("start", ["name": targetName, "cycles": options.cycles,
-                       "timeout_seconds": options.timeout,
+                       "timeout_seconds": options.timeout, "length": options.length,
                        "service": nusServiceID.uuidString.lowercased(),
                        "rx": rxID.uuidString.lowercased(),
                        "tx": txID.uuidString.lowercased()])
