@@ -397,10 +397,17 @@ measurements above were taken on the earlier builds.
   (terminate ACKs) and close `0x13`.
 - Single-feature checks: `2m` V208STATS 69/71/72/73 = 1/0/2/2; `dle`
   71 = 1 with 69 = 0.
+- Stability repeat on `dle,2m` `437e87e7…` (2026-12-08): macOS `--cycles 3`
+  64-byte plus 3 Android 5-byte connections, 6/6 passed. That batch recorded
+  1399 CRC errors; a control pair right afterwards recorded 10, and no protocol
+  failure occurred, so the cause is not attributed to the image.
 - Host tests: `cargo test --features controller` 529 passed;
   `--features controller,small-ram` 493 passed.
-- The encryption-start and CRC-error paths are host-test only here: this
-  example enables neither encryption nor CRC-error injection.
+- The encryption-start path (`LL_ENC_REQ` → `LL_ENC_RSP` → start) is
+  board-verified on CH585 with the same shared engine
+  (`local-docs/results/ch585-secure-smoke-20261208.md`); the control-PDU
+  collision and the CRC-error terminate branch remain host-test only, because
+  this example injects neither.
 
 ## Build / flash
 

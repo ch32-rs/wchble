@@ -365,9 +365,16 @@ peripheral connection run below, and a minimal NUS GATT server in
   `2m` macOS 5-byte at PHY 2M/2M; `dle,2m` macOS 64-byte and Android 5-byte at
   2M/2M with `DataLengthUpdated` 1 (`GATTSTATS (2,0,2,2,0,5,23,0)`,
   `LINKSTATS` terminate ACK 2, close `0x13`); a 65-byte write is rejected
-  with ATT `0x0d` and not echoed (`GATTSTATS (1,0,0,0,0,0,247,0)`). The
-  encryption-start and CRC-error branches are host-test only because the
-  example enables neither. Evidence:
+  with ATT `0x0d` and not echoed (`GATTSTATS (1,0,0,0,0,0,247,0)`). A
+  `dle,2m` stability repeat (2026-12-08: macOS `--cycles 3` 64-byte plus three
+  Android 5-byte connections) passed 6/6; that batch recorded 1399 CRC errors
+  against 10 in a control pair minutes later, not attributed to the image.
+  The encryption-start path (`LL_ENC_REQ` → `LL_ENC_RSP` → start) is
+  board-verified on CH585 with the same shared engine (fresh LESC pair,
+  `SECURE_STATS active=1`, encrypted read/write; see
+  `local-docs/results/ch585-secure-smoke-20261208.md`). V208 still enables
+  neither encryption nor CRC-error injection, so the control-PDU collision and
+  the CRC-error terminate branch remain host-test only there. Evidence:
   `local-docs/results/ch32v208-review-20261207/`.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   updates, CSA #2, encryption, the 30-minute budget run, and links
