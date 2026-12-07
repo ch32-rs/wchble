@@ -417,6 +417,14 @@ peripheral connection run below, and a minimal NUS GATT server in
   Long-term open item: a driver-owned fixed DMA workspace (copy in/out, poison
   on a failed stop) would remove the caller obligation; evaluate RAM, copy and
   T_IFS cost per chip before adopting it.
+- [ ] Shared engine, encrypted remote terminate: a decrypted
+  `LL_TERMINATE_IND` handled by `finish_deferred` still calls
+  `request_terminate`, so the peripheral sends its own terminate instead of
+  only acknowledging the peer. The plaintext persistence fix and its tests
+  (`a_remote_terminate_survives_a_late_ack`,
+  `a_crc_error_retransmission_closes_a_pending_terminate`) do not cover this
+  path. Fix together with an encrypted-link hardware regression; V208 does
+  not enable encryption, so do not change it blind there.
 - [ ] Open: one 2026-12-06 run left the board silent right after `wlink flash`
   (80 s capture, no ADV frames; macOS peer saw nothing for 120 s). Re-flashing
   restored it. A debug attach in that state resets the core, so counters read a
