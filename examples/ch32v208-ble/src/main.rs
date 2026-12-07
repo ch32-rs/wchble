@@ -28,6 +28,12 @@ use wchble::crypto::Aes128;
 use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
+#[cfg(any(feature = "dle", feature = "2m"))]
+use wchble::ll::ctrl::feature_bits;
+#[cfg(feature = "dle")]
+use wchble::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION;
+#[cfg(feature = "2m")]
+use wchble::ll::ctrl::FEATURE_LE_2M_PHY;
 use wchble::ll::link::{self, Control, RxResult, Session, X1Snapshot};
 use wchble::rf::family::ch32v208::Ch32v208Radio;
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
@@ -58,6 +64,16 @@ const LISTEN_US: u32 = 150 + 352 + 98;
 const CAPTURE_US: u32 = 500;
 /// Hard cap on one connection, counted from acceptance.
 const BUDGET_US: u32 = 30 * 60 * 1_000_000;
+
+#[cfg(all(feature = "dle", feature = "2m"))]
+const LOCAL_FEATURES: [u8; 8] =
+    feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION, FEATURE_LE_2M_PHY]);
+#[cfg(all(feature = "dle", not(feature = "2m")))]
+const LOCAL_FEATURES: [u8; 8] = feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION]);
+#[cfg(all(not(feature = "dle"), feature = "2m"))]
+const LOCAL_FEATURES: [u8; 8] = feature_bits(&[FEATURE_LE_2M_PHY]);
+#[cfg(not(any(feature = "dle", feature = "2m")))]
+const LOCAL_FEATURES: [u8; 8] = [0; 8];
 
 type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
 
@@ -603,7 +619,7 @@ async fn controller_task(
             let chsel = soft.ll.adv.chsel;
             // `end` is the CONNECT_IND completion time the anchor is built
             // from; the budget starts at acceptance, not at task startup.
-            let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
+            let s = Session::new(params, chsel, end, end, [0u8; 12], LOCAL_FEATURES);
             finish = clock.now_us().wrapping_add(BUDGET_US);
             // Start the terminate handshake one termination window plus a few
             // intervals early so it completes before the hard cap.
@@ -711,6 +727,19 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                                 continue;
                             }
                         };
+                        #[cfg(feature = "dle")]
+                        if connection
+                            .raw()
+                            .update_data_length(stack, 251, 2120)
+                            .await
+                            .is_err()
+                        {
+                            stat_add(70);
+                        }
+                        #[cfg(feature = "2m")]
+                        if connection.raw().set_phy(stack, PhyKind::Le2M).await.is_err() {
+                            stat_add(70);
+                        }
                         loop {
                             match connection.next().await {
                                 GattConnectionEvent::Disconnected { .. } => {
@@ -751,6 +780,10 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                                 GattConnectionEvent::RequestConnectionParams(request) => {
                                     let _ = request.reject(&stack).await;
                                 }
+                                #[cfg(feature = "dle")]
+                                GattConnectionEvent::DataLengthUpdated { .. } => stat_add(71),
+                                GattConnectionEvent::PhyUpdated { .. } => stat_add(69),
+                                GattConnectionEvent::PhyUpdateFailed { .. } => stat_add(70),
                                 _ => {}
                             }
                         }
@@ -831,6 +864,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let controller = wchble::hci::new();
     let soft = SOFT.init(SoftRunner::new());
+    soft.set_le_features(LOCAL_FEATURES);
     soft.set_bd_addr([0x00, 0x00, 0x00, 0xC1, 0xFF, 0xEE]);
     // Trouble sends HCI 0x2005 after Reset for this address; seeding
     // SoftRunner is a HAL fallback. Both sides use the same bytes.

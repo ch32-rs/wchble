@@ -310,17 +310,27 @@ peripheral connection run below, and a minimal NUS GATT server in
   capacity is still too small for a DIS service: an earlier attempt panicked
   in `push().unwrap()` and was reverted. Evidence in the same local-only
   directory.
-- [ ] LE Data Length Extension and 2M are not usable yet (tried 2026-12-06).
-  The LL procedures complete (`DataLengthUpdated`, `PhyUpdated`), but 56-64
-  byte ATT responses miss the 150 µs T-IFS window: `TX_LATE` 38-39, `TX_OK`
-  14, `TX_PRE_LATENCY` near 120 µs (max 486 µs), then supervision `0x08`.
-  The failure threshold moves with code size, so it is a timing-margin
-  problem, not a length limit; a pre-staged LL payload or a RAM data path is
-  needed. 2M passed one short macOS 5-byte run but Android failed three
-  connections with supervision, and the capture shows the central repeating
-  `LL_PHY_UPDATE_IND` at 2M (peripheral ACK not received). Code was reverted
-  to the verified read image `1416c17a…`. Evidence in the same local-only
-  directory; see pitfalls #34/#35.
+- [x] LE Data Length Extension now passes a 64-byte round trip (2026-12-07).
+  Root cause of the 2026-12-06 failure: the default link script appends
+  `.highcode` after `.text`, and on this board code above the 128K flash
+  boundary runs ~20x slower per loop iteration (626 µs vs 12.7 ms for the same
+  10k loop). The 172K GATT image therefore ran `connection_event` and
+  `write_tx_pdu` from the slow region and missed the T-IFS window.
+  `examples/ch32v208-ble/hot-low.x` places `.highcode` right after the vector
+  table. Image `0a028846…` (`--features dle`): nine macOS 64-byte
+  write/notify/read runs pass (three with counters dumped after each),
+  `GATTSTATS (1,0,1,1,0,64,247,0)`, close `0x13`,
+  and the capture shows the board's 71-byte and 69-byte data PDUs at 150 µs
+  T-IFS. Residual `TX_LATE` 6 per connection is the same with a 5-byte
+  payload, so it is not the long-PDU path. Evidence in
+  `local-docs/results/ch32v208-dle-20261207/`.
+- [ ] LE 2M is still not usable. The 2026-12-06 trial passed one short macOS
+  5-byte run, but Android failed three connections with supervision and the
+  capture shows the central repeating `LL_PHY_UPDATE_IND` at 2M (peripheral
+  ACK not received). The 2026-12-07 flash-placement fix has not been
+  re-measured for 2M, and the per-PHY air lead and the instant at which the
+  PHY change is applied are still uncalibrated. The code stays behind the
+  `2m` feature flag. See pitfalls #35.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two

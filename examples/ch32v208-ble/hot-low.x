@@ -1,0 +1,12 @@
+/* Hot code must sit in the zero-wait part of flash: on this board code above
+ * the 128K boundary runs ~20x slower per loop iteration. The default script
+ * appends `.highcode` after `.text`, which puts it past that boundary. */
+SECTIONS
+{
+    .highcode_low : ALIGN(4)
+    {
+        *(.highcode .highcode.*)
+        . = ALIGN(4);
+    } >FLASH AT>FLASH
+}
+INSERT BEFORE .text;

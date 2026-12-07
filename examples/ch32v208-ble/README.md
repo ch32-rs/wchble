@@ -61,6 +61,7 @@ statics. Get their addresses with `llvm-nm` on the ELF, then read them with
 | 60 / 61 | listen arm after ADV end / TX-to-stop, µs | 62 / 63 | executor wake lateness / miss offset, µs |
 | 64 | budget terminate requested | 65 | park site (1 link, 2–6 advertising, 7 budget close) |
 | 66 / 67 / 68 | spawn failure: controller / host / advertiser | | |
+| 69 / 70 / 71 | `PhyUpdated` events / DLE or PHY request failures / `DataLengthUpdated` events | | |
 
 `LINKSTATS` (shared engine):
 
@@ -98,8 +99,12 @@ and an Android peer treated 37% of the responses as lost. With the lead the
 T_IFS is 150.2–150.4 µs (149–152). The lead is a per-board calibration; re-measure
 after changing the board or the PHY.
 
-The hot path runs from flash: the default link script keeps `.highcode` in
-flash. On this board it met the timing with a 15 µs TX pre-latency.
+The hot path runs from the low end of flash: `hot-low.x` places `.highcode`
+right after the vector table, because the default script appends it after
+`.text`. Code above the 128K flash boundary runs about 20x slower per loop
+iteration on this board: the same 10k-iteration loop took 626 µs at `0x0f9f4`
+and 12.7 ms at `0x21bb4`. The GATT image is 172K, so the default placement put
+`connection_event` and `write_tx_pdu` past that boundary.
 
 ## Verified on 2026-12-06
 
@@ -264,10 +269,46 @@ table: adding it panicked in Trouble's `attributes.push(...).unwrap()`, and
 that attempt was reverted.
 
 Limits: one connection, MTU 185 on macOS / 23 on Android, no security, and no
-service beyond GAP/GATT/NUS. LE 2M and Data
-Length Extension are not enabled: a 2026-12-06 trial completed the LL
-procedures but did not pass reliability (see `BACKLOG.md`). Raw logs, pcap, counters and the ELF are
+service beyond GAP/GATT/NUS. Raw logs, pcap, counters and the ELF are
 local-only under `local-docs/results/ch32v208-gatt-20261206/`.
+
+## Optional LL features
+
+`--features dle` reports `LE Data Length Extension` and calls
+`update_data_length(251, 2120)` on accept; `--features 2m` reports
+`LE 2M PHY` and requests `set_phy(Le2M)`. Both are off by default.
+
+## DLE milestone (2026-12-07)
+
+Image SHA256 `0a028846df86abc8d73c9df2ffe9a4f97ff003716adb22f0f074ce928a7d26f8`
+(`cargo build --release --features dle`). The board accepts the 64-byte
+payload that used to fail the T-IFS window.
+
+| Run | Peer | Payload | Result |
+| --- | --- | --- | --- |
+| 3 runs, each after a board reset | CoreBluetooth | 64 B | each: 1 write, 1 notification, 1 read, 1 subscription, `nus_round_trip_ok` |
+| 6 runs from the overnight session | CoreBluetooth | 64 B | 6/6 `nus_round_trip_ok`; only the sniffer run's log is kept |
+| Control, same image | CoreBluetooth | 5 B | 1 write, 1 notification, 1 read, `nus_round_trip_ok` |
+
+Board counters after a single 64-byte connection: `GATTSTATS (1,0,1,1,0,64,247,0)`
+— ATT MTU 247, last write length 64, no notification errors; 37–38 events,
+33 RX PDUs, 27 TX ok, 6 TX late, `TERMINATED_ACK` 1. The first 64-byte
+connection also recorded `SUPERVISION` 0, close `0x13` and
+`DataLengthUpdated` 1. A reset zeroes the counters, so a dump taken later in
+the overnight session, `(5,0,5,5,0,64,247,0)`, counts five connections since
+the last reset; four of them have no kept client log.
+
+nRF sniffer capture (`local-docs/results/ch32v208-dle-20261207/dle-mac.pcap`):
+the board sent a 71-byte LL data PDU (the 64-byte notification) and a 69-byte
+PDU (the 64-byte read response). Measured from the sniffer's packet deltas,
+T-IFS is 150 µs for both the empty-PDU exchange and the empty→69-byte
+response, against 155 µs without the air lead.
+
+The 6 late transmits per connection are not the long-PDU path: the 5-byte
+control run on the same image gives the same 6 late out of 27 transmits, and
+the pre-DLE images recorded 21–27 late per ~300 events.
+
+A `wlink dump` leaves the core halted: reset the board before the next run.
 
 ## Build / flash
 
