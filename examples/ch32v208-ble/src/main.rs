@@ -676,7 +676,8 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
     params.own_addr_kind = Some(AddrKind::RANDOM);
 
     // Minimal GATT database: GAP, GATT and a Nordic UART write/notify pipe.
-    let mut rx_storage = [0u8; 64];
+    const RX_CAPACITY: usize = 64;
+    let mut rx_storage = [0u8; RX_CAPACITY];
     let mut tx_storage = [0u8; 64];
     let mut table: AttributeTable<'_, NoopRawMutex, 12> = AttributeTable::new();
     let mut gap = table.add_service(Service::new(0x1800u16));
@@ -752,7 +753,14 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                                     break;
                                 }
                                 GattConnectionEvent::Gatt { event } => {
-                                    let write = matches!(&event, GattEvent::Write(event) if event.handle() == rx.handle);
+                                    // Trouble answers an over-long write with an ATT
+                                    // error; only a committed write may be echoed.
+                                    let write = match &event {
+                                        GattEvent::Write(w) if w.handle() == rx.handle => {
+                                            w.validate(0, RX_CAPACITY).is_ok()
+                                        }
+                                        _ => false,
+                                    };
                                     match event.accept() {
                                         Ok(reply) => reply.send().await,
                                         Err(_) => {
