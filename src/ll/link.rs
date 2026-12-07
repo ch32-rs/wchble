@@ -1781,12 +1781,10 @@ pub fn service_dle<E: AesEngine, H: LinkHost<Aes = E>>(
     s: &mut Session<E>,
 ) -> Option<u8> {
     // `service_control` may have left a deferred reply in `pending_control`;
-    // it owns the next event's TX slot.
-    if !s.conn.established()
-        || s.link.has_outstanding()
-        || s.pending_control.is_some()
-        || !s.encryption_idle()
-    {
+    // it owns the next event's TX slot. The response from the previous event
+    // is normally still unacknowledged here: the ACK arrives with the peer's
+    // next packet, and the TX selector only queues a new PDU once it has.
+    if !s.conn.established() || s.pending_control.is_some() || !s.encryption_idle() {
         return None;
     }
     let requested = host.take_data_length_request();

@@ -1676,6 +1676,22 @@ fn feature_request_suppression_keeps_the_control_queue_empty() {
 }
 
 #[test]
+fn a_host_data_length_request_starts_on_a_polled_link() {
+    let mut h = Harness::new();
+    // The central polls every event, so our empty response is still
+    // unacknowledged between events; DLE must still start.
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.link.has_outstanding());
+    h.host.length_requests.push_back((251, 2120));
+    super::service_dle(&mut h.host, &mut h.session);
+    let pdu = h.session.pending_control.expect("LL_LENGTH_REQ queued");
+    assert_eq!(pdu.as_bytes()[0], 0x14);
+    assert_eq!(h.session.length_req_tx, 1);
+}
+
+#[test]
 fn a_remote_terminate_drops_a_held_reply_and_closes() {
     let mut h = Harness::new();
     h.session.pending_acl_reply = Some(AclReply::new(2, &[0x66]).unwrap());
