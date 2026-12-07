@@ -61,7 +61,9 @@ statics. Get their addresses with `llvm-nm` on the ELF, then read them with
 | 60 / 61 | listen arm after ADV end / TX-to-stop, µs | 62 / 63 | executor wake lateness / miss offset, µs |
 | 64 | budget terminate requested | 65 | park site (1 link, 2–6 advertising, 7 budget close) |
 | 66 / 67 / 68 | spawn failure: controller / host / advertiser | | |
-| 69 / 70 / 71 | `PhyUpdated` events / DLE or PHY request failures / `DataLengthUpdated` events | | |
+| 69 / 70 / 71 | `PhyUpdated` events / PHY request or `PhyUpdateFailed` events / `DataLengthUpdated` events | | |
+| 72 / 73 / 74 | Last negotiated TX PHY / RX PHY code (1 = 1M, 2 = 2M) / DLE request failures | | |
+| 75 | Last `PhyUpdateFailed` HCI status | | |
 
 `LINKSTATS` (shared engine):
 
@@ -280,15 +282,22 @@ local-only under `local-docs/results/ch32v208-gatt-20261206/`.
 
 ## DLE milestone (2026-12-07)
 
-Image SHA256 `0a028846df86abc8d73c9df2ffe9a4f97ff003716adb22f0f074ce928a7d26f8`
+Image SHA256 `40cea365b603cfd5ac92178506f1641650b8dc325a19fe43c63e9cc1ea11c3a2`
 (`cargo build --release --features dle`). The board accepts the 64-byte
 payload that used to fail the T-IFS window.
 
 | Run | Peer | Payload | Result |
 | --- | --- | --- | --- |
-| 3 runs, each after a board reset | CoreBluetooth | 64 B | each: 1 write, 1 notification, 1 read, 1 subscription, `nus_round_trip_ok` |
-| 6 runs from the overnight session | CoreBluetooth | 64 B | 6/6 `nus_round_trip_ok`; only the sniffer run's log is kept |
-| Control, same image | CoreBluetooth | 5 B | 1 write, 1 notification, 1 read, `nus_round_trip_ok` |
+| 2 runs on the image above | CoreBluetooth | 64 B | 2/2: 1 write, 1 notification, 1 read, 1 subscription, `nus_round_trip_ok` |
+| 1 run on `da5d2e68…`, the same source before rustfmt | CoreBluetooth | 64 B | `nus_round_trip_ok`; the next two attempts timed out scanning, see below |
+| 9 runs on the earlier build `0a028846…` of the same path | CoreBluetooth | 64 B | 9/9 `nus_round_trip_ok`, four with a kept client log; the sniffer capture is from this build |
+| Control, same path | CoreBluetooth | 5 B | 1 write, 1 notification, 1 read, `nus_round_trip_ok` |
+
+The builds differ only in the counter slots (PHY codes and the split DLE
+failure counter) and, from `da5d2e68…` on, in rustfmt line wrapping. On
+`da5d2e68…` the run after the passing one timed out scanning twice in a row
+while the board was advertising on air; the previous client binary connected,
+and the same binary passed on the later images.
 
 Board counters after a single 64-byte connection: `GATTSTATS (1,0,1,1,0,64,247,0)`
 — ATT MTU 247, last write length 64, no notification errors; 37–38 events,
@@ -301,14 +310,44 @@ the last reset; four of them have no kept client log.
 nRF sniffer capture (`local-docs/results/ch32v208-dle-20261207/dle-mac.pcap`):
 the board sent a 71-byte LL data PDU (the 64-byte notification) and a 69-byte
 PDU (the 64-byte read response). Measured from the sniffer's packet deltas,
-T-IFS is 150 µs for both the empty-PDU exchange and the empty→69-byte
-response, against 155 µs without the air lead.
+T-IFS is 150–151 µs after every packet length, against 155 µs without the air
+lead.
 
 The 6 late transmits per connection are not the long-PDU path: the 5-byte
 control run on the same image gives the same 6 late out of 27 transmits, and
 the pre-DLE images recorded 21–27 late per ~300 events.
 
 A `wlink dump` leaves the core halted: reset the board before the next run.
+
+## 2M PHY milestone (2026-12-07)
+
+Image SHA256 `234775b918a4527a72baaaec8e28a0b70906260f144d55e9e410192f030c6628`
+(`cargo build --release --features 2m`). The negotiated PHY codes are in
+counters 72/73; every run below ended at 2M/2M.
+
+| Peer | Runs | Result |
+| --- | --- | --- |
+| Android `dev.wchble.probe`, hold 3–5 s, 5-byte write | 5 on `3086fcdb…`, 3 on `cc28b1b0…`, 5 on `8d9e0294…`, 3 on the image above | 16/16 GATT round trip, close `0x13`, `SUPERVISION` 0 |
+| macOS `nus_central`, 64-byte write | 3 on `8d9e0294…`, 1 on the image above | 4/4 `nus_round_trip_ok`, ATT MTU 247 |
+| macOS `nus_central`, 5-byte write | 1 on `3086fcdb…`, 1 on `cc28b1b0…` | 2/2 `nus_round_trip_ok` |
+
+`8d9e0294…` is the same source as the image above before rustfmt; it is the
+build the on-air measurement below was taken on. The first build
+(`3086fcdb…`) had no PHY code counters, so those runs are known to have
+completed a PHY update, not to have ended at 2M/2M.
+
+On air (nRF sniffer, macOS), the first 2M images answered an empty PDU at
+155–156 µs T-IFS (26 samples) and a data PDU at 149–150 µs (11 samples),
+while 1M was 150–151 µs throughout. `LinkRadio::rx_done_lag_us` pulls the
+empty-PDU case back 5 µs at 2M: the same measurement on `8d9e0294…` gives
+150–153 µs after an empty PDU (78 samples) and 148–152 µs after a data PDU.
+Android duplicates and retransmits fell from 96–176 per connection to 17–18.
+
+The sniffer does not always follow a connection past the PHY instant, and
+Android 2M was never captured. `--features dle,2m` (image `eb60a7b7…`;
+`342e4a9c…` is the same source before rustfmt) passes four macOS 64-byte
+runs; each reports one `PhyUpdateFailed` with status `0x2a`, a collision with
+the central's own PHY request, and still ends at 2M/2M.
 
 ## Build / flash
 

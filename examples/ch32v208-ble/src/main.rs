@@ -30,10 +30,10 @@ use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
 #[cfg(any(feature = "dle", feature = "2m"))]
 use wchble::ll::ctrl::feature_bits;
-#[cfg(feature = "dle")]
-use wchble::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION;
 #[cfg(feature = "2m")]
 use wchble::ll::ctrl::FEATURE_LE_2M_PHY;
+#[cfg(feature = "dle")]
+use wchble::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION;
 use wchble::ll::link::{self, Control, RxResult, Session, X1Snapshot};
 use wchble::rf::family::ch32v208::Ch32v208Radio;
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
@@ -93,7 +93,7 @@ static STACK: StaticCell<BleStack> = StaticCell::new();
 // after halting, then reset before the next run.
 #[no_mangle]
 #[used]
-pub static V208STATS: [AtomicU32; 72] = [const { AtomicU32::new(0) }; 72];
+pub static V208STATS: [AtomicU32; 76] = [const { AtomicU32::new(0) }; 76];
 
 /// Anchor of the event the engine is about to serve, for trace offsets.
 static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
@@ -734,10 +734,15 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                             .await
                             .is_err()
                         {
-                            stat_add(70);
+                            stat_add(74);
                         }
                         #[cfg(feature = "2m")]
-                        if connection.raw().set_phy(stack, PhyKind::Le2M).await.is_err() {
+                        if connection
+                            .raw()
+                            .set_phy(stack, PhyKind::Le2M)
+                            .await
+                            .is_err()
+                        {
                             stat_add(70);
                         }
                         loop {
@@ -782,8 +787,17 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                                 }
                                 #[cfg(feature = "dle")]
                                 GattConnectionEvent::DataLengthUpdated { .. } => stat_add(71),
-                                GattConnectionEvent::PhyUpdated { .. } => stat_add(69),
-                                GattConnectionEvent::PhyUpdateFailed { .. } => stat_add(70),
+                                // The negotiated PHY codes, so a 2M run is
+                                // verifiable from the counters alone.
+                                GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                                    stat_add(69);
+                                    stat(72, tx_phy as u32);
+                                    stat(73, rx_phy as u32);
+                                }
+                                GattConnectionEvent::PhyUpdateFailed { status } => {
+                                    stat_add(70);
+                                    stat(75, u32::from(status.into_inner()));
+                                }
                                 _ => {}
                             }
                         }

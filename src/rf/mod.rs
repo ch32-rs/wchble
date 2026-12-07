@@ -164,6 +164,11 @@ pub trait LinkRadio: Radio {
     fn rx_state(&mut self) -> RxState;
     /// Latch the capture instant and reload the window (once per window).
     fn note_capture(&mut self, now_us: u32);
+    /// µs the backend's RX-done flag lags the true on-air end for a frame with
+    /// `air_len` payload octets; the response deadline is pulled earlier by it.
+    fn rx_done_lag_us(&self, _air_len: u8) -> u32 {
+        0
+    }
     /// Shut the engine down and wait, bounded, until it reports idle.
     /// `false` means the engine did not confirm idle; `true` must mean it can
     /// no longer read TX or write RX storage.

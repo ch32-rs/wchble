@@ -11,10 +11,11 @@ let rxID = CBUUID(string: "6e400002-b5a3-f393-e0a9-e50e24dcca9e")
 let txID = CBUUID(string: "6e400003-b5a3-f393-e0a9-e50e24dcca9e")
 
 let usage = """
-Usage: nus_central [--length BYTES] [--cycles COUNT] [--timeout SECONDS]
-Defaults: 5-byte payload, 1 cycle, 20-second total timeout.
+Usage: nus_central [--length BYTES] [--cycles COUNT] [--timeout SECONDS] [--hold-ms MS]
+Defaults: 5-byte payload, 1 cycle, 20-second total timeout, no hold.
 Matches the exact advertised name "ch32v208", then subscribes to TX, writes
-the payload to RX, reads RX back and waits for the notification. Output is
+the payload to RX, reads RX back and waits for the notification. --hold-ms
+keeps the link up that long after the round trip, for air captures. Output is
 JSONL.
 """
 
@@ -27,6 +28,7 @@ struct Options {
     var length = 5
     var cycles = 1
     var timeout = 20.0
+    var holdMs = 0
 
     init(_ arguments: [String]) throws {
         var index = 0
@@ -52,6 +54,11 @@ struct Options {
                     throw CLIError("--timeout must be finite and in (0, 3600]")
                 }
                 timeout = seconds
+            case "--hold-ms":
+                guard let ms = Int(value), (0...60000).contains(ms) else {
+                    throw CLIError("--hold-ms must be in 0...60000")
+                }
+                holdMs = ms
             default: throw CLIError("unknown option \(flag)")
             }
             index += 2
@@ -107,6 +114,7 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func start() {
         emit("start", ["name": targetName, "cycles": options.cycles,
                        "timeout_seconds": options.timeout, "length": options.length,
+                       "hold_ms": options.holdMs,
                        "service": nusServiceID.uuidString.lowercased(),
                        "rx": rxID.uuidString.lowercased(),
                        "tx": txID.uuidString.lowercased()])
@@ -306,7 +314,8 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor changed: CBCharacteristic,
                     error: Error?) {
-        guard phase != "cleanup", phase != "done", peripheral.identifier == lockedID,
+        guard phase != "cleanup", phase != "done", phase != "holding", phase != "cancelling",
+              peripheral.identifier == lockedID,
               error == nil, let data = changed.value else {
             fail(reason: "value_update_failed")
             return
@@ -332,6 +341,19 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func finish(_ peripheral: CBPeripheral) {
+        guard phase != "holding", phase != "cancelling" else { return }
+        if options.holdMs > 0 {
+            phase = "holding"
+            emit("hold_started", ["hold_ms": options.holdMs])
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(options.holdMs)) {
+                self.cancel(peripheral)
+            }
+            return
+        }
+        cancel(peripheral)
+    }
+
+    func cancel(_ peripheral: CBPeripheral) {
         phase = "cancelling"
         emit("cancel_requested")
         manager.cancelPeripheralConnection(peripheral)

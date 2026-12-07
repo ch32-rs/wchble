@@ -317,20 +317,31 @@ peripheral connection run below, and a minimal NUS GATT server in
   10k loop). The 172K GATT image therefore ran `connection_event` and
   `write_tx_pdu` from the slow region and missed the T-IFS window.
   `examples/ch32v208-ble/hot-low.x` places `.highcode` right after the vector
-  table. Image `0a028846…` (`--features dle`): nine macOS 64-byte
-  write/notify/read runs pass (three with counters dumped after each),
+  table. Image `40cea365…` (`--features dle`): two macOS 64-byte
+  write/notify/read runs pass; one more passed on `da5d2e68…`, the same source
+  before rustfmt, and nine on the earlier build `0a028846…` of the same path
+  (four with a kept client log).
   `GATTSTATS (1,0,1,1,0,64,247,0)`, close `0x13`,
-  and the capture shows the board's 71-byte and 69-byte data PDUs at 150 µs
+  and the capture shows the board's 71-byte and 69-byte data PDUs at 150-151 µs
   T-IFS. Residual `TX_LATE` 6 per connection is the same with a 5-byte
   payload, so it is not the long-PDU path. Evidence in
   `local-docs/results/ch32v208-dle-20261207/`.
-- [ ] LE 2M is still not usable. The 2026-12-06 trial passed one short macOS
-  5-byte run, but Android failed three connections with supervision and the
-  capture shows the central repeating `LL_PHY_UPDATE_IND` at 2M (peripheral
-  ACK not received). The 2026-12-07 flash-placement fix has not been
-  re-measured for 2M, and the per-PHY air lead and the instant at which the
-  PHY change is applied are still uncalibrated. The code stays behind the
-  `2m` feature flag. See pitfalls #35.
+- [x] LE 2M now passes on both peers and is calibrated (2026-12-07). The
+  2026-12-06 failure (three Android connections lost to supervision, the
+  central repeating `LL_PHY_UPDATE_IND`) did not reproduce after the
+  flash-placement fix. Image `234775b9…` (`--features 2m`, the final source):
+  3 Android connections and 1 macOS 64-byte run pass; 5 Android connections
+  and 3 macOS 64-byte runs pass on `8d9e0294…`, the same source before
+  rustfmt, and 8 Android connections and 2 macOS 5-byte runs on the first two
+  2M builds. Every run on a build with the PHY code counters ends at PHY 2M/2M
+  (counters 72/73); all runs end at close `0x13`, `SUPERVISION` 0. On air the
+  first 2M images answered an empty PDU at 155-156 µs T-IFS and a data PDU at
+  149-150 µs; the V208 backend now pulls the empty case back 5 µs
+  (`LinkRadio::rx_done_lag_us`), giving 150-153 µs, and Android
+  duplicates/retransmits fell from 96-176 per connection to 17-18.
+  The sniffer does not always follow a connection past the PHY instant, and
+  Android 2M was never captured. The code stays behind the `2m` feature flag.
+  See pitfalls #35 and #39.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two

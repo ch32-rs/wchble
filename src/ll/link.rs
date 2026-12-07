@@ -1162,9 +1162,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             s.link
                 .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
             let frame_len = s.link.write_tx_pdu(&mut tx.0);
+            let tx_end = packet
+                .end
+                .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
             // SAFETY: forwarded from this unsafe entry point's caller.
-            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], packet.end) }
-            {
+            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
                 TxResult::Sent => true,
                 TxResult::NotSent => false,
                 TxResult::Stopped => return EventEnd::Stopped,
@@ -1490,8 +1492,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         s.link
             .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
         let frame_len = s.link.write_tx_pdu(&mut tx.0);
+        let tx_end = packet
+            .end
+            .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
         // SAFETY: forwarded from this unsafe entry point's caller.
-        let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], packet.end) } {
+        let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
             TxResult::Sent => true,
             TxResult::NotSent => false,
             TxResult::Stopped => return EventEnd::Stopped,

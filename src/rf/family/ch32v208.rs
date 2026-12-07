@@ -1004,6 +1004,16 @@ impl LinkRadio for Ch32v208Radio {
         self.bb_isr();
     }
 
+    // On air the 2M response lands at 155 µs after an empty PDU and 150 µs
+    // after a data PDU; the empty case is pulled back by the difference.
+    fn rx_done_lag_us(&self, air_len: u8) -> u32 {
+        if self.phy_rx == PhyMode::Rate2m && air_len == 0 {
+            5
+        } else {
+            0
+        }
+    }
+
     // Every RX/TX ends here, inside the response window. `.highcode` reaches
     // RAM only when the image links with the highcode script.
     #[cfg_attr(
