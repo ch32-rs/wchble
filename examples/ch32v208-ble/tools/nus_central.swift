@@ -237,7 +237,12 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                               "error": error?.localizedDescription as Any? ?? NSNull()])
         if phase == "cleanup" { exitNow(code: 5, reason: "unexpected_disconnect") }
         guard expected, error == nil else { fail(reason: "unexpected_disconnect"); return }
-        exitNow(code: 0, reason: "nus_round_trip_ok")
+        if connections < options.cycles {
+            emit("cycle_done", ["cycle": connections, "cycles": options.cycles])
+            scan()
+        } else {
+            exitNow(code: 0, reason: "nus_round_trip_ok")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -314,9 +319,11 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor changed: CBCharacteristic,
                     error: Error?) {
-        guard phase != "cleanup", phase != "done", phase != "holding", phase != "cancelling",
-              peripheral.identifier == lockedID,
-              error == nil, let data = changed.value else {
+        // A settled round trip ignores late or retransmitted values.
+        guard phase != "cleanup", phase != "done", phase != "holding", phase != "cancelling" else {
+            return
+        }
+        guard peripheral.identifier == lockedID, error == nil, let data = changed.value else {
             fail(reason: "value_update_failed")
             return
         }
@@ -345,7 +352,9 @@ final class NusTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if options.holdMs > 0 {
             phase = "holding"
             emit("hold_started", ["hold_ms": options.holdMs])
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(options.holdMs)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(options.holdMs)) { [weak self] in
+                // A timeout may have moved the run to cleanup; do not revive it.
+                guard let self, self.phase == "holding", self.lockedID == peripheral.identifier else { return }
                 self.cancel(peripheral)
             }
             return
