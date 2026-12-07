@@ -251,6 +251,10 @@ impl ConnectionBridge {
         if self.disconnecting || self.resetting || self.info.is_none() {
             return 0x0c;
         }
+        // One procedure at a time; a second command must not overwrite it.
+        if self.data_length_request.is_some() {
+            return 0x0c;
+        }
         self.data_length_request = Some((tx_octets, tx_time));
         0
     }
