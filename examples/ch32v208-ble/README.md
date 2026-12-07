@@ -334,7 +334,7 @@ A `wlink dump` leaves the core halted: reset the board before the next run.
 
 Image SHA256 `bdd1dc3f98b09811e16878003e32a1300db211fa168a4f0960f900e298df5c9c`
 (`cargo build --release --features 2m`). The negotiated PHY codes are in
-counters 72/73; every run below ended at 2M/2M.
+counters 72/73; every run on a build with those counters ended at 2M/2M.
 
 | Peer | Runs | Result |
 | --- | --- | --- |
@@ -364,6 +364,41 @@ macOS 64-byte run at 2M/2M, both with `DataLengthUpdated` 1; the macOS run
 reports one `PhyUpdateFailed` with status `0x2a`, a collision with the
 central's own PHY request. `eb60a7b7…` (before the DLE gate fix) passes the
 same way on macOS.
+
+## Review fixes (2026-12-07)
+
+PR #52 review fixes: `0d65075` (shared engine), `bf251d8` (NUS write echo),
+`689c7f6` (macOS client). These images supersede the ones above; the
+measurements above were taken on the earlier builds.
+
+| Build | Image | Board-verified in this round |
+| --- | --- | --- |
+| default | `6eda19d7…` | macOS 5-byte and Android 5-byte round trips |
+| `dle` | `a6911c17…` | built; shared paths covered by host tests |
+| `2m` | `e6f764c6…` | built; shared paths covered by host tests |
+| `dle,2m` | `437e87e7…` | macOS 64-byte and Android 5-byte, both at 2M/2M with `DataLengthUpdated` |
+
+- An accepted `LL_ENC_REQ` now blocks a new DLE/PHY procedure until
+  `LL_ENC_RSP` is queued; an unsent control PDU is held in
+  `deferred_control_tx` instead of being overwritten. Host tests:
+  `a_data_length_request_waits_for_an_accepted_encryption_start`,
+  `an_encryption_start_holds_an_unsent_control_pdu`.
+- A Host DLE request waits for the outstanding response, and a second queued
+  `LE Set Data Length` is rejected (`0x0c`).
+- A remote terminate acknowledged by a retransmission after a CRC-error
+  packet closes on that ACK instead of waiting for supervision.
+- The NUS example validates the write length. A 65-byte Write Request gets
+  ATT error `0x0d`, no notification and is not counted:
+  `GATTSTATS (1,0,0,0,0,0,247,0)`.
+- `nus_central --cycles 2` makes two connections; `--hold-ms 2000` still
+  exits normally after the hold.
+- Counters after the two `dle,2m` connections: `GATTSTATS (2,0,2,2,0,5,23,0)`;
+  V208STATS 69/70/71/72/73/74 = 2/1/2/2/2/0, 75 = `0x2a`; LINKSTATS 28 = 2
+  (terminate ACKs) and close `0x13`.
+- Host tests: `cargo test --features controller` 529 passed;
+  `--features controller,small-ram` 493 passed.
+- The encryption-start and CRC-error paths are host-test only here: this
+  example enables neither encryption nor CRC-error injection.
 
 ## Build / flash
 

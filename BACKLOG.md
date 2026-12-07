@@ -352,6 +352,22 @@ peripheral connection run below, and a minimal NUS GATT server in
   PDUs at 149 µs. `--features dle,2m` (`a35ca596…`) passes 3 Android
   connections and 1 macOS run at 2M/2M with `DataLengthUpdated` 1. The code
   stays behind the `2m` feature flag. See pitfalls #35 and #39.
+- [x] PR #52 review fixes (2026-12-07). The read-only review found a
+  shared-engine race between an accepted `LL_ENC_REQ` and a queued DLE/PHY
+  control PDU, a second Host DLE request that could overlap the first, a
+  remote terminate acknowledged by a CRC-error retransmission that did not
+  close, an over-long NUS write that still echoed the old value, and two
+  macOS client state-machine gaps. Fixed in `0d65075`, `bf251d8`, `689c7f6`;
+  the new regression tests bring the controller suite to 529 and small-ram
+  to 493. Review-fix images: default `6eda19d7…`, `dle` `a6911c17…`, `2m`
+  `e6f764c6…`, `dle,2m` `437e87e7…`. Board-verified: default macOS and
+  Android 5-byte round trips; `dle,2m` macOS 64-byte and Android 5-byte at
+  2M/2M with `DataLengthUpdated` 1 (`GATTSTATS (2,0,2,2,0,5,23,0)`,
+  `LINKSTATS` terminate ACK 2, close `0x13`); a 65-byte write is rejected
+  with ATT `0x0d` and not echoed (`GATTSTATS (1,0,0,0,0,0,247,0)`). The
+  encryption-start and CRC-error branches are host-test only because the
+  example enables neither. Evidence:
+  `local-docs/results/ch32v208-review-20261207/`.
 - [ ] Open for this role: supervision-timeout recovery, connection parameter
   updates, CSA #2, encryption, the 30-minute budget run, and links
   longer than 30 s. The budget terminate path passed with two
