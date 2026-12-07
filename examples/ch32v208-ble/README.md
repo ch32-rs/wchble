@@ -374,8 +374,8 @@ measurements above were taken on the earlier builds.
 | Build | Image | Board-verified in this round |
 | --- | --- | --- |
 | default | `6eda19d7…` | macOS 5-byte and Android 5-byte round trips |
-| `dle` | `a6911c17…` | built; shared paths covered by host tests |
-| `2m` | `e6f764c6…` | built; shared paths covered by host tests |
+| `dle` | `a6911c17…` | macOS 64-byte round trip, `DataLengthUpdated` 1 |
+| `2m` | `e6f764c6…` | macOS 5-byte round trip at PHY 2M/2M |
 | `dle,2m` | `437e87e7…` | macOS 64-byte and Android 5-byte, both at 2M/2M with `DataLengthUpdated` |
 
 - An accepted `LL_ENC_REQ` now blocks a new DLE/PHY procedure until
@@ -395,6 +395,8 @@ measurements above were taken on the earlier builds.
 - Counters after the two `dle,2m` connections: `GATTSTATS (2,0,2,2,0,5,23,0)`;
   V208STATS 69/70/71/72/73/74 = 2/1/2/2/2/0, 75 = `0x2a`; LINKSTATS 28 = 2
   (terminate ACKs) and close `0x13`.
+- Single-feature checks: `2m` V208STATS 69/71/72/73 = 1/0/2/2; `dle`
+  71 = 1 with 69 = 0.
 - Host tests: `cargo test --features controller` 529 passed;
   `--features controller,small-ram` 493 passed.
 - The encryption-start and CRC-error paths are host-test only here: this

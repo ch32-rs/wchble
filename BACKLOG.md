@@ -361,7 +361,8 @@ peripheral connection run below, and a minimal NUS GATT server in
   the new regression tests bring the controller suite to 529 and small-ram
   to 493. Review-fix images: default `6eda19d7…`, `dle` `a6911c17…`, `2m`
   `e6f764c6…`, `dle,2m` `437e87e7…`. Board-verified: default macOS and
-  Android 5-byte round trips; `dle,2m` macOS 64-byte and Android 5-byte at
+  Android 5-byte round trips; `dle` macOS 64-byte with `DataLengthUpdated` 1;
+  `2m` macOS 5-byte at PHY 2M/2M; `dle,2m` macOS 64-byte and Android 5-byte at
   2M/2M with `DataLengthUpdated` 1 (`GATTSTATS (2,0,2,2,0,5,23,0)`,
   `LINKSTATS` terminate ACK 2, close `0x13`); a 65-byte write is rejected
   with ATT `0x0d` and not echoed (`GATTSTATS (1,0,0,0,0,0,247,0)`). The
