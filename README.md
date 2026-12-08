@@ -109,8 +109,8 @@ For on-target RF smoke before Trouble, see
 RF smoke examples. The CH32V208 BLE example
 ([`examples/ch32v208-ble`](examples/ch32v208-ble)) brings up the same init
 chain plus SoftRunner/Trouble Host and runs the shared link engine as a
-connectable scannable advertiser; it has no GATT services yet.
-Verify transmitted packets with a second receiver.
+connectable scannable advertiser; a minimal NUS GATT server (write → notify)
+is new as of 2026-12-06. Verify transmitted packets with a second receiver.
 
 ## Status
 

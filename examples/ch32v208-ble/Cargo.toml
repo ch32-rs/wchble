@@ -6,6 +6,11 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# Opt-in LL features. Off by default: both were still under bring-up.
+dle = []
+2m = []
+
 [dependencies]
 ch32-hal = { path = "../../../ch32-hal", features = [
     "ch32v208wbu6",
@@ -18,7 +23,6 @@ wchble = { path = "../..", features = ["ch32v208", "controller"] }
 # embassy-rs/trouble (main, bt-hci 0.11) until crates.io catches up.
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
     "peripheral",
-    "central",
     "gatt",
     "default-packet-pool",
 ] }
@@ -28,6 +32,8 @@ embassy-executor = { version = "0.10.0", features = [
 ] }
 embassy-time = "0.5.1"
 embassy-futures = "0.1.2"
+embassy-sync = { version = "0.8", default-features = false }
+heapless = "0.9"
 bt-hci = { version = "0.11", default-features = false }
 qingke-rt = "0.8"
 qingke = "0.8"

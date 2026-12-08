@@ -498,10 +498,14 @@ pub struct Session<E: AesEngine> {
     link: LinkSequence,
     control: ControlState,
     pending_control: Option<ControlPdu>,
+    /// Control PDU held back while an encryption start owns the link.
+    deferred_control_tx: Option<ControlPdu>,
     /// Same-event reply captured from `LinkHost::acl_reply`.
     pending_acl_reply: Option<AclReply>,
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
+    /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
+    remote_terminate: Option<u8>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
     terminate_after_control: Option<u8>,
     terminate_requested: Option<u8>,
@@ -571,9 +575,11 @@ impl<E: AesEngine> Session<E> {
             link: LinkSequence::new(),
             control,
             pending_control: None,
+            deferred_control_tx: None,
             pending_acl_reply: None,
             acl_tag: None,
             terminating: None,
+            remote_terminate: None,
             terminate_after_control: None,
             terminate_requested: None,
             update_instant: None,
@@ -737,6 +743,10 @@ impl<E: AesEngine> Session<E> {
     /// True while no encryption exchange or queued PDU owns the link.
     fn encryption_idle(&self) -> bool {
         matches!(self.start.stage(), StartStage::Idle | StartStage::Active)
+            // An accepted LL_ENC_REQ is parsed only on the next step; until
+            // its LL_ENC_RSP is queued, no new procedure may start.
+            && self.pending_enc_req.is_none()
+            && self.enc_rsp_at == 0
             && !self.enc_rsp_queued
             && !self.enc_change_pending
             && self.pending_control.is_none()
@@ -1159,9 +1169,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             s.link
                 .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
             let frame_len = s.link.write_tx_pdu(&mut tx.0);
+            let tx_end = packet
+                .end
+                .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
             // SAFETY: forwarded from this unsafe entry point's caller.
-            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], packet.end) }
-            {
+            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
                 TxResult::Sent => true,
                 TxResult::NotSent => false,
                 TxResult::Stopped => return EventEnd::Stopped,
@@ -1180,6 +1192,12 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             }
             if !sent {
                 return EventEnd::Continue;
+            }
+            // The retransmitted PDU acknowledges a terminate accepted in an
+            // earlier event; close now instead of waiting for supervision.
+            if let Some(reason) = s.remote_terminate.take() {
+                host.stat_inc(STAT_TERMINATED_ACK);
+                return EventEnd::Close(reason);
             }
             let rearm = host
                 .rx_rearm_window_us()
@@ -1255,7 +1273,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         host.stat_inc(STAT_RX_PDUS);
         host.stat_put(STAT_LAST_HEADER, u32::from(header));
         host.stat_put(STAT_LAST_LEN, payload.len() as u32);
-        let mut remote_terminate = None;
         let mut deliver_acl = false;
         match outcome.status {
             RxStatus::Accepted => {
@@ -1341,7 +1358,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                                 // A closing link must not send
                                                 // a business reply it still holds.
                                                 s.pending_acl_reply = None;
-                                                remote_terminate = Some(reason)
+                                                s.remote_terminate = Some(reason);
                                             }
                                             ControlAction::None => {
                                                 if payload[0] == 0 && payload.len() == 12 {
@@ -1460,9 +1477,15 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         s.request_terminate(host, 0x1e, packet.end);
                     }
                 }
+            } else if s.remote_terminate.is_some() {
+                // The peer closed the link: leave the empty continuation that
+                // acknowledges its terminate instead of queueing more traffic.
             } else if let Some(reason) = s.terminate_requested.take() {
                 s.link.queue(3, &[2, reason]).unwrap();
                 s.terminating = Some(reason);
+            } else if s.enc_rsp_at != 0 {
+                // LL_ENC_REQ was accepted; only the empty acknowledgement may
+                // share this window until LL_ENC_RSP is queued.
             } else if let Some(pdu) = s.pending_control.take() {
                 // Ordinary control replies wait for the encryption procedure
                 // to finish; only Empty/TERMINATE PDUs may share that window.
@@ -1485,8 +1508,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         s.link
             .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
         let frame_len = s.link.write_tx_pdu(&mut tx.0);
+        let tx_end = packet
+            .end
+            .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
         // SAFETY: forwarded from this unsafe entry point's caller.
-        let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], packet.end) } {
+        let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
             TxResult::Sent => true,
             TxResult::NotSent => false,
             TxResult::Stopped => return EventEnd::Stopped,
@@ -1563,7 +1589,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             host.stat_inc(STAT_BRIDGE_FAIL);
             return EventEnd::Close(0x1f);
         }
-        if let Some(reason) = remote_terminate {
+        if let Some(reason) = s.remote_terminate.take() {
             host.stat_inc(STAT_TERMINATED_ACK);
             return EventEnd::Close(reason);
         }
@@ -1771,10 +1797,12 @@ pub fn service_dle<E: AesEngine, H: LinkHost<Aes = E>>(
     s: &mut Session<E>,
 ) -> Option<u8> {
     // `service_control` may have left a deferred reply in `pending_control`;
-    // it owns the next event's TX slot.
+    // it owns the next event's TX slot. The response from the previous event
+    // is normally still unacknowledged here: the ACK arrives with the peer's
+    // next packet, and the TX selector only queues a new PDU once it has.
     if !s.conn.established()
-        || s.link.has_outstanding()
         || s.pending_control.is_some()
+        || s.control.data_length.awaiting_rsp()
         || !s.encryption_idle()
     {
         return None;
@@ -2102,6 +2130,11 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
     s: &mut Session<E>,
     now: u32,
 ) -> Option<u8> {
+    // A control PDU held back by the encryption start owns the next free
+    // tick once the procedure has ended.
+    if s.pending_control.is_none() && s.deferred_control_tx.is_some() && s.encryption_idle() {
+        s.pending_control = s.deferred_control_tx.take();
+    }
     let mut reason = service_encryption(host, s);
     if reason.is_none() {
         reason = service_control(host, s, now);
@@ -2205,6 +2238,11 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
         && reached(clock.now_us(), s.enc_rsp_at)
     {
         s.enc_rsp_at = 0;
+        // LL_ENC_RSP owns the slot; an unsent control reply waits for the
+        // procedure to end instead of being overwritten here.
+        if s.deferred_control_tx.is_none() {
+            s.deferred_control_tx = s.pending_control.take();
+        }
         s.pending_control = Some(ControlPdu::new(&s.enc_rsp_payload));
         s.enc_rsp_queued = true;
         host.sec_inc(SEC_ENC_RSP);

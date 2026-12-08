@@ -3235,6 +3235,12 @@ mod tests {
             inject_cmd(0x2022, &[1, 0, 0xf7, 0, 0x48, 0x08]);
             runner.serve_one().await;
             expect_command_complete(0x2022, HCI_SUCCESS, &[1, 0]);
+
+            // A second command must not overwrite the queued request.
+            inject_cmd(0x2022, &[1, 0, 0x40, 0, 0x48, 0x08]);
+            runner.serve_one().await;
+            expect_command_complete(0x2022, HCI_COMMAND_DISALLOWED, &[1, 0]);
+
             assert_eq!(runner.take_data_length_request(), Some((247, 2120)));
             assert_eq!(runner.take_data_length_request(), None);
 

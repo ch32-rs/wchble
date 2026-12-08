@@ -1657,6 +1657,35 @@ fn encryption_requests_are_hoisted_when_the_feature_bit_is_set() {
 }
 
 #[test]
+fn an_encryption_start_holds_an_unsent_control_pdu() {
+    let mut h = Harness::new();
+    let mut req = [0u8; 23];
+    req[0] = 0x03; // LL_ENC_REQ
+    h.session.start.on_enc_req(&req, [0; 8], [0; 4]).unwrap();
+    h.session.enc_rsp_at = 1;
+    h.session.pending_control = Some(ControlPdu::length_req(
+        h.session.control.data_length.local_params(),
+    ));
+
+    let _ = h.step(FINISH);
+
+    let held = h.session.deferred_control_tx.expect("LL_LENGTH_REQ held");
+    assert_eq!(held.as_bytes()[0], 0x14);
+    let rsp = h.session.pending_control.expect("LL_ENC_RSP queued");
+    assert_eq!(rsp.as_bytes()[0], 0x04);
+
+    // Once the procedure is gone, the held PDU gets the slot back.
+    h.session.start.abort();
+    h.session.enc_rsp_queued = false;
+    h.session.enc_rsp_at = 0;
+    h.session.pending_control = None;
+    super::service_pending(&mut h.host, &mut h.session, h.clock.now());
+    let restored = h.session.pending_control.expect("held PDU restored");
+    assert_eq!(restored.as_bytes()[0], 0x14);
+    assert!(h.session.deferred_control_tx.is_none());
+}
+
+#[test]
 fn feature_request_suppression_keeps_the_control_queue_empty() {
     fn pending_after(allowed: bool) -> bool {
         let mut h = Harness::new();
@@ -1676,6 +1705,72 @@ fn feature_request_suppression_keeps_the_control_queue_empty() {
 }
 
 #[test]
+fn a_host_data_length_request_starts_on_a_polled_link() {
+    let mut h = Harness::new();
+    // The central polls every event, so our empty response is still
+    // unacknowledged between events; DLE must still start.
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.link.has_outstanding());
+    h.host.length_requests.push_back((251, 2120));
+    super::service_dle(&mut h.host, &mut h.session);
+    let pdu = h.session.pending_control.expect("LL_LENGTH_REQ queued");
+    assert_eq!(pdu.as_bytes()[0], 0x14);
+    assert_eq!(h.session.length_req_tx, 1);
+}
+
+#[test]
+fn a_data_length_request_waits_for_an_accepted_encryption_start() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+
+    // LL_ENC_REQ accepted in this event; it is parsed on the next step.
+    h.session.pending_enc_req = Some([0; 23]);
+    h.session.enc_rsp_at = h.clock.now().wrapping_add(10_000);
+    h.host.length_requests.push_back((251, 2120));
+    super::service_dle(&mut h.host, &mut h.session);
+
+    assert!(h.session.pending_control.is_none(), "enters no procedure");
+    assert_eq!(h.host.length_requests.len(), 1, "request stays queued");
+    assert_eq!(h.session.length_req_tx, 0, "nothing marked as sent");
+}
+
+#[test]
+fn a_second_data_length_request_waits_for_the_outstanding_response() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+
+    h.host.length_requests.push_back((251, 2120));
+    super::service_dle(&mut h.host, &mut h.session);
+    assert!(h.session.control.data_length.awaiting_rsp());
+
+    // The first request is on air; a second Host command must not overlap.
+    h.session.pending_control = None;
+    h.host.length_requests.push_back((64, 1_000));
+    super::service_dle(&mut h.host, &mut h.session);
+    assert!(h.session.pending_control.is_none(), "no second exchange");
+    assert_eq!(
+        h.host.length_requests.len(),
+        1,
+        "second request stays queued"
+    );
+    assert_eq!(h.session.length_req_tx, 1);
+
+    // The response arrives; the queued command now starts its own exchange.
+    h.session.control.data_length.clear_awaiting_rsp();
+    super::service_dle(&mut h.host, &mut h.session);
+    let pdu = h.session.pending_control.expect("second LL_LENGTH_REQ");
+    assert_eq!(pdu.as_bytes()[0], 0x14);
+    assert_eq!(h.session.length_req_tx, 2);
+    assert!(h.host.length_requests.is_empty());
+}
+
+#[test]
 fn a_remote_terminate_drops_a_held_reply_and_closes() {
     let mut h = Harness::new();
     h.session.pending_acl_reply = Some(AclReply::new(2, &[0x66]).unwrap());
@@ -1688,6 +1783,48 @@ fn a_remote_terminate_drops_a_held_reply_and_closes() {
     assert_eq!(h.radio.sent.len(), 1, "only the acknowledge PDU");
     assert_eq!(h.radio.sent[0][0] & 3, 1, "empty PDU, not the reply");
     assert!(h.session.pending_acl_reply.is_none());
+}
+
+#[test]
+fn a_remote_terminate_survives_a_late_ack() {
+    let mut h = Harness::new();
+    h.session.pending_acl_reply = Some(AclReply::new(2, &[0x66]).unwrap());
+    // The acknowledge cannot go on air in this event.
+    h.radio.late = true;
+    h.radio
+        .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
+
+    // The first event left its spare window queued; start this event clean.
+    h.radio.windows.clear();
+    h.radio
+        .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+    assert_eq!(h.radio.sent.len(), 1, "the late PDU was retransmitted");
+    assert_eq!(h.radio.sent[0][0] & 3, 1, "empty PDU, not a held reply");
+}
+
+#[test]
+fn a_crc_error_retransmission_closes_a_pending_terminate() {
+    let mut h = Harness::new();
+    h.session.pending_acl_reply = Some(AclReply::new(2, &[0x66]).unwrap());
+    h.radio.late = true;
+    h.radio
+        .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
+
+    // The central retransmits, but this packet's CRC is bad; the ACK still
+    // leaves and must close the link instead of waiting for supervision.
+    h.radio.windows.clear();
+    h.radio
+        .push(FakeRadio::bad_frame(std::vec![0x03, 2, 0x02, 0x13]));
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
 }
 
 #[test]

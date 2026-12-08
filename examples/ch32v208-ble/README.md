@@ -5,8 +5,9 @@ the same init chain as [`ch32v208-trouble-adv`](../ch32v208-trouble-adv/README.m
 and drives the shared link engine (`src/ll/link.rs`) through the `LinkRadio`
 backend of `Ch32v208Radio`.
 
-There are no GATT services, no security and no central role; one connection at
-a time. The verified legacy-ADV slice remains `ch32v208-trouble-adv`.
+A minimal GATT server exposes the Nordic UART Service (write → notify echo);
+there is no security and no central role, one connection at a time. The
+verified legacy-ADV slice remains `ch32v208-trouble-adv`.
 
 ## What it does
 
@@ -15,6 +16,9 @@ a time. The verified legacy-ADV slice remains `ch32v208-trouble-adv`.
 3. `Ch32v208Radio::new` + `init`, 1M PHY
 4. `SoftRunner` + Trouble Host with static random address `c1:ff:ee:00:00:42`
 5. Three joined tasks: controller pump, Host runner, advertiser
+6. On accept, `with_attribute_server` runs the Host's per-connection GATT loop:
+   GAP (`ch32v208-gatt`), GATT and NUS services; a write to NUS RX
+   (`6e400002…`) is echoed as a notification on NUS TX (`6e400003…`)
 
 Each advertising event sends `ADV_IND` on 37/38/39 and then opens a 600 µs
 listen window for `SCAN_REQ` / `CONNECT_IND`. `SCAN_RSP` goes out one T_IFS
@@ -33,8 +37,8 @@ SDI markers: `wchble ch32v208 ble framework`, `chip CH32V208WBU6`,
 
 ## Board counters
 
-`V208STATS`, `LINKSTATS` and `SCAN_RSP_TX` are `#[no_mangle]` statics. Get
-their addresses with `llvm-nm` on the ELF, then read them with
+`V208STATS`, `LINKSTATS`, `GATTSTATS` and `SCAN_RSP_TX` are `#[no_mangle]`
+statics. Get their addresses with `llvm-nm` on the ELF, then read them with
 `wlink -d <probe> dump <addr> <len>`.
 
 `V208STATS`:
@@ -57,6 +61,9 @@ their addresses with `llvm-nm` on the ELF, then read them with
 | 60 / 61 | listen arm after ADV end / TX-to-stop, µs | 62 / 63 | executor wake lateness / miss offset, µs |
 | 64 | budget terminate requested | 65 | park site (1 link, 2–6 advertising, 7 budget close) |
 | 66 / 67 / 68 | spawn failure: controller / host / advertiser | | |
+| 69 / 70 / 71 | `PhyUpdated` events / PHY request or `PhyUpdateFailed` events / `DataLengthUpdated` events | | |
+| 72 / 73 / 74 | Last negotiated TX PHY / RX PHY code (1 = 1M, 2 = 2M) / DLE request failures | | |
+| 75 | Last `PhyUpdateFailed` HCI status | | |
 
 `LINKSTATS` (shared engine):
 
@@ -68,6 +75,18 @@ their addresses with `llvm-nm` on the ELF, then read them with
 | 16 | connection events | 37 | close reason |
 | 17 / 18 | RX PDUs / TX ok | 41 | accepted PDUs |
 | 19 / 20 | TX late / TX error | 56 / 57 | TX pre / post latency, µs |
+
+`GATTSTATS`:
+
+| Slot | Meaning |
+| --- | --- |
+| 0 | connections accepted by the GATT loop |
+| 1 | reads (not counted yet) |
+| 2 / 3 | NUS RX writes / TX notifications sent |
+| 4 | writes while TX was not subscribed |
+| 5 | last write length |
+| 6 | last ATT MTU (23 = no exchange) |
+| 7 | notification errors |
 
 Reading counters halts the core and breaks the radio until the next reset, so
 the order is: reset → run → one dump at the end → reset. Do not leave SDI
@@ -82,8 +101,12 @@ and an Android peer treated 37% of the responses as lost. With the lead the
 T_IFS is 150.2–150.4 µs (149–152). The lead is a per-board calibration; re-measure
 after changing the board or the PHY.
 
-The hot path runs from flash: the default link script keeps `.highcode` in
-flash. On this board it met the timing with a 15 µs TX pre-latency.
+The hot path runs from the low end of flash: `hot-low.x` places `.highcode`
+right after the vector table, because the default script appends it after
+`.text`. Code above the 128K flash boundary runs about 20x slower per loop
+iteration on this board: the same 10k-iteration loop took 626 µs at `0x0f9f4`
+and 12.7 ms at `0x21bb4`. The GATT image is 172K, so the default placement put
+`connection_event` and `write_tx_pdu` past that boundary.
 
 ## Verified on 2026-12-06
 
@@ -204,14 +227,187 @@ T_IFS.
 - Slot 60 is left untouched when the listen window was never armed instead of
   recording a wrapped "0 − tx_end" value.
 
-## Known behavior with a GATT client
+## GATT milestone (2026-12-06)
 
-The example has no ATT/GATT server: it registers no services and does not run
-the Host's per-connection loop, so ATT requests go unanswered. A client that
-discovers services stays connected until its own timeout while the link keeps
-running events. On 2026-12-05 an Android client connected in 0.6 s, got no
-service-discovery result, and disconnected after 30 s with status 22; the
-board served 621 events in that window.
+Current image SHA256 `1416c17a2d4c922ebd2bfa94379e6e696ac8b68e3f6a4931934365d856909a3c`
+(430848-byte ELF; adds a readable NUS RX on top of the terminate fix below).
+`dev.wchble.probe` on the OnePlus CPH2411 connected, discovered GAP (name
+`ch32v208-gatt`), GATT and NUS, enabled TX notifications, wrote `68656c6c6f`
+to RX and received the same bytes back as a notification.
+
+The first acceptance image `e200ea65…` passed two Android runs but closed with
+`0x08` after the peer's terminate. `LINKSTATS[38]` (last control) was 2, so the
+board had received `LL_TERMINATE_IND`; the cause was the peripheral engine
+keeping the remote terminate in an event-local and dropping it when that
+event's ACK transmit returned `NotSent`. A retransmitted terminate was then a
+duplicate and no close was scheduled, so the link waited for supervision.
+`Session::remote_terminate` now survives the late TX, suppresses further
+traffic while pending, and closes after the ACK is sent. Regression test
+`a_remote_terminate_survives_a_late_ack` fails without the fix.
+
+Terminate-fix image runs (`4fee955c…`): GATT echo `GATTSTATS (1,0,1,1,0,5,23,0)`, `LINKSTATS` close
+`0x13` (19), `TERMINATED_ACK` 1, `SUPERVISION` 0, 295 events, 0 stop failures,
+park site 0; a connection-only control run also closes `0x13` (298 events).
+The pre-fix capture contains `CONNECT_IND`, the GAP/GATT/NUS discovery, the
+CCCD write `0100`, the Write Request/Response and the notification, then the
+terminate and re-advertising on the same boot.
+
+macOS cross-check: `tools/nus_central.swift` (`swiftc -O nus_central.swift`)
+connects by name, discovers NUS, subscribes to TX, writes a 5-byte payload
+(`--length 1...64`), reads RX back, then waits for the echo. Two write/notify runs passed;
+CoreBluetooth requested ATT MTU 185 and the board reported
+`last_att_mtu=185`; both links closed `0x13` with `TERMINATED_ACK` 1 and
+`SUPERVISION` 0, and the board re-advertised 0.8 s after the terminate.
+CoreBluetooth did not return the GAP service when asked for it together with
+NUS, so the device-name read was skipped; reads are exercised through the NUS
+RX characteristic instead.
+
+Read image `1416c17a…`: NUS RX is Read+Write (no new attribute), so
+`AttributeTable` stays at 12 entries. The `mac-read` run did 1 read, 1 write,
+1 notification and 1 subscription at MTU 185; an Android regression (`gatt5`)
+still did 1 write and 1 notification at MTU 23. Both closed `0x13` with
+`TERMINATED_ACK` 1 and `SUPERVISION` 0. A DIS service does not fit this
+table: adding it panicked in Trouble's `attributes.push(...).unwrap()`, and
+that attempt was reverted.
+
+Limits: one connection, MTU 185 on macOS / 23 on Android, no security, and no
+service beyond GAP/GATT/NUS. Raw logs, pcap, counters and the ELF are
+local-only under `local-docs/results/ch32v208-gatt-20261206/`.
+
+## Optional LL features
+
+`--features dle` reports `LE Data Length Extension` and calls
+`update_data_length(251, 2120)` on accept; `--features 2m` reports
+`LE 2M PHY` and requests `set_phy(Le2M)`. Both are off by default.
+
+## DLE milestone (2026-12-07)
+
+Image SHA256 `325a911a299fdb6818a00b43deb155a9bd6e5fb407074f420604cdb1a56a2406`
+(`cargo build --release --features dle`). The board accepts the 64-byte
+payload that used to fail the T-IFS window, and it starts the DLE procedure
+itself when the Host asks for it.
+
+| Run | Peer | Payload | Result |
+| --- | --- | --- | --- |
+| 1 run on the image above | CoreBluetooth | 64 B | 1 write, 1 notification, 1 read, 1 subscription, `nus_round_trip_ok` |
+| 3 connections on the image above | Android `dev.wchble.probe` | 5 B | each ends with `DataLengthUpdated` 1, close `0x13`, `SUPERVISION` 0 |
+| 2 runs on `40cea365…`, the same source before the DLE gate fix | CoreBluetooth | 64 B | 2/2 `nus_round_trip_ok` |
+| 1 run on `da5d2e68…`, before rustfmt | CoreBluetooth | 64 B | `nus_round_trip_ok`; the next two attempts timed out scanning, see below |
+| 9 runs on the earlier build `0a028846…` of the same path | CoreBluetooth | 64 B | 9/9 `nus_round_trip_ok`, four with a kept client log; the sniffer capture is from this build |
+| Control, same path | CoreBluetooth | 5 B | 1 write, 1 notification, 1 read, `nus_round_trip_ok` |
+
+On the pre-fix builds the board's own `LL_LENGTH_REQ` was never sent: the
+Host request waited for a link with no outstanding response, which a
+continuously polled link never has between events. `DataLengthUpdated`
+therefore only appeared when the central started the procedure (macOS does;
+Android does not), so `--features dle` was inert on Android. `service_dle`
+now queues the request the way the PHY request does; the TX selector still
+only emits it after the peer acknowledges the previous PDU. Host test
+`a_host_data_length_request_starts_on_a_polled_link`.
+
+On `da5d2e68…` the run after the passing one timed out scanning twice in a
+row while the board was advertising on air; the previous client binary
+connected, and the same binary passed on the later images.
+
+Board counters after a single 64-byte macOS connection: `GATTSTATS
+(1,0,1,1,0,64,247,0)` — ATT MTU 247, last write length 64, no notification
+errors; 37–38 events, 33 RX PDUs, 27 TX ok, 6 TX late, `TERMINATED_ACK` 1,
+close `0x13`, `SUPERVISION` 0 and `DataLengthUpdated` 1. The Android runs
+keep ATT MTU 23 (`(1,0,1,1,0,5,23,0)`), 184–186 events, and also end with
+`DataLengthUpdated` 1 and close `0x13`. A reset zeroes the counters, so a
+dump taken later in the overnight session, `(5,0,5,5,0,64,247,0)`, counts
+five connections since the last reset; four of them have no kept client log.
+
+nRF sniffer capture (`local-docs/results/ch32v208-dle-20261207/dle-mac.pcap`):
+the board sent a 71-byte LL data PDU (the 64-byte notification) and a 69-byte
+PDU (the 64-byte read response). Measured from the sniffer's packet deltas,
+T-IFS is 150–151 µs after every packet length, against 155 µs without the air
+lead.
+
+The 6 late transmits per connection are not the long-PDU path: the 5-byte
+control run on the same image gives the same 6 late out of 27 transmits, and
+the pre-DLE images recorded 21–27 late per ~300 events.
+
+A `wlink dump` leaves the core halted: reset the board before the next run.
+
+## 2M PHY milestone (2026-12-07)
+
+Image SHA256 `bdd1dc3f98b09811e16878003e32a1300db211fa168a4f0960f900e298df5c9c`
+(`cargo build --release --features 2m`). The negotiated PHY codes are in
+counters 72/73; every run on a build with those counters ended at 2M/2M.
+
+| Peer | Runs | Result |
+| --- | --- | --- |
+| Android `dev.wchble.probe`, hold 3–5 s, 5-byte write | 5 on `3086fcdb…`, 3 on `cc28b1b0…`, 5 on `8d9e0294…`, 3 on `234775b9…`, 2 on the image above | 18/18 GATT round trip, close `0x13`, `SUPERVISION` 0 |
+| macOS `nus_central`, 64-byte write | 3 on `8d9e0294…`, 1 on `234775b9…`, 1 on the image above | 5/5 `nus_round_trip_ok`, ATT MTU 247 |
+| macOS `nus_central`, 5-byte write | 1 on `3086fcdb…`, 1 on `cc28b1b0…` | 2/2 `nus_round_trip_ok` |
+
+`8d9e0294…` and `234775b9…` are earlier builds of the same source; the
+on-air measurement below was taken on `8d9e0294…`. The first build
+(`3086fcdb…`) had no PHY code counters, so those runs are known to have
+completed a PHY update, not to have ended at 2M/2M.
+
+On air (nRF sniffer), the first 2M images answered an empty PDU at
+155–156 µs T-IFS (26 samples) and a data PDU at 149–150 µs (11 samples),
+while 1M was 150–151 µs throughout. `LinkRadio::rx_done_lag_us` pulls the
+empty-PDU case back 5 µs at 2M: on `8d9e0294…` the same measurement gives
+150–153 µs after an empty PDU (78 samples) and 148–152 µs after a data PDU.
+Android duplicates and retransmits fell from 96–176 per connection to 17–18.
+
+The same holds on Android: one 2M connection was followed for 5 s
+(`2m-android-sniff1.pcap`, image `234775b9…`) and after 15 central empty
+PDUs the board answered at 150–152 µs; central data PDUs were answered at
+149 µs (9 samples).
+
+`--features dle,2m` (image `a35ca596…`) passes 3 Android connections and 1
+macOS 64-byte run at 2M/2M, both with `DataLengthUpdated` 1; the macOS run
+reports one `PhyUpdateFailed` with status `0x2a`, a collision with the
+central's own PHY request. `eb60a7b7…` (before the DLE gate fix) passes the
+same way on macOS.
+
+## Review fixes (2026-12-07)
+
+PR #52 review fixes: `0d65075` (shared engine), `bf251d8` (NUS write echo),
+`689c7f6` (macOS client). These images supersede the ones above; the
+measurements above were taken on the earlier builds.
+
+| Build | Image | Board-verified in this round |
+| --- | --- | --- |
+| default | `6eda19d7…` | macOS 5-byte and Android 5-byte round trips |
+| `dle` | `a6911c17…` | macOS 64-byte round trip, `DataLengthUpdated` 1 |
+| `2m` | `e6f764c6…` | macOS 5-byte round trip at PHY 2M/2M |
+| `dle,2m` | `437e87e7…` | macOS 64-byte and Android 5-byte, both at 2M/2M with `DataLengthUpdated` |
+
+- An accepted `LL_ENC_REQ` now blocks a new DLE/PHY procedure until
+  `LL_ENC_RSP` is queued; an unsent control PDU is held in
+  `deferred_control_tx` instead of being overwritten. Host tests:
+  `a_data_length_request_waits_for_an_accepted_encryption_start`,
+  `an_encryption_start_holds_an_unsent_control_pdu`.
+- A Host DLE request waits for the outstanding response, and a second queued
+  `LE Set Data Length` is rejected (`0x0c`).
+- A remote terminate acknowledged by a retransmission after a CRC-error
+  packet closes on that ACK instead of waiting for supervision.
+- The NUS example validates the write length. A 65-byte Write Request gets
+  ATT error `0x0d`, no notification and is not counted:
+  `GATTSTATS (1,0,0,0,0,0,247,0)`.
+- `nus_central --cycles 2` makes two connections; `--hold-ms 2000` still
+  exits normally after the hold.
+- Counters after the two `dle,2m` connections: `GATTSTATS (2,0,2,2,0,5,23,0)`;
+  V208STATS 69/70/71/72/73/74 = 2/1/2/2/2/0, 75 = `0x2a`; LINKSTATS 28 = 2
+  (terminate ACKs) and close `0x13`.
+- Single-feature checks: `2m` V208STATS 69/71/72/73 = 1/0/2/2; `dle`
+  71 = 1 with 69 = 0.
+- Stability repeat on `dle,2m` `437e87e7…` (2026-12-08): macOS `--cycles 3`
+  64-byte plus 3 Android 5-byte connections, 6/6 passed. That batch recorded
+  1399 CRC errors; a control pair right afterwards recorded 10, and no protocol
+  failure occurred, so the cause is not attributed to the image.
+- Host tests: `cargo test --features controller` 529 passed;
+  `--features controller,small-ram` 493 passed.
+- The encryption-start path (`LL_ENC_REQ` → `LL_ENC_RSP` → start) is
+  board-verified on CH585 with the same shared engine
+  (`local-docs/results/ch585-secure-smoke-20261208.md`); the control-PDU
+  collision and the CRC-error terminate branch remain host-test only, because
+  this example injects neither.
 
 ## Build / flash
 
