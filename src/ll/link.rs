@@ -14,7 +14,9 @@ use crate::crypto::BLE_MIC_LEN;
 use crate::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxTag};
 use crate::hci::runner::LtkReply;
 use crate::ll::acl::{LinkSequence, RxStatus};
-use crate::ll::conn::{ChannelSelectionAlgorithm, ConnError, ConnectParams, PeripheralConnection};
+use crate::ll::conn::{
+    ChannelSelectionAlgorithm, ConnError, ConnectParams, ConnectionUpdate, PeripheralConnection,
+};
 use crate::ll::ctrl::{
     termination_reason, ControlAction, ControlPdu, ControlState, EncReq, LocalVersion,
     FEATURE_LE_ENCRYPTION,
@@ -1865,6 +1867,52 @@ pub fn service_phy<E: AesEngine, H: LinkHost<Aes = E>>(
     None
 }
 
+/// Start a Host-requested connection update once the link can carry it.
+///
+/// The Peripheral sends `LL_CONNECTION_UPDATE_IND`; the Instant is six events
+/// ahead so the central receives the PDU and can acknowledge it first (Core
+/// Vol 6 Part B 5.1.1). Completion is reported to the Host when the counter
+/// reaches that Instant through `report_update_instant`.
+pub fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(
+    host: &mut H,
+    s: &mut Session<E>,
+) -> Option<u8> {
+    if !s.conn.established()
+        || s.pending_control.is_some()
+        || !s.encryption_idle()
+        || s.update_instant.is_some()
+        || s.update_report.is_some()
+    {
+        return None;
+    }
+    let Some((min, max, latency, timeout)) = host.take_connection_update() else {
+        return None;
+    };
+    let interval = min.max(0x0006).min(max);
+    let instant = s.conn.event_counter().wrapping_add(6);
+    let update = ConnectionUpdate {
+        win_size: 1,
+        win_offset: 0,
+        interval,
+        latency,
+        timeout,
+        instant,
+    };
+    match s.conn.schedule_update(update) {
+        Ok(()) => {
+            s.pending_control = Some(ControlPdu::connection_update(&update));
+            s.update_instant = Some(instant);
+        }
+        Err(_) => {
+            // The Host command already completed with status 0; a collision
+            // still has to produce its completion event with the live values.
+            let p = s.conn.params;
+            host.connection_updated(p.interval, p.latency, p.timeout);
+        }
+    }
+    None
+}
+
 /// Report a PHY completion that is not tied to an Instant (collision).
 fn service_phy_report<E: AesEngine, H: LinkHost<Aes = E>>(host: &mut H, s: &mut Session<E>) {
     if let Some(status) = s.control.take_phy_status() {
@@ -2054,7 +2102,12 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             s.pending_control = Some(pdu);
                         }
                         ControlAction::Terminate(reason) => {
-                            s.request_terminate(host, reason, rx.end)
+                            // Mirror the plaintext path. The event's response
+                            // already acknowledged the peer; close on its next
+                            // PDU instead of sending a terminate nobody waits
+                            // for.
+                            s.pending_acl_reply = None;
+                            s.remote_terminate = Some(reason);
                         }
                         ControlAction::None => {
                             if plain[0] == 0 && len == 12 {
@@ -2147,6 +2200,9 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     if reason.is_none() {
         reason = service_phy(host, s);
+    }
+    if reason.is_none() {
+        reason = service_update(host, s);
     }
     if reason.is_none() {
         reason = prefetch_encrypted(host, s);

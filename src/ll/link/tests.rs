@@ -1828,6 +1828,65 @@ fn a_crc_error_retransmission_closes_a_pending_terminate() {
 }
 
 #[test]
+fn an_encrypted_remote_terminate_closes_on_the_peer_reason() {
+    const LTK: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    const SKDS: [u8; 8] = [0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+    const IVS: [u8; 4] = [0x55, 0x66, 0x77, 0x88];
+
+    let mut h = Harness::new();
+    let session = SessionKey::from_parts(&LTK, &[0x12; 8], &SKDS, &[0x34; 4], &IVS);
+    let mut local = Encryption::new(
+        session.clone(),
+        EncRole::Peripheral,
+        Aes128::new(session.key()),
+    );
+    local.enable_tx();
+    local.enable_rx();
+    h.session.enc = Some(local);
+    h.session.enc_active = true;
+    h.session.rx_encrypted = true;
+
+    // The Central's encrypted LL_TERMINATE_IND is parsed after the event.
+    let mut peer = Encryption::new(
+        session.clone(),
+        EncRole::Central,
+        Aes128::new(session.key()),
+    );
+    peer.enable_tx();
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let len = peer.encrypt(0x03, &[0x02, 0x13], &mut wire).unwrap();
+    let mut frame = std::vec![peer_header(3, false, false), len as u8];
+    frame.extend_from_slice(&wire[..len]);
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    let mut control = Control::Continue;
+    for _ in 0..10 {
+        control = h.step(FINISH);
+        if h.host.stats[STAT_RX_PDUS] > 0 {
+            break;
+        }
+    }
+    assert_eq!(control, Control::Continue);
+    assert_eq!(h.session.remote_terminate, Some(0x13));
+
+    // The Central acknowledges our empty response: close with its reason.
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(std::vec![0x0d, 0x00]));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..10 {
+        control = h.step(FINISH);
+        if control != Control::Continue {
+            break;
+        }
+    }
+    assert_eq!(control, Control::Closed(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[test]
 fn establishment_limit_closes_at_the_configured_event_and_counts_once() {
     let mut h = Harness::new();
     h.host.establishment_limit = Some(6);
@@ -3101,4 +3160,50 @@ fn set_phy_prefs_seeds_the_link_preferences() {
         (h.session.control.phy_pref_tx, h.session.control.phy_pref_rx),
         (3, 1)
     );
+}
+
+#[test]
+fn host_update_is_sent_as_a_connection_update_ind() {
+    let mut h = Harness::new();
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    let counter = h.session.conn.event_counter();
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+
+    assert_eq!(service_update(&mut h.host, &mut h.session), None);
+    let instant = counter.wrapping_add(6);
+    assert_eq!(h.session.update_instant, Some(instant));
+    let pdu = h.session.pending_control.take().expect("update IND queued");
+    let bytes = pdu.as_bytes();
+    assert_eq!(bytes.len(), 12);
+    assert_eq!(&bytes[..2], &[0x00, 1]);
+    assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]), 0);
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 0x0018);
+    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0);
+    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 0x0190);
+    assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), instant);
+}
+
+#[test]
+fn update_collision_completes_with_the_live_parameters() {
+    let mut h = Harness::new();
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    let counter = h.session.conn.event_counter();
+    // A map update already owns the procedure.
+    h.session
+        .conn
+        .schedule_update(crate::ll::conn::ConnectionUpdate {
+            win_size: 1,
+            win_offset: 0,
+            interval: 0x0024,
+            latency: 0,
+            timeout: 0x0190,
+            instant: counter.wrapping_add(3),
+        })
+        .unwrap();
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+
+    assert_eq!(service_update(&mut h.host, &mut h.session), None);
+    assert!(h.session.pending_control.is_none());
+    assert!(h.session.update_instant.is_none());
+    assert_eq!(h.host.updates.len(), 1);
 }

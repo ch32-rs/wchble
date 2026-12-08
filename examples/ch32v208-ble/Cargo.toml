@@ -7,9 +7,18 @@ edition = "2021"
 publish = false
 
 [features]
+default = []
 # Opt-in LL features. Off by default: both were still under bring-up.
 dle = []
 2m = []
+# P0: LE Security Connections Just Works, bonding and the persisted bond list.
+# RustCrypto supplies the SMP AES-128 CMAC and P-256 ECDH; the RNG driver in
+# this example is seeded from measured ADC noise.
+secure = [
+    "trouble-host/security",
+    "dep:embassy-crypto",
+    "dep:embassy-crypto-rustcrypto",
+]
 
 [dependencies]
 ch32-hal = { path = "../../../ch32-hal", features = [
@@ -25,6 +34,8 @@ trouble-host = { path = "../../../trouble/host", default-features = false, featu
     "peripheral",
     "gatt",
     "default-packet-pool",
+    # P1: accept the central's L2CAP connection parameter update request.
+    "connection-params-update",
 ] }
 embassy-executor = { version = "0.10.0", features = [
     "platform-spin",
@@ -35,9 +46,18 @@ embassy-futures = "0.1.2"
 embassy-sync = { version = "0.8", default-features = false }
 heapless = "0.9"
 bt-hci = { version = "0.11", default-features = false }
+# Flash program/erase must not be interrupted on this part.
+critical-section = "1"
 qingke-rt = "0.8"
 qingke = "0.8"
 static_cell = "2.1"
+# Same pinned Embassy revision as the local Trouble checkout.
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
 
 [profile.release]
 strip = false

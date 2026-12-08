@@ -5,10 +5,16 @@
 #![no_main]
 
 use core::cell::UnsafeCell;
+#[cfg(feature = "secure")]
+use core::future::pending;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use ch32_hal as hal;
+#[cfg(feature = "secure")]
+use ch32_hal::adc::{Adc, Pga, SampleTime, Temperature};
+#[cfg(feature = "secure")]
+use ch32_hal::flash::Flash;
 use ch32_hal::interrupt;
 use ch32_hal::rcc::{
     AHBPrescaler, APBPrescaler, Config as RccConfig, HsPllSource, Hse, HseMode, LsConfig, Pll,
@@ -17,6 +23,8 @@ use ch32_hal::rcc::{
 use ch32_hal::time::Hertz;
 use ch32_hal::try_println as println;
 use embassy_executor::Spawner;
+#[cfg(feature = "secure")]
+use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
@@ -28,8 +36,9 @@ use wchble::crypto::Aes128;
 use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
-#[cfg(any(feature = "dle", feature = "2m"))]
-use wchble::ll::ctrl::feature_bits;
+use wchble::ll::ctrl::FEATURE_LE_CSA2;
+#[cfg(feature = "secure")]
+use wchble::ll::ctrl::FEATURE_LE_ENCRYPTION;
 #[cfg(feature = "2m")]
 use wchble::ll::ctrl::FEATURE_LE_2M_PHY;
 #[cfg(feature = "dle")]
@@ -65,17 +74,47 @@ const CAPTURE_US: u32 = 500;
 /// Hard cap on one connection, counted from acceptance.
 const BUDGET_US: u32 = 30 * 60 * 1_000_000;
 
-#[cfg(all(feature = "dle", feature = "2m"))]
-const LOCAL_FEATURES: [u8; 8] =
-    feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION, FEATURE_LE_2M_PHY]);
-#[cfg(all(feature = "dle", not(feature = "2m")))]
-const LOCAL_FEATURES: [u8; 8] = feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION]);
-#[cfg(all(not(feature = "dle"), feature = "2m"))]
-const LOCAL_FEATURES: [u8; 8] = feature_bits(&[FEATURE_LE_2M_PHY]);
-#[cfg(not(any(feature = "dle", feature = "2m")))]
-const LOCAL_FEATURES: [u8; 8] = [0; 8];
+/// NUS RX is readable/writable only after encryption in secure builds.
+#[cfg(feature = "secure")]
+const VALUE_PERMISSION: PermissionLevel = PermissionLevel::EncryptionRequired;
+#[cfg(not(feature = "secure"))]
+const VALUE_PERMISSION: PermissionLevel = PermissionLevel::Allowed;
+
+/// Delay the Peripheral Security Request so the central's own pairing flow
+/// starts first (Android's GATT client has no SMP idle callback).
+#[cfg(feature = "secure")]
+const SECURITY_REQUEST_DELAY_MS: u64 = 2_000;
+
+/// CSA #2 is always offered; encryption and the optional LL procedures only
+/// when their feature is built.
+const LOCAL_FEATURES: [u8; 8] = {
+    let mut out = [0u8; 8];
+    out[(FEATURE_LE_CSA2 / 8) as usize] |= 1 << (FEATURE_LE_CSA2 % 8);
+    #[cfg(feature = "dle")]
+    {
+        out[(FEATURE_LE_DATA_LENGTH_EXTENSION / 8) as usize] |=
+            1 << (FEATURE_LE_DATA_LENGTH_EXTENSION % 8);
+    }
+    #[cfg(feature = "2m")]
+    {
+        out[(FEATURE_LE_2M_PHY / 8) as usize] |= 1 << (FEATURE_LE_2M_PHY % 8);
+    }
+    #[cfg(feature = "secure")]
+    {
+        out[(FEATURE_LE_ENCRYPTION / 8) as usize] |= 1 << (FEATURE_LE_ENCRYPTION % 8);
+    }
+    out
+};
 
 type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
+
+/// One connection, ATT + LE signaling channels, and a bond table sized to the
+/// persisted list. Without `secure` the bond storage is not compiled in.
+#[cfg(feature = "secure")]
+type Resources =
+    HostResources<DefaultPacketPool, 1, 2, 1, { wchble::storage::bond::MAX_BONDS }>;
+#[cfg(not(feature = "secure"))]
+type Resources = HostResources<DefaultPacketPool, 1, 1>;
 
 static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
@@ -85,7 +124,7 @@ static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
 static RSP_BUF: StaticCell<[u8; 16]> = StaticCell::new();
 static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Ch32v208Radio> = StaticCell::new();
-static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
+static RESOURCES: StaticCell<Resources> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 static STACK: StaticCell<BleStack> = StaticCell::new();
 
@@ -108,6 +147,29 @@ static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
 #[used]
 pub static GATTSTATS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
+#[cfg(feature = "secure")]
+use embassy_crypto_rustcrypto as _;
+#[cfg(feature = "secure")]
+mod bond_store;
+#[cfg(feature = "secure")]
+mod rng;
+
+/// Bonding and connection-update counters; the slot map is in README.md.
+#[cfg(feature = "secure")]
+#[no_mangle]
+#[used]
+pub static BONDSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
+#[cfg(feature = "secure")]
+fn bond_set(slot: usize, value: u32) {
+    BONDSTATS[slot].store(value, Ordering::Relaxed);
+}
+
+#[cfg(feature = "secure")]
+fn bond_inc(slot: usize) {
+    BONDSTATS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
 fn gatt_inc(slot: usize) {
     GATTSTATS[slot].fetch_add(1, Ordering::Relaxed);
 }
@@ -122,6 +184,39 @@ fn stat(slot: usize, value: u32) {
 
 fn stat_add(slot: usize) {
     V208STATS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+fn lstat(slot: usize, value: u32) {
+    LINKSTATS[slot].store(value, Ordering::Relaxed);
+}
+
+fn lstat_add(slot: usize) {
+    LINKSTATS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+fn lstat_or(slot: usize, bits: u32) {
+    LINKSTATS[slot].fetch_or(bits, Ordering::Relaxed);
+}
+
+/// Save failures are rare; keep the reason readable from the counter dump.
+#[cfg(feature = "secure")]
+fn note_store_error(error: wchble::storage::StoreError) {
+    use wchble::storage::{FlashError, StoreError};
+    let code = match error {
+        StoreError::Flash(FlashError::OutOfRange) => 1,
+        StoreError::Flash(FlashError::Busy) => 2,
+        StoreError::Flash(FlashError::Timeout) => 3,
+        StoreError::Flash(FlashError::Verify) => 4,
+        StoreError::PayloadTooLarge { .. } => 5,
+        StoreError::BufferTooSmall { .. } => 6,
+        StoreError::Injected => 7,
+        StoreError::BadFormat => 8,
+    };
+    lstat(14, code);
+    lstat(
+        39,
+        crate::bond_store::LAST_FLASH_ERROR.load(Ordering::Relaxed),
+    );
 }
 
 /// Current stack pointer, for locating the controller task's high-water mark.
@@ -156,6 +251,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 #[used]
 static LINKSTATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
+/// Shared-link security counters (SEC_* slots), incl. `SEC_LAST_ERROR`.
+#[no_mangle]
+#[used]
+pub static SECSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
 /// Example-side extras for the shared Peripheral engine. No security, no
 /// persistence, no app future: the Host runs as a separate embassy task.
 struct Extras;
@@ -164,7 +264,7 @@ impl LinkExtras for Extras {
     type Aes = Aes128;
 
     fn local_features(&self) -> [u8; 8] {
-        [0; 8]
+        LOCAL_FEATURES
     }
 
     fn stat_inc(&mut self, slot: usize) {
@@ -180,8 +280,16 @@ impl LinkExtras for Extras {
     fn stat_get(&self, slot: usize) -> u32 {
         LINKSTATS.get(slot).map_or(0, |s| s.load(Ordering::Relaxed))
     }
-    fn sec_inc(&mut self, _slot: usize) {}
-    fn sec_put(&mut self, _slot: usize, _value: u32) {}
+    fn sec_inc(&mut self, slot: usize) {
+        if let Some(s) = SECSTATS.get(slot) {
+            s.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn sec_put(&mut self, slot: usize, value: u32) {
+        if let Some(s) = SECSTATS.get(slot) {
+            s.store(value, Ordering::Relaxed);
+        }
+    }
 
     fn trace(
         &mut self,
@@ -206,8 +314,40 @@ impl LinkExtras for Extras {
         }
     }
 
-    fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
-    fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
+    fn diag_acl_raw(&mut self, _llid: u8, payload: &[u8], ciphertext: bool) {
+        if ciphertext || payload.len() < 5 {
+            return;
+        }
+        match u16::from_le_bytes([payload[2], payload[3]]) {
+            0x0006 => {
+                // Slot 44 belongs to the shared engine, so SMP counts live at
+                // 50/45; the bitmasks keep the opcode sequence per run.
+                lstat_add(50);
+                lstat(45, u32::from(payload[4]));
+                lstat_or(53, 1 << payload[4].min(31));
+            }
+            0x0004 => lstat_add(48),
+            _ => {}
+        }
+    }
+    fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {
+        lstat_add(13);
+    }
+    fn diag_acl_tx(&mut self, _llid: u8, payload: &[u8]) {
+        lstat_add(61);
+        if payload.len() < 5 {
+            return;
+        }
+        match u16::from_le_bytes([payload[2], payload[3]]) {
+            0x0006 => {
+                lstat_add(46);
+                lstat(47, u32::from(payload[4]));
+                lstat_or(22, 1 << payload[4].min(31));
+            }
+            0x0004 => lstat_add(49),
+            _ => {}
+        }
+    }
     fn diag_control_opcode(&mut self, _opcode: u8) {}
     fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
     fn note_rx_frame(&mut self, _len: usize) {}
@@ -353,6 +493,11 @@ async fn controller_task(
         sp_min = sp_min.min(sp());
         stat(26, sp_min);
         let _ = soft.pump_once();
+        // Diagnostic: does the Host ever hand ACL data to the controller?
+        lstat(10, u32::from(soft.ll.adv.chsel));
+        if soft.link_bridge(0).is_some_and(|b| b.has_tx_acl()) {
+            lstat_add(62);
+        }
         stat(7, soft.last_command_failure().unwrap_or(0));
         for (i, cmd) in soft.command_log().iter().enumerate() {
             stat(8 + i, *cmd);
@@ -656,14 +801,21 @@ async fn controller_task(
 #[embassy_executor::task]
 async fn host_task(stack: &'static BleStack) -> ! {
     let mut runner = stack.runner();
-    let _ = runner.run().await;
+    lstat(11, 1);
+    match runner.run().await {
+        Ok(()) => lstat(12, 1),
+        Err(_) => lstat(12, 2),
+    }
     loop {
         Timer::after(Duration::from_secs(1)).await;
     }
 }
 
 #[embassy_executor::task]
-async fn advertise_task(stack: &'static BleStack) -> ! {
+async fn advertise_task(
+    stack: &'static BleStack,
+    #[cfg(feature = "secure")] mut bonds: bond_store::BondStore,
+) -> ! {
     let mut peripheral = stack.peripheral();
     let adv_data = [
         0x02, 0x01, 0x06, // Flags: LE General Discoverable + BR/EDR Not Supported
@@ -692,6 +844,8 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
             Vec::new(),
             &mut rx_storage,
         )
+        .read_permission(VALUE_PERMISSION)
+        .write_permission(VALUE_PERMISSION)
         .build();
     let tx: Characteristic<Vec<u8, 64>> = nus
         .add_characteristic(
@@ -721,6 +875,13 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                     Ok(connection) => {
                         stat(16, 3);
                         gatt_inc(0);
+                        // Without the bonding bit Android's SMP takes its
+                        // non-bonding path and never follows LL_ENC_RSP.
+                        #[cfg(feature = "secure")]
+                        if connection.set_bondable(true).is_err() {
+                            stat(16, 5);
+                            continue;
+                        }
                         let connection = match connection.with_attribute_server(&server) {
                             Ok(connection) => connection,
                             Err(_) => {
@@ -746,10 +907,53 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                         {
                             stat_add(70);
                         }
+                        #[cfg(feature = "secure")]
+                        let mut security_deadline =
+                            Some(Instant::now() + Duration::from_millis(SECURITY_REQUEST_DELAY_MS));
+                        #[cfg(feature = "secure")]
+                        let mut bond_dirty = false;
                         loop {
-                            match connection.next().await {
+                            #[cfg(feature = "secure")]
+                            let event = {
+                                let timer = async {
+                                    match security_deadline {
+                                        Some(deadline) => Timer::at(deadline).await,
+                                        None => pending::<()>().await,
+                                    }
+                                };
+                                // Timer first: a ready connection event must
+                                // not starve the deadline every poll.
+                                match select(timer, connection.next()).await {
+                                    Either::First(()) => None,
+                                    Either::Second(event) => Some(event),
+                                }
+                            };
+                            #[cfg(not(feature = "secure"))]
+                            let event = Some(connection.next().await);
+                            let Some(event) = event else {
+                                #[cfg(feature = "secure")]
+                                {
+                                    security_deadline = None;
+                                    if matches!(
+                                        connection.raw().security_level(),
+                                        Ok(SecurityLevel::NoEncryption)
+                                    ) {
+                                        if connection.raw().request_security().is_ok() {
+                                            bond_inc(13);
+                                        } else {
+                                            bond_inc(14);
+                                        }
+                                    }
+                                }
+                                continue;
+                            };
+                            match event {
                                 GattConnectionEvent::Disconnected { .. } => {
                                     stat(16, 2);
+                                    #[cfg(feature = "secure")]
+                                    {
+                                        bond_dirty = true;
+                                    }
                                     break;
                                 }
                                 GattConnectionEvent::Gatt { event } => {
@@ -791,8 +995,51 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                                     }
                                 }
                                 GattConnectionEvent::RequestConnectionParams(request) => {
-                                    let _ = request.reject(&stack).await;
+                                    #[cfg(feature = "secure")]
+                                    bond_inc(9);
+                                    // P1: let the phone move the interval. The
+                                    // Peripheral engine sends LL_CONNECTION_UPDATE_IND
+                                    // and reports completion at its Instant.
+                                    match request.accept(None, &stack).await {
+                                        Ok(()) => {
+                                            #[cfg(feature = "secure")]
+                                            bond_inc(10);
+                                        }
+                                        Err(_) => {
+                                            #[cfg(feature = "secure")]
+                                            bond_inc(11);
+                                        }
+                                    }
                                 }
+                                #[cfg(feature = "secure")]
+                                GattConnectionEvent::PairingComplete {
+                                    bond,
+                                    security_level,
+                                } => {
+                                    bond_dirty = true;
+                                    bond_inc(6);
+                                    bond_set(
+                                        7,
+                                        match security_level {
+                                            SecurityLevel::NoEncryption => 0,
+                                            SecurityLevel::Encrypted => 1,
+                                            SecurityLevel::EncryptedAuthenticated => 2,
+                                        },
+                                    );
+                                    // Persist the key material now; a link
+                                    // drop is not guaranteed before a reset.
+                                    if bond.is_some() {
+                                        match bonds.save(stack) {
+                                            Ok(_) => bond_inc(4),
+                                            Err(error) => {
+                                                bond_inc(5);
+                                                note_store_error(error);
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(feature = "secure")]
+                                GattConnectionEvent::PairingFailed(_) => bond_inc(8),
                                 #[cfg(feature = "dle")]
                                 GattConnectionEvent::DataLengthUpdated { .. } => stat_add(71),
                                 // The negotiated PHY codes, so a 2M run is
@@ -807,6 +1054,16 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                                     stat(75, u32::from(status.into_inner()));
                                 }
                                 _ => {}
+                            }
+                        }
+                        #[cfg(feature = "secure")]
+                        if bond_dirty {
+                            match bonds.save(stack) {
+                                Ok(_) => bond_inc(4),
+                                Err(error) => {
+                                    bond_inc(5);
+                                    note_store_error(error);
+                                }
                             }
                         }
                         // Release the Host's client slot before re-advertising.
@@ -832,7 +1089,7 @@ async fn halt(msg: &str) -> ! {
 #[embassy_executor::main(entry = "ch32_hal::entry")]
 async fn main(spawner: Spawner) -> ! {
     hal::debug::SDIPrint::enable();
-    let _p = hal::init(hal::Config {
+    let p = hal::init(hal::Config {
         rcc: RccConfig {
             hse: Some(Hse {
                 freq: Hertz(32_000_000),
@@ -891,16 +1148,81 @@ async fn main(spawner: Spawner) -> ! {
     // Trouble sends HCI 0x2005 after Reset for this address; seeding
     // SoftRunner is a HAL fallback. Both sides use the same bytes.
     soft.set_random_addr(RAND_ADDR);
+    // Both the ADV_IND ChSel bit and the initiator's CONNECT_IND ChSel must be
+    // set; the Session falls back to CSA #1 otherwise.
+    soft.ll.adv.chsel = true;
+    lstat(10, u32::from(soft.ll.adv.chsel));
+
+    #[cfg(feature = "secure")]
+    {
+        // No TRNG on this part: condition the internal temperature channel and
+        // the free-running SysTick, then refuse to pair from a stuck stream.
+        use wchble::rand::EntropyPool;
+        let mut pool = EntropyPool::new();
+        let mut adc = Adc::new(p.ADC1, Default::default());
+        let mut temperature = Temperature;
+        let mut values = [0u32; 32];
+        let mut distinct = 0usize;
+        let mut count = 0u32;
+        let mut min = u32::MAX;
+        let mut max = 0u32;
+        for _ in 0..128 {
+            let value = u32::from(adc.convert(&mut temperature, SampleTime::CYCLES239_5, Pga::X1));
+            pool.add_sample(value);
+            pool.add_sample(raw_ticks());
+            count += 1;
+            min = min.min(value);
+            max = max.max(value);
+            if distinct < values.len() && !values[..distinct].contains(&value) {
+                values[distinct] = value;
+                distinct += 1;
+            }
+        }
+        let entropy_ok = count >= 64 && max.wrapping_sub(min) >= 2 && distinct >= 4;
+        bond_set(1, u32::from(entropy_ok));
+        if !entropy_ok {
+            halt("entropy err").await;
+        }
+        let seed = pool.seed();
+        let _ = soft.set_entropy_seed(&seed);
+        // Advance the controller stream, then seed the Host from fresh output.
+        let mut host_seed = [0u8; 32];
+        soft.fill_random(&mut host_seed);
+        rng::seed(&host_seed);
+        bond_set(
+            0,
+            u32::from(rng::seeded() && soft.entropy_seeded()),
+        );
+    }
+    #[cfg(not(feature = "secure"))]
+    let _ = &p;
     stat(0, 3);
 
     let address = Address::random(RAND_ADDR);
-    let resources = RESOURCES.init_with(HostResources::new);
+    let resources = RESOURCES.init_with(Resources::new);
     let stack: &'static BleStack = STACK.init_with(|| {
-        trouble_host::new(controller, resources)
-            .set_random_address(address)
-            .build()
+        let builder = trouble_host::new(controller, resources).set_random_address(address);
+        #[cfg(feature = "secure")]
+        let builder = builder.set_io_capabilities(IoCapabilities::NoInputNoOutput);
+        builder.build()
     });
     println!("hci host up");
+
+    #[cfg(feature = "secure")]
+    let bonds = {
+        let mut store = bond_store::BondStore::new(Flash::new_blocking(p.FLASH));
+        let (loaded, outcome) = store.load();
+        bond_set(2, outcome);
+        bond_set(3, loaded.len() as u32);
+        for record in &loaded {
+            bond_inc(if stack.add_bond_information(bond_store::to_bond(record)).is_ok() {
+                12
+            } else {
+                15
+            });
+        }
+        store
+    };
     stat(0, 4);
 
     let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
@@ -914,7 +1236,11 @@ async fn main(spawner: Spawner) -> ! {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(67, 2),
     }
-    match advertise_task(stack) {
+    #[cfg(feature = "secure")]
+    let advertised = advertise_task(stack, bonds);
+    #[cfg(not(feature = "secure"))]
+    let advertised = advertise_task(stack);
+    match advertised {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(68, 2),
     }

@@ -2091,8 +2091,9 @@ impl SoftRunner {
         HCI_SUCCESS
     }
 
-    /// Validate `LE Connection Update` and let the Central engine run it.
-    /// Only the Central starts the procedure; a Peripheral uses L2CAP.
+    /// Validate `LE Connection Update` and queue it for the link engine.
+    /// Trouble's L2CAP accept path issues this command from the Peripheral too;
+    /// the Peripheral engine then sends `LL_CONNECTION_UPDATE_IND` itself.
     fn connection_update_command(&mut self, params: &[u8]) -> u8 {
         if params.len() != 14 {
             return HCI_INVALID_PARAMETERS;
@@ -2106,9 +2107,6 @@ impl SoftRunner {
         let Some(key) = self.live_key(handle) else {
             return HCI_UNKNOWN_CONNECTION;
         };
-        if self.bridge_slot(key.slot).role() != Some(crate::ll::Role::Central) {
-            return HCI_COMMAND_DISALLOWED;
-        }
         if !(0x0006..=0x0c80).contains(&min)
             || max < min
             || max > 0x0c80
@@ -4939,7 +4937,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_update_is_validated_and_queued_for_the_central() {
+    fn connection_update_is_validated_and_queued_for_the_link_owner() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
@@ -5016,13 +5014,19 @@ mod tests {
         });
         assert!(runner.bridge.take_connection_update().is_none());
 
+        // Trouble's L2CAP accept path issues this from the Peripheral too; the
+        // Peripheral engine turns it into LL_CONNECTION_UPDATE_IND.
         let mut runner = SoftRunner::new();
         open(&mut runner);
         pollster::block_on(async {
             inject_cmd(0x2013, &params);
             runner.serve_one().await;
-            expect_command_status(0x2013, HCI_COMMAND_DISALLOWED);
+            expect_command_status(0x2013, HCI_SUCCESS);
         });
+        assert_eq!(
+            runner.bridge.take_connection_update(),
+            Some((0x0018, 0x0028, 0, 0x0190))
+        );
     }
 
     #[test]
