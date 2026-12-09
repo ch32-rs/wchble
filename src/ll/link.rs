@@ -1967,7 +1967,13 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     s: &mut Session<E>,
 ) -> Option<u8> {
-    if !s.enc_active || s.pending_enc_control.is_some() || s.pending_enc_acl.is_some() {
+    // The peer's terminate is waiting for an ACK event: only the empty
+    // continuation may go out, matching the plaintext rule.
+    if !s.enc_active
+        || s.remote_terminate.is_some()
+        || s.pending_enc_control.is_some()
+        || s.pending_enc_acl.is_some()
+    {
         return None;
     }
     let enc = s.enc.as_mut()?;

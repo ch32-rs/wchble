@@ -491,11 +491,13 @@ Two board-specific constraints:
 
 ### Board evidence
 
-Image SHA256 `d9e03f759dde652c80585eacf9fb887bfc33e20f0102c84e3a5e2fb3a7105cc9`
+Image SHA256 `4e27d3a866c514f4ed354359b0c96f16d0a68be14cc894920bb583179aea8f12`
 (`cargo build --release --features secure`). Phone OnePlus CPH2411, probe
 `1a86:8010:7E238F0602BE` (`Attached chip: CH32V208WBU6`). One counter dump at
 the end of each run; every run starts with a board reset, and the runs without
-`-e` keep the stored bond.
+`-e` keep the stored bond. The table was measured on `d9e03f75…`; the final
+image `4e27d3a8…` re-ran the stored-bond reconnect with the same SEC and close
+counters, and `9f4888ee…` re-ran the default smoke.
 
 | Run | Phone log | Board counters |
 | --- | --- | --- |
@@ -510,7 +512,7 @@ The stale-key row is the recovery contract: Android drops its own bond after
 scratch. The board closes the rejected link with `0x06`.
 
 The default (unencrypted) build applies the same phone-initiated update:
-`98f96c3a…` (`cargo build --release`, no security) got
+`9f4888ee…` (`cargo build --release`, no security) got
 `onConnectionUpdated interval=12→6→12 status=0`, the NUS write/notify passed
 (`GATTSTATS (1,0,1,1,0,5,23,0)`), and the link closed `0x13` with
 `TERMINATED_ACK` 1. Its counter addresses differ: GATT `0x200000d0`, LINK
@@ -521,9 +523,12 @@ peer's `LL_TERMINATE_IND` with its own terminate, which the peer no longer
 waits for, so the link closed by supervision (`0x08`) with `TERMINATED_ACK`
 0. `finish_deferred` now closes as soon as the event's response carried the
 ACK (`an_encrypted_remote_terminate_closes_once_its_ack_is_sent`); a late TX
-still waits for the peer's retransmission
+still waits for the peer's retransmission, and `prefetch_encrypted` stages no
+queued traffic until that ACK leaves
 (`an_encrypted_remote_terminate_waits_for_a_late_ack`). The `0x13` closes
-above are the board check.
+above are the board check. On the Central side a Host update whose completion
+the HCI queue refuses is retained and retried
+(`central_retries_a_refused_update_completion`), not dropped.
 
 Connection parameters: only the Central sends `LL_CONNECTION_UPDATE_IND`
 (Core 5.4 Vol 6 Part B 5.1.1). A Host `LE Connection Update` on the

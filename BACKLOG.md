@@ -390,7 +390,7 @@ peripheral connection run below, and a minimal NUS GATT server in
   DRBG seed.
   Evidence: `local-docs/results/ch32v208-security-spike-20261208/`.
 - [x] LE Security + bonding (P0) and connection updates/CSA#2 (P1, 2026-12-09,
-  image `d9e03f75…`, `--features secure`; default `98f96c3a…`). LESC Just Works
+  image `4e27d3a8…`, `--features secure`; default `9f4888ee…`). LESC Just Works
   pairs with Android (one Pair tap); the NUS write/notify runs encrypted at
   MTU 23; the bond survives a flash reset (later run: `BONDSTATS` load 1, one
   record, added to the Host; `PairingComplete` 0) and reconnects through
@@ -410,11 +410,14 @@ peripheral connection run below, and a minimal NUS GATT server in
   Connection Update` runs the Connection Parameters Request procedure, and
   the board shows only the Central's own update in `LINKSTATS[5]`), the
   deferred (encrypted) terminate closes on the sent ACK
-  (`TERMINATED_ACK` 1, close `0x13`), and the Host gets the real update
-  completion status. Host tests: 540 passed, small-ram 504. Evidence:
+  (`TERMINATED_ACK` 1, close `0x13`), no queued traffic is prefetched while
+  that ACK is pending, a refused Host update completion is retained and
+  retried, and the Host gets the real update completion status. Host tests:
+  541 passed, small-ram 505. Evidence:
   `local-docs/results/ch32v208-p0p1-20261208/` (`counters-*-d9e03f75`,
-  `counters-default-98f96c3a`, `run-*.log`); the earlier `cea6a534…` runs are
-  in the same page.
+  `counters-default-98f96c3a`, plus the final-image `counters-reconnect-4e27`
+  and `counters-default-9f4888ee` with their `run-*.log`); the earlier
+  `cea6a534…` runs are in the same page.
 - [ ] Open for this role: the 30-minute budget run and links longer than 30 s;
   encrypted reads from Android; hopping beyond the CSA#2 `ChSel` negotiation;
   the Peripheral-initiated Connection Parameters Request procedure is

@@ -87,6 +87,8 @@ pub struct CentralLink<E: AesEngine> {
     enc_random: [u8; 12],
     /// `(instant, interval, latency, timeout)` reported once the update lands.
     update_report: Option<(u16, u16, u16, u16)>,
+    /// `(status, interval, latency, timeout)` completion the Host queue refused.
+    update_failure: Option<(u8, u16, u16, u16)>,
     /// Host update not yet armed; armed only when its IND is queued.
     update_request: Option<(u16, u16, u16, u16)>,
 }
@@ -129,6 +131,7 @@ impl<E: AesEngine> CentralLink<E> {
             start_req_seen: false,
             enc_random: [0; 12],
             update_report: None,
+            update_failure: None,
             update_request: None,
         }
     }
@@ -410,6 +413,7 @@ fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         &mut l.conn,
         &mut l.update_request,
         &mut l.update_report,
+        &mut l.update_failure,
         // A staged PDU leaves this event in the pre-event pass; after the
         // event body it waits for the next one.
         if l.event_served { 7 } else { 6 },
@@ -683,6 +687,13 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
 /// The instant is not stamped here: the PDU may leave in a later event on an
 /// encrypted link, so [`stage_update`] arms the procedure when it is queued.
 fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(host: &mut H, l: &mut CentralLink<E>) {
+    if let Some((status, interval, latency, timeout)) = l.update_failure {
+        // A refused queue must not lose the command's completion: retry until
+        // the Host accepts it, and do not arm another update meanwhile.
+        if host.connection_updated(status, interval, latency, timeout) {
+            l.update_failure = None;
+        }
+    }
     if let Some((instant, interval, latency, timeout)) = l.update_report {
         // The complete event names the parameters the link now uses.
         if l.conn.event_counter().wrapping_sub(instant) < 0x8000
@@ -691,7 +702,11 @@ fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(host: &mut H, l: &mut Cent
             l.update_report = None;
         }
     }
-    if !l.conn.established() || l.update_report.is_some() || l.update_request.is_some() {
+    if !l.conn.established()
+        || l.update_report.is_some()
+        || l.update_failure.is_some()
+        || l.update_request.is_some()
+    {
         return;
     }
     l.update_request = host.take_connection_update();
@@ -704,6 +719,7 @@ fn stage_update<H: LinkHost>(
     conn: &mut CentralConnection,
     request: &mut Option<(u16, u16, u16, u16)>,
     report: &mut Option<(u16, u16, u16, u16)>,
+    failure: &mut Option<(u8, u16, u16, u16)>,
     margin: u16,
 ) -> Option<([u8; 12], usize)> {
     let (min, max, latency, timeout) = request.take()?;
@@ -731,7 +747,9 @@ fn stage_update<H: LinkHost>(
         Err(_) => {
             host.stat_inc(STAT_INVALID_PDU);
             let p = conn.params;
-            let _ = host.connection_updated(0x1f, p.interval, p.latency, p.timeout);
+            if !host.connection_updated(0x1f, p.interval, p.latency, p.timeout) {
+                *failure = Some((0x1f, p.interval, p.latency, p.timeout));
+            }
             None
         }
     }
@@ -950,6 +968,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             &mut l.conn,
             &mut l.update_request,
             &mut l.update_report,
+            &mut l.update_failure,
             6,
         ) {
             l.link.queue(3, &bytes[..len]).expect("control PDU fits");

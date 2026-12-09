@@ -284,6 +284,8 @@ struct RecHost {
     enable_request: Option<crate::hci::runner::EnableEncryption>,
     update_request: Option<(u16, u16, u16, u16)>,
     updates: Vec<(u8, u16, u16, u16)>,
+    /// Refuse this many `connection_updated` calls before accepting one.
+    update_refusals: u32,
     ltk_reply: Option<crate::hci::runner::LtkReply>,
     enc_changes: Vec<(u16, u8, u8)>,
     ltk_requests: Vec<([u8; 8], u16)>,
@@ -335,6 +337,7 @@ impl RecHost {
             enable_request: None,
             update_request: None,
             updates: Vec::new(),
+            update_refusals: 0,
             ltk_reply: None,
             enc_changes: Vec::new(),
             ltk_requests: Vec::new(),
@@ -502,6 +505,10 @@ impl LinkHost for RecHost {
         latency: u16,
         timeout: u16,
     ) -> bool {
+        if self.update_refusals > 0 {
+            self.update_refusals -= 1;
+            return false;
+        }
         self.updates.push((status, interval, latency, timeout));
         true
     }
@@ -1930,6 +1937,18 @@ fn an_encrypted_remote_terminate_waits_for_a_late_ack() {
     assert_eq!(h.session.remote_terminate, Some(0x13));
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
 
+    // Queued traffic must wait: only the ACK continuation may go out. The
+    // empty ACK staged by the terminate event is consumed first, so this is
+    // the state where a fresh prefetch would otherwise take the ACL.
+    h.session.pending_enc_control = None;
+    h.host
+        .acl_tx
+        .push_back(queued_data_acl(crate::hci::connection::test_tag(0, 1, 7)));
+    assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
+    assert!(h.session.pending_enc_acl.is_none());
+    assert!(h.session.pending_host.is_none());
+    assert_eq!(h.host.acl_tx.len(), 1, "the ACL was not taken");
+
     // The Central resends its terminate; this response carries the ACK.
     h.radio.windows.clear();
     h.radio.push(FakeRadio::frame(frame));
@@ -2861,6 +2880,34 @@ fn central_schedules_the_host_connection_update() {
     }
     assert_eq!(h.host.updates, std::vec![(0, 0x0018, 0, 0x0190)]);
     assert_eq!(h.link.conn.params.interval, 0x0018);
+}
+
+#[test]
+fn central_retries_a_refused_update_completion() {
+    let mut h = CentralHarness::new_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+
+    // The HCI layer accepted these parameters but the link rejects the timing
+    // (100 ms supervision cannot cover 4 * 30 ms). Both the failure report and
+    // its retry are refused, so the completion must be retained.
+    let current = (
+        0x1f,
+        h.link.conn.params.interval,
+        h.link.conn.params.latency,
+        h.link.conn.params.timeout,
+    );
+    h.host.update_request = Some((0x0018, 0x0018, 4, 0x000a));
+    h.host.update_refusals = 2;
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.host.updates.is_empty());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert_eq!(h.host.updates, std::vec![current]);
 }
 
 /// Run the scripted start procedure to `Encryption Change` and hand back the
