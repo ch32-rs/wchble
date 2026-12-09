@@ -595,9 +595,9 @@ queues one connection update at least 6 s after acceptance, once a handle
 exists and the update queue is free; this is diagnostic-only. It calls the
 same controller entry the HCI runner uses, so it bypasses the command
 transport instead of injecting an unowned HCI command; the bridge applies
-the same interval/latency/timeout bounds as the HCI command. The completion
-is a normal `LE Connection Update Complete` event, so the Host refreshes its
-cached parameters. Against the macOS central (which advertises feature bit
+the same interval/latency/timeout bounds as the HCI command. A successful
+completion is a normal `LE Connection Update Complete` event, so the Host
+refreshes its cached parameters; a failure event leaves them unchanged. Against the macOS central (which advertises feature bit
 1) the final `cp-trigger` image (`9ee6eb84…`) sent
 `LL_CONNECTION_PARAM_REQ` (0x0F, 24 bytes) at event 201 with interval
 min/max 20 (25 ms), latency 0 and timeout 400 (4 s); the capture is

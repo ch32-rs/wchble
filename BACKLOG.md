@@ -445,8 +445,9 @@ peripheral connection run below, and a minimal NUS GATT server in
   `local-docs/results/ch32v208-closeout-20261210/`.
 - [ ] Open for this role: encrypted reads from Android; a central that
   completes the Peripheral-initiated CP procedure with the 0x10 RSP (Android
-  lacks feature bit 1; the macOS central applies the update via 0x00 and
-  sends no 0x10); the Central-side encrypted terminate;
+  lacks feature bit 1; the macOS central sends no 0x10, its 0x00 is only
+  recorded as a received opcode, and one capture shows that indication
+  carrying the requested values); the Central-side encrypted terminate;
   the local close at the cap itself (the peer ACK arrived first); a real stop
   failure (none observed; the engine can stop at deadlines before the RX
   completes, so a false return is not ruled out; currently fault-injection and
