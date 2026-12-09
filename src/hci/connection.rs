@@ -500,6 +500,7 @@ impl ConnectionBridge {
 
     pub fn connection_updated(
         &mut self,
+        status: u8,
         interval: u16,
         latency: u16,
         timeout: u16,
@@ -518,6 +519,7 @@ impl ConnectionBridge {
         }
         let mut parameters = [0; 10];
         parameters[0] = 3;
+        parameters[1] = status;
         parameters[2..4].copy_from_slice(&handle.to_le_bytes());
         parameters[4..6].copy_from_slice(&interval.to_le_bytes());
         parameters[6..8].copy_from_slice(&latency.to_le_bytes());

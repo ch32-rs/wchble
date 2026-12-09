@@ -686,7 +686,7 @@ fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(host: &mut H, l: &mut Cent
     if let Some((instant, interval, latency, timeout)) = l.update_report {
         // The complete event names the parameters the link now uses.
         if l.conn.event_counter().wrapping_sub(instant) < 0x8000
-            && host.connection_updated(interval, latency, timeout)
+            && host.connection_updated(0, interval, latency, timeout)
         {
             l.update_report = None;
         }
@@ -731,7 +731,7 @@ fn stage_update<H: LinkHost>(
         Err(_) => {
             host.stat_inc(STAT_INVALID_PDU);
             let p = conn.params;
-            let _ = host.connection_updated(p.interval, p.latency, p.timeout);
+            let _ = host.connection_updated(0x1f, p.interval, p.latency, p.timeout);
             None
         }
     }
@@ -1138,6 +1138,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                     payload: copy,
                     len: payload.len() as u8,
                     end: packet.end,
+                    acked: false,
                 });
             } else {
                 match llid {

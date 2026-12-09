@@ -21,8 +21,9 @@ two-page bond store. The verified legacy-ADV slice remains
 6. On accept, `with_attribute_server` runs the Host's per-connection GATT loop:
    GAP (`ch32v208-gatt`), GATT and NUS services; a write to NUS RX
    (`6e400002…`) is echoed as a notification on NUS TX (`6e400003…`)
-7. With `--features secure`: ADC-noise entropy, trouble-host security,
-   software AES-CCM (RustCrypto), LESC Just Works and the persisted bond list
+7. With `--features secure`: ADC-noise entropy, trouble-host security (SMP
+   AES-CMAC/P-256 from RustCrypto over embassy-crypto), the in-tree software
+   AES-CCM controller engine, LESC Just Works and the persisted bond list
 
 Each advertising event sends `ADV_IND` on 37/38/39 and then opens a 600 µs
 listen window for `SCAN_REQ` / `CONNECT_IND`. `SCAN_RSP` goes out one T_IFS
@@ -42,7 +43,9 @@ SDI markers: `wchble ch32v208 ble framework`, `chip CH32V208WBU6`,
 ## Board counters
 
 `V208STATS`, `LINKSTATS`, `GATTSTATS`, `SECSTATS`, `BONDSTATS` and
-`SCAN_RSP_TX` are `#[no_mangle]` statics. Get their addresses with `llvm-nm`
+`SCAN_RSP_TX` are `#[no_mangle]` statics. `BONDSTATS` exists only with
+`--features secure`; `SECSTATS` is always linked but only the secure build
+drives its slots. Get their addresses with `llvm-nm`
 on the ELF, then read them with `wlink -d <probe> dump <addr> <len>`. The
 secure image (2026-12-09) puts them at `0x200000d0` (BOND), `0x20000110`
 (GATT), `0x20000130` (LINK), `0x20000234` (SEC) and `0x20000274` (V208);
@@ -76,14 +79,16 @@ addresses move with the build, so always take them from the ELF you flashed.
 
 | Slot | Meaning | Slot | Meaning |
 | --- | --- | --- | --- |
-| 6 / 7 | RX armed / RX done | 24 / 25 | duplicates / retransmits |
-| 8 | CRC errors | 26 | control PDUs received |
-| 15 | first anchors | 28 | terminate acknowledged |
-| 16 | connection events | 37 | close reason |
-| 17 / 18 | RX PDUs / TX ok | 41 | accepted PDUs |
-| 19 / 20 | TX late / TX error | 56 / 57 | TX pre / post latency, µs |
+| 5 | received control-opcode mask | 24 / 25 | duplicates / retransmits |
+| 6 / 7 | RX armed / RX done | 26 | control PDUs received |
+| 8 | CRC errors | 28 | terminate acknowledged |
+| 15 | first anchors | 37 | close reason |
+| 16 | connection events | 41 | accepted PDUs |
+| 17 / 18 | RX PDUs / TX ok | 56 / 57 | TX pre / post latency, µs |
+| 19 / 20 | TX late / TX error | | |
 
-Example-side slots in the same array: 10 advertising `ChSel` (CSA#2), 11/12
+Example-side slots in the same array: 0–3 entropy sample min/max/distinct/count
+(secure build), 10 advertising `ChSel` (CSA#2), 11/12
 Host runner started / exit status, 13 plaintext ACL fragments, 14 store error
 code, 22/45–50/53 SMP opcode counts and masks, 39 last raw flash error, 61/62
 Host ACL fragments moved / queued in the controller.
@@ -448,18 +453,24 @@ measurements above were taken on the earlier builds.
 CMAC and P-256 ECDH, and uses LE Secure Connections with
 `IoCapabilities::NoInputNoOutput` (Just Works). It adds:
 
-- `rng.rs`: the Host RNG is seeded from ADC samples taken before start-up.
-  The board halts with `entropy err` unless at least 64 samples yield four
-  distinct values with a spread of two counts; the same seed feeds the
-  controller and the Host (`BONDSTATS` 0/1).
-- `bond_store.rs`: up to four bonds are stored in the last two 256-byte code
-  pages (`0x70000`, `0x70100`) through `wchble::storage::DualCopyStore`
-  (24-byte header with magic, version, sequence and CRC32, alternating pages).
-  A load picks the newest valid copy, an interrupted save falls back to the
-  older copy, and a record written by another advertised identity is ignored.
-  `save` skips an empty table so a connection that ends before pairing cannot
-  shadow a live bond, and it skips a payload identical to the last write;
-  `BONDSTATS` 4 counts both real saves and those no-ops.
+- `main.rs` seeds the controller from ADC temperature samples and the
+  free-running SysTick counter before start-up. The board halts with
+  `entropy err` unless the ADC set yields four distinct values with a spread
+  of two counts; that check rejects a stuck channel, not a predictable one,
+  so treat the seed as health-gated noise rather than a quantified entropy
+  source. `rng.rs` installs the Host DRBG; the Host seed is a fresh block
+  from the seeded controller DRBG, so the two streams share the input pool
+  (`BONDSTATS` 0/1).
+- `bond_store.rs`: up to four bonds are stored in two 256-byte code pages
+  after the image (`0x70000`, `0x70100`, asserted by `hot-low.x`) through
+  `wchble::storage::DualCopyStore` (24-byte header with magic, version,
+  sequence and CRC32, alternating pages). A load picks the newest valid copy,
+  an interrupted save falls back to the older copy, and a record written by
+  another advertised identity is ignored. `save` skips an empty table so a
+  connection that ends before pairing cannot shadow a live bond; there is no
+  bond-delete command yet, so a deliberate empty table is not a tombstone.
+  It also skips a payload identical to the last write; `BONDSTATS` 4 counts
+  both real saves and those no-ops.
 
 Two board-specific constraints:
 
@@ -470,14 +481,17 @@ Two board-specific constraints:
   link. The same ch32-hal calls are fine when the caller lives below the
   boundary, which is why the standalone security spike never hit it. Both
   functions also run under a critical section.
-- **The bond pages sit outside the image.** The secure image ends at
-  `0x43d24`, below `0x70000`, so reflashing without `-e` keeps the stored
-  bond. `wlink flash -e` does not erase those pages either; they come back
-  `untrusted` (`BONDSTATS` 2) rather than blank.
+- **The bond pages sit outside the image.** The link-time `ASSERT` in
+  `hot-low.x` fails if the loadable image would reach `0x70000`; reflashing
+  without `-e` keeps the stored bond. `wlink flash -e` does not erase those
+  pages either; they come back `untrusted` (`BONDSTATS` 2) rather than blank.
+  The same applies right after a full `wlink erase`: the erased cells read back
+  as `0xE339E339` until a power cycle or another flash, so the first load
+  reports `untrusted` with zero records.
 
 ### Board evidence
 
-Image SHA256 `cea6a534608058d6a51282723a80103bf14d38c954e5e16a547ddeab72c52f3c`
+Image SHA256 `d9e03f759dde652c80585eacf9fb887bfc33e20f0102c84e3a5e2fb3a7105cc9`
 (`cargo build --release --features secure`). Phone OnePlus CPH2411, probe
 `1a86:8010:7E238F0602BE` (`Attached chip: CH32V208WBU6`). One counter dump at
 the end of each run; every run starts with a board reset, and the runs without
@@ -485,21 +499,19 @@ the end of each run; every run starts with a board reset, and the runs without
 
 | Run | Phone log | Board counters |
 | --- | --- | --- |
-| Fresh Just Works (one tap on Pair) | 1 write, 1 notification, MTU 23, disconnect 0 | BOND `(1,1,2,0,2,0,1,1,…)`; SEC `enc_req/rsp 1/1, ltk 1/1, start 1/1, enc_tx 8, enc_rx 10, active 1`, error 0; GATT `(1,0,1,1,0,5,23,0)`; close `0x13`, `TERMINATED_ACK` 1 |
-| Reflash without `-e`, reconnect | 1 write, 1 notification | BOND load 1 (valid), 1 record, added to Host, `PairingComplete` 0; SEC `enc_tx 4, enc_rx 5`; close `0x13`, `TERMINATED_ACK` 1 |
-| Phone requests `CONNECTION_PRIORITY_HIGH` | `onConnectionUpdated interval=12 latency=0 timeout=500 status=0`; 1 write and notification after it | stored-bond path, no pairing; LINK `events 736, control_rx 4`, close `0x13`, `TERMINATED_ACK` 1; `LINK[10]=1` and `V208[57]=1` (CSA#2) |
-| Bluetooth stack killed (`am force-stop com.android.bluetooth`) | — | LINK 29 (`SUPERVISION`) 1, close `0x08`, `TERMINATED_ACK` 0; after a reset the next scan matched in 290 ms and reconnected encrypted without pairing |
-| Board erased, phone still bonded | `HCI_ERR_KEY_MISSING`, CCCD write 133, disconnect 8 | BOND load 2 (untrusted, no records); SEC `LTK_REQUEST` 1, `LTK_REPLY` 0, `LAST_ERROR 0x06`; close `0x06`; GATT 0 writes |
-| Same board, next run | Pair dialog again, 1 write, 1 notification | `PairingComplete` 1, save 2, SEC `start 1/1`, close `0x13`, `TERMINATED_ACK` 1 |
+| Fresh Just Works (one tap on Pair) | 1 write, 1 notification, MTU 23, disconnect 0 | BOND `(1,1,2,0,2,0,1,1,…)`; SEC `enc_req/rsp 1/1, ltk 1/1, start 1/1, enc_tx 8, enc_rx 11, active 1`, error 0; GATT `(1,0,1,1,0,5,23,0)`; LINK close `0x13`, `TERMINATED_ACK` 1, `[5]=0x1307`; `V208[31]=0x13` |
+| Reconnect with the stored bond (reset only) | `onConnectionUpdated interval=12→6→12 status=0`; 1 write, 1 notification | BOND load 1 (valid), 1 record, added to Host, `PairingComplete` 0; SEC `enc_tx 16, enc_rx 22`, `active` 1; close `0x13`, `TERMINATED_ACK` 1 |
+| Bluetooth stack killed (`am force-stop com.android.bluetooth`) | link drops | LINK 29 (`SUPERVISION`) 1, close `0x08`, `TERMINATED_ACK` 0; `V208[31]=0x08` |
+| Board erased, phone still bonded | `HCI_ERR_KEY_MISSING`, `BTM_ERR_KEY_MISSING`, disconnect 8 | BOND load 2 (untrusted, no records); SEC `ENC_REQ`/`ENC_RSP` 1/1, `LTK_REQUEST` 1, `LTK_REPLY` 0, security error 1, `LAST_ERROR 0x06`; close `0x06`, `TERMINATED_ACK` 1; GATT 0 writes |
+| Same board, next run | Pair dialog again, 1 write, 1 notification | `PairingComplete` 1, save 2, SEC `start 1/1`, `enc_tx 8, enc_rx 14`, close `0x13`, `TERMINATED_ACK` 1 |
 
 The stale-key row is the recovery contract: Android drops its own bond after
 `HCI_ERR_KEY_MISSING` (`bt_btm_sec`), and the next connection pairs from
-scratch. The board closes the rejected link with `0x06`; the phone reports the
-GATT write failing 5.9 s later, when the link dies.
+scratch. The board closes the rejected link with `0x06`.
 
 The default (unencrypted) build applies the same phone-initiated update:
-`f489e5ff…` (`cargo build --release`, no security) got
-`onConnectionUpdated interval=12 status=0`, the NUS write/notify passed
+`98f96c3a…` (`cargo build --release`, no security) got
+`onConnectionUpdated interval=12→6→12 status=0`, the NUS write/notify passed
 (`GATTSTATS (1,0,1,1,0,5,23,0)`), and the link closed `0x13` with
 `TERMINATED_ACK` 1. Its counter addresses differ: GATT `0x200000d0`, LINK
 `0x200000f0`, V208 `0x20000234`.
@@ -507,15 +519,22 @@ The default (unencrypted) build applies the same phone-initiated update:
 Encrypted terminate: the deferred (encrypted) control path used to answer a
 peer's `LL_TERMINATE_IND` with its own terminate, which the peer no longer
 waits for, so the link closed by supervision (`0x08`) with `TERMINATED_ACK`
-0. `finish_deferred` now mirrors the plaintext path
-(`an_encrypted_remote_terminate_closes_on_the_peer_reason`); the `0x13`
-closes above are the board check.
+0. `finish_deferred` now closes as soon as the event's response carried the
+ACK (`an_encrypted_remote_terminate_closes_once_its_ack_is_sent`); a late TX
+still waits for the peer's retransmission
+(`an_encrypted_remote_terminate_waits_for_a_late_ack`). The `0x13` closes
+above are the board check.
 
-Open question: the phone applied the accepted parameters
-(`onConnectionUpdated interval=12 status=0`), but these runs cannot tell
-whether its controller acted on the board's `LL_CONNECTION_UPDATE_IND`
-(which `service_update` queues for the Peripheral) or on its own central-side
-update after the L2CAP response. Core assigns that PDU to the Central.
+Connection parameters: only the Central sends `LL_CONNECTION_UPDATE_IND`
+(Core 5.4 Vol 6 Part B 5.1.1). A Host `LE Connection Update` on the
+Peripheral now runs the Connection Parameters Request procedure instead
+(`service_update` queues `LL_CONNECTION_PARAM_REQ`, 0x0F) once the Central's
+feature bit is known, and handles the Central's RSP, reject, unknown response
+and the 30 s bound through `update_report`. The Peripheral advertises feature
+bit 1 for it and answers an incoming 0x0F with an echoed RSP. The board runs
+show the Central's own `LL_CONNECTION_UPDATE_IND` (LINK opcode-mask bit 0) and
+no 0x0F; the Peripheral-initiated procedure has no Host trigger in
+trouble-host 0.8, so it is host-tested only.
 
 Not verified: encrypted reads from Android (the probe app only writes),
 hopping beyond the CSA#2 `ChSel` negotiation, and the 30-minute cap with an

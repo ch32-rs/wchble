@@ -37,6 +37,7 @@ use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
 use wchble::ll::ctrl::FEATURE_LE_CSA2;
+use wchble::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ;
 #[cfg(feature = "secure")]
 use wchble::ll::ctrl::FEATURE_LE_ENCRYPTION;
 #[cfg(feature = "2m")]
@@ -90,6 +91,10 @@ const SECURITY_REQUEST_DELAY_MS: u64 = 2_000;
 const LOCAL_FEATURES: [u8; 8] = {
     let mut out = [0u8; 8];
     out[(FEATURE_LE_CSA2 / 8) as usize] |= 1 << (FEATURE_LE_CSA2 % 8);
+    // P1: the Peripheral runs the Connection Parameters Request procedure
+    // instead of the Central-only LL_CONNECTION_UPDATE_IND.
+    out[(FEATURE_LE_CONNECTION_PARAM_REQ / 8) as usize] |=
+        1 << (FEATURE_LE_CONNECTION_PARAM_REQ % 8);
     #[cfg(feature = "dle")]
     {
         out[(FEATURE_LE_DATA_LENGTH_EXTENSION / 8) as usize] |=
@@ -256,8 +261,8 @@ static LINKSTATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 #[used]
 pub static SECSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
-/// Example-side extras for the shared Peripheral engine. No security, no
-/// persistence, no app future: the Host runs as a separate embassy task.
+/// Example-side hooks for the shared Peripheral engine: timers, counters and
+/// radio glue. Secure builds add the RNG, bond store and persistence around it.
 struct Extras;
 
 impl LinkExtras for Extras {
@@ -348,7 +353,13 @@ impl LinkExtras for Extras {
             _ => {}
         }
     }
-    fn diag_control_opcode(&mut self, _opcode: u8) {}
+    fn diag_control_opcode(&mut self, opcode: u8) {
+        // Received control-opcode mask (LINKSTATS 5): tells which
+        // parameter procedure the peer used (0x00 update vs 0x0F request).
+        if opcode < 32 {
+            lstat_or(5, 1 << opcode);
+        }
+    }
     fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
     fn note_rx_frame(&mut self, _len: usize) {}
     fn note_rx_oversize(&mut self) {}
@@ -997,9 +1008,10 @@ async fn advertise_task(
                                 GattConnectionEvent::RequestConnectionParams(request) => {
                                     #[cfg(feature = "secure")]
                                     bond_inc(9);
-                                    // P1: let the phone move the interval. The
-                                    // Peripheral engine sends LL_CONNECTION_UPDATE_IND
-                                    // and reports completion at its Instant.
+                                    // P1: accept the phone's L2CAP request. The
+                                    // Peripheral then runs the Connection
+                                    // Parameters Request procedure; the Central
+                                    // applies the update at its Instant.
                                     match request.accept(None, &stack).await {
                                         Ok(()) => {
                                             #[cfg(feature = "secure")]
@@ -1177,6 +1189,12 @@ async fn main(spawner: Spawner) -> ! {
                 values[distinct] = value;
                 distinct += 1;
             }
+            // Entropy evidence: progress plus the value range, so a stuck
+            // conversion (count 0) is distinguishable from a quiet channel.
+            lstat(0, min);
+            lstat(1, max);
+            lstat(2, distinct as u32);
+            lstat(3, count);
         }
         let entropy_ok = count >= 64 && max.wrapping_sub(min) >= 2 && distinct >= 4;
         bond_set(1, u32::from(entropy_ok));

@@ -160,6 +160,33 @@ impl ControlPdu {
         Self::new(&[LlCtrlOpcode::PhyUpdateInd as u8, m_to_s, s_to_m, lo, hi])
     }
 
+    /// `LL_CONNECTION_PARAM_REQ`, sent by the Peripheral. The preferred
+    /// periodicity and the six anchor offsets are left unused.
+    pub fn conn_param_req(p: &ConnParamParams, reference_event: u16) -> Self {
+        let mut bytes = [0u8; 24];
+        bytes[0] = LlCtrlOpcode::ConnectionParamReq as u8;
+        bytes[1..3].copy_from_slice(&p.interval_min.to_le_bytes());
+        bytes[3..5].copy_from_slice(&p.interval_max.to_le_bytes());
+        bytes[5..7].copy_from_slice(&p.latency.to_le_bytes());
+        bytes[7..9].copy_from_slice(&p.timeout.to_le_bytes());
+        bytes[10..12].copy_from_slice(&reference_event.to_le_bytes());
+        for offset in bytes[12..24].chunks_exact_mut(2) {
+            offset.copy_from_slice(&[0xff, 0xff]);
+        }
+        Self::new(&bytes)
+    }
+
+    /// `LL_CONNECTION_PARAM_RSP` echoes the parameters we accept.
+    pub fn conn_param_rsp(req: &[u8]) -> Option<Self> {
+        if req.len() != 24 || req[0] != LlCtrlOpcode::ConnectionParamReq as u8 {
+            return None;
+        }
+        let mut bytes = [0u8; 24];
+        bytes.copy_from_slice(req);
+        bytes[0] = LlCtrlOpcode::ConnectionParamRsp as u8;
+        Some(Self::new(&bytes))
+    }
+
     /// `LL_ENC_REQ`, sent by the Central. All fields are in wire order.
     pub fn enc_req(req: &EncReq) -> Self {
         let mut bytes = [0; 23];
@@ -278,6 +305,7 @@ pub enum ControlAction {
 /// Feature bit indices (Core 5.4, Vol 6, Part B, 4.6). Bit numbering is
 /// LSB-first across the eight response octets, so index 14 is octet 1 bit 6.
 pub const FEATURE_LE_ENCRYPTION: u8 = 0;
+pub const FEATURE_LE_CONNECTION_PARAM_REQ: u8 = 1;
 pub const FEATURE_LE_DATA_LENGTH_EXTENSION: u8 = 5;
 pub const FEATURE_LE_2M_PHY: u8 = 8;
 pub const FEATURE_LE_EXTENDED_ADVERTISING: u8 = 12;
@@ -308,6 +336,33 @@ pub enum PhyState {
     UpdatePending,
 }
 
+/// Parameters carried by `LL_CONNECTION_PARAM_REQ`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConnParamParams {
+    pub interval_min: u16,
+    pub interval_max: u16,
+    pub latency: u16,
+    pub timeout: u16,
+}
+
+/// Peripheral side of the Connection Parameters Request procedure. Only the
+/// Central sends `LL_CONNECTION_UPDATE_IND`; a Peripheral asks with 0x0F.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnParamState {
+    #[default]
+    Idle,
+    /// The Host asked; the Central's feature set is still unknown.
+    WaitFeatures,
+    /// `LL_CONNECTION_PARAM_REQ` is queued or on air.
+    ReqSent,
+    /// The Central answered `LL_CONNECTION_PARAM_RSP`; its update is pending.
+    AwaitingUpdate,
+}
+
+/// Host-driven procedure bound: the same 30 s the L2CAP signaling channel
+/// allows, so a silent Central cannot hold the Host's completion forever.
+const CONN_PARAM_TIMEOUT_US: u32 = 30_000_000;
+
 #[derive(Debug, Clone, Default)]
 pub struct ControlState {
     pub peer_version: Option<LocalVersion>,
@@ -334,6 +389,11 @@ pub struct ControlState {
     pub phy_ind_counter: u16,
     phy_state: PhyState,
     phy_status: Option<u8>,
+    conn_param: ConnParamParams,
+    conn_param_state: ConnParamState,
+    conn_param_deadline_us: Option<u32>,
+    /// Failure status for the Host's LE Connection Update Complete.
+    conn_param_status: Option<u8>,
     version_sent: bool,
     feature_req_sent: bool,
     termination_deadline_us: Option<u32>,
@@ -360,6 +420,15 @@ impl ControlState {
             phy_ind_counter: 0,
             phy_state: PhyState::Idle,
             phy_status: None,
+            conn_param: ConnParamParams {
+                interval_min: 0,
+                interval_max: 0,
+                latency: 0,
+                timeout: 0,
+            },
+            conn_param_state: ConnParamState::Idle,
+            conn_param_deadline_us: None,
+            conn_param_status: None,
             version_sent: false,
             feature_req_sent: false,
             termination_deadline_us: None,
@@ -401,6 +470,83 @@ impl ControlState {
     pub fn on_phy_applied(&mut self) {
         self.phy_state = PhyState::Idle;
         self.phy_changes += 1;
+    }
+
+    /// The owner advertises the Connection Parameters Request procedure.
+    pub fn conn_param_supported(&self) -> bool {
+        self.local_features[0] & (1 << FEATURE_LE_CONNECTION_PARAM_REQ) != 0
+    }
+
+    pub fn conn_param_busy(&self) -> bool {
+        self.conn_param_state != ConnParamState::Idle
+    }
+
+    pub fn conn_param_state(&self) -> ConnParamState {
+        self.conn_param_state
+    }
+
+    /// Start a Host `LE Connection Update` on the Peripheral. `Err` carries
+    /// the HCI status for its completion event.
+    pub fn start_conn_param_request(
+        &mut self,
+        params: ConnParamParams,
+        now_us: u32,
+    ) -> Result<(), u8> {
+        if !self.conn_param_supported() {
+            return Err(0x11); // Unsupported Feature or Parameter Value.
+        }
+        if self.conn_param_busy() {
+            return Err(0x0c); // Command Disallowed: procedure in progress.
+        }
+        self.conn_param = params;
+        self.conn_param_state = ConnParamState::WaitFeatures;
+        self.conn_param_deadline_us = Some(now_us.wrapping_add(CONN_PARAM_TIMEOUT_US));
+        Ok(())
+    }
+
+    /// Build the request once the Central's features are known. `None` while
+    /// waiting for them, when a PDU slot is busy, or after a failure.
+    pub fn conn_param_request_pdu(&mut self, reference_event: u16) -> Option<ControlPdu> {
+        if self.conn_param_state != ConnParamState::WaitFeatures {
+            return None;
+        }
+        let peer = self.peer_features?;
+        if peer[0] & (1 << FEATURE_LE_CONNECTION_PARAM_REQ) == 0 {
+            // The Central cannot run the procedure; it never accepts 0x0F.
+            self.fail_conn_param(0x1a); // Unsupported Remote Feature.
+            return None;
+        }
+        self.conn_param_state = ConnParamState::ReqSent;
+        Some(ControlPdu::conn_param_req(
+            &self.conn_param,
+            reference_event,
+        ))
+    }
+
+    pub fn conn_param_expired(&self, now_us: u32) -> bool {
+        self.conn_param_busy()
+            && self
+                .conn_param_deadline_us
+                .is_some_and(|end| super::conn::time_reached(now_us, end))
+    }
+
+    /// End the procedure with a failure status for the Host's completion.
+    pub fn fail_conn_param(&mut self, status: u8) {
+        if self.conn_param_busy() {
+            self.conn_param_status = Some(status);
+        }
+        self.conn_param_state = ConnParamState::Idle;
+        self.conn_param_deadline_us = None;
+    }
+
+    /// The Central's own update ends our request; its Instant reports success.
+    fn on_peer_conn_update(&mut self) {
+        self.conn_param_state = ConnParamState::Idle;
+        self.conn_param_deadline_us = None;
+    }
+
+    pub fn take_conn_param_status(&mut self) -> Option<u8> {
+        self.conn_param_status.take()
     }
 
     /// Queue the role-appropriate feature request once, but only while the
@@ -493,6 +639,7 @@ impl ControlState {
                     timeout: le16(&payload[8..]),
                     instant: le16(&payload[10..]),
                 })?;
+                self.on_peer_conn_update();
                 return Ok(ControlAction::None);
             }
             0x01 => {
@@ -516,6 +663,11 @@ impl ControlState {
                     // No reason byte on LL_UNKNOWN_RSP; unspecified is the
                     // honest failure code for the Host.
                     self.phy_status = Some(0x1f);
+                }
+                // The Central's features claimed 0x0F support, so an unknown
+                // response contradicts the exchange: report the feature miss.
+                if payload[1] == 0x0f {
+                    self.fail_conn_param(0x1a);
                 }
                 return Ok(ControlAction::None);
             }
@@ -548,6 +700,29 @@ impl ControlState {
             }
             0x0d => {
                 exact_len(payload, 2)?; // LL_REJECT_IND.
+                self.fail_conn_param(payload[1]);
+                return Ok(ControlAction::None);
+            }
+            0x0f => {
+                // The Central's own request supersedes ours (Core 5.4 Vol 6
+                // Part B 5.3); its later update reports our completion too.
+                if !self.conn_param_supported() {
+                    return Ok(ControlAction::Reply(ControlPdu::unknown(0x0f)));
+                }
+                exact_len(payload, 24)?;
+                self.on_peer_conn_update();
+                ControlPdu::conn_param_rsp(payload).ok_or(ConnError::Length)?
+            }
+            0x10 => {
+                // Only the answer to our own request counts; a response is
+                // never answered.
+                exact_len(payload, 24)?;
+                if matches!(
+                    self.conn_param_state,
+                    ConnParamState::ReqSent | ConnParamState::AwaitingUpdate
+                ) {
+                    self.conn_param_state = ConnParamState::AwaitingUpdate;
+                }
                 return Ok(ControlAction::None);
             }
             0x11 => {
@@ -557,6 +732,9 @@ impl ControlState {
                 if self.phy_state == PhyState::ReqSent && payload[1] == 0x16 {
                     self.phy_state = PhyState::Idle;
                     self.phy_status = Some(payload[2]);
+                }
+                if payload[1] == 0x0f {
+                    self.fail_conn_param(payload[2]);
                 }
                 return Ok(ControlAction::None);
             }
@@ -648,9 +826,9 @@ impl ControlState {
                 self.phy_state = PhyState::UpdatePending;
                 return Ok(ControlAction::None);
             }
-            // Unsupported encryption, connection parameter request, PHY and
-            // future opcodes are explicitly reported as unknown. Never fake an
-            // encryption response or acknowledge an unimplemented request.
+            // Unsupported encryption, PHY and future opcodes are explicitly
+            // reported as unknown. Never fake an encryption response or
+            // acknowledge an unimplemented request.
             _ => ControlPdu::unknown(opcode),
         };
         Ok(ControlAction::Reply(reply))
@@ -823,6 +1001,95 @@ mod tests {
             feature_bits(&[FEATURE_LE_ENCRYPTION]),
             [1, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    fn conn_param_req_pdu() -> [u8; 24] {
+        let mut req = [0u8; 24];
+        req[0] = 0x0f;
+        req[1..3].copy_from_slice(&0x0018u16.to_le_bytes());
+        req[3..5].copy_from_slice(&0x0028u16.to_le_bytes());
+        req[7..9].copy_from_slice(&0x0190u16.to_le_bytes());
+        req[10..12].copy_from_slice(&7u16.to_le_bytes());
+        req[12..24].fill(0xff);
+        req
+    }
+
+    #[test]
+    fn an_inbound_parameters_request_is_answered_with_an_echoed_rsp() {
+        let mut c = connection();
+        let mut ctrl = ControlState::new();
+        ctrl.local_features = feature_bits(&[FEATURE_LE_CONNECTION_PARAM_REQ]);
+        let req = conn_param_req_pdu();
+        let rsp = reply(ctrl.on_pdu(&mut c, &req, LOCAL).unwrap());
+        let mut want = req;
+        want[0] = 0x10;
+        assert_eq!(rsp.as_bytes(), &want);
+        assert!(!ctrl.conn_param_busy());
+    }
+
+    #[test]
+    fn a_parameters_request_without_the_feature_bit_is_unknown() {
+        let mut c = connection();
+        let mut ctrl = ControlState::new();
+        let req = conn_param_req_pdu();
+        let rsp = reply(ctrl.on_pdu(&mut c, &req, LOCAL).unwrap());
+        assert_eq!(rsp.as_bytes(), &[0x07, 0x0f]);
+    }
+
+    #[test]
+    fn the_parameters_response_and_update_end_the_request() {
+        let mut c = connection();
+        let mut ctrl = ControlState::new();
+        let features = feature_bits(&[FEATURE_LE_CONNECTION_PARAM_REQ]);
+        ctrl.local_features = features;
+        ctrl.peer_features = Some(features);
+        let params = ConnParamParams {
+            interval_min: 0x0018,
+            interval_max: 0x0028,
+            latency: 0,
+            timeout: 0x0190,
+        };
+        ctrl.start_conn_param_request(params, 1_000).unwrap();
+        let pdu = ctrl.conn_param_request_pdu(c.event_counter()).unwrap();
+        assert_eq!(pdu.as_bytes()[0], 0x0f);
+        assert_eq!(ctrl.conn_param_state(), ConnParamState::ReqSent);
+
+        // A response is never answered; the Central's update ends the request.
+        let mut rsp = [0u8; 24];
+        rsp[0] = 0x10;
+        assert_eq!(ctrl.on_pdu(&mut c, &rsp, LOCAL), Ok(ControlAction::None));
+        assert_eq!(ctrl.conn_param_state(), ConnParamState::AwaitingUpdate);
+
+        let instant = c.event_counter().wrapping_add(6);
+        let mut ind = [0u8; 12];
+        ind[1] = 1;
+        ind[4..6].copy_from_slice(&0x0024u16.to_le_bytes());
+        ind[8..10].copy_from_slice(&0x0190u16.to_le_bytes());
+        ind[10..12].copy_from_slice(&instant.to_le_bytes());
+        assert_eq!(ctrl.on_pdu(&mut c, &ind, LOCAL), Ok(ControlAction::None));
+        assert_eq!(ctrl.conn_param_state(), ConnParamState::Idle);
+        assert_eq!(ctrl.take_conn_param_status(), None);
+    }
+
+    #[test]
+    fn the_request_waits_for_and_checks_the_central_features() {
+        let mut ctrl = ControlState::new();
+        ctrl.local_features = feature_bits(&[FEATURE_LE_CONNECTION_PARAM_REQ]);
+        let params = ConnParamParams {
+            interval_min: 0x0018,
+            interval_max: 0x0028,
+            latency: 0,
+            timeout: 0x0190,
+        };
+        ctrl.start_conn_param_request(params, 1_000).unwrap();
+        assert_eq!(ctrl.conn_param_state(), ConnParamState::WaitFeatures);
+        // No request goes out until the feature exchange finished.
+        assert!(ctrl.conn_param_request_pdu(0).is_none());
+        assert_eq!(ctrl.conn_param_state(), ConnParamState::WaitFeatures);
+        ctrl.peer_features = Some([0; 8]);
+        assert!(ctrl.conn_param_request_pdu(0).is_none());
+        assert_eq!(ctrl.take_conn_param_status(), Some(0x1a));
+        assert!(!ctrl.conn_param_busy());
     }
 
     #[test]

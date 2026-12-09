@@ -16,7 +16,8 @@ use wchble::storage::{
 
 use crate::RAND_ADDR;
 
-/// Last two 256-byte pages of the 480 KiB code flash.
+/// Two 256-byte code-flash pages reserved after the image (hot-low.x asserts
+/// the link does not grow into them).
 pub const BOND_SLOTS: [u32; 2] = [0x7_0000, 0x7_0100];
 const PAGE_SIZE: usize = 256;
 

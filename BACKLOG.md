@@ -390,33 +390,39 @@ peripheral connection run below, and a minimal NUS GATT server in
   DRBG seed.
   Evidence: `local-docs/results/ch32v208-security-spike-20261208/`.
 - [x] LE Security + bonding (P0) and connection updates/CSA#2 (P1, 2026-12-09,
-  image `cea6a534…`, `--features secure`). LESC Just Works pairs with Android
-  (one Pair tap); the NUS write/notify runs encrypted at MTU 23; the bond
-  survives a flash reset (later run: `BONDSTATS` load 1, one record, added to
-  the Host; `PairingComplete` 0) and reconnects through
+  image `d9e03f75…`, `--features secure`; default `98f96c3a…`). LESC Just Works
+  pairs with Android (one Pair tap); the NUS write/notify runs encrypted at
+  MTU 23; the bond survives a flash reset (later run: `BONDSTATS` load 1, one
+  record, added to the Host; `PairingComplete` 0) and reconnects through
   `LL_ENC_REQ`/`LL_ENC_RSP`, LTK reply and start (`SECSTATS` 1/1 for each,
   `active` 1, last error 0). With the phone bonded but the board's pages
   erased, the board rejects the LTK request (`SECSTATS` LTK request 1, reply 0,
   last error `0x06`), closes `0x06`, and Android removes its bond
   (`HCI_ERR_KEY_MISSING`); the next connection re-pairs fresh. A phone
-  `CONNECTION_PRIORITY_HIGH` applies (`onConnectionUpdated interval=12
+  `CONNECTION_PRIORITY_HIGH` applies (`onConnectionUpdated interval=12→6→12
   status=0`) and the link keeps carrying encrypted traffic; `LINKSTATS[10]`
   and `V208STATS[57]` show CSA#2. Killing the phone's Bluetooth stack produced
-  a real supervision timeout (`LINKSTATS[29]` 1, close `0x08`) and the board
-  re-advertised; the next scan matched in 290 ms and reconnected encrypted.
-  The bond store is a two-page `DualCopyStore` at `0x70000`/`0x70100`; flash
-  erase/program must run in `.highcode` or the core faults (`mcause=2`) and
-  the pairing dies. The deferred (encrypted) terminate path now closes on the
-  peer's reason like the plaintext path (`TERMINATED_ACK` 1, close `0x13`;
-  host test `an_encrypted_remote_terminate_closes_on_the_peer_reason`). Host
-  tests: 532 passed, small-ram 496. Evidence:
-  `local-docs/results/ch32v208-p0p1-20261208/`.
+  a real supervision timeout (`LINKSTATS[29]` 1, close `0x08`). The bond store
+  is a two-page `DualCopyStore` at `0x70000`/`0x70100`; `hot-low.x` asserts the
+  image stays below it; flash erase/program must run in `.highcode` or the
+  core faults (`mcause=2`) and the pairing dies. Review fixes in this image:
+  the Peripheral no longer sends `LL_CONNECTION_UPDATE_IND` (a Host `LE
+  Connection Update` runs the Connection Parameters Request procedure, and
+  the board shows only the Central's own update in `LINKSTATS[5]`), the
+  deferred (encrypted) terminate closes on the sent ACK
+  (`TERMINATED_ACK` 1, close `0x13`), and the Host gets the real update
+  completion status. Host tests: 540 passed, small-ram 504. Evidence:
+  `local-docs/results/ch32v208-p0p1-20261208/` (`counters-*-d9e03f75`,
+  `counters-default-98f96c3a`, `run-*.log`); the earlier `cea6a534…` runs are
+  in the same page.
 - [ ] Open for this role: the 30-minute budget run and links longer than 30 s;
-  whether the phone applies the board's Peripheral-sent
-  `LL_CONNECTION_UPDATE_IND` (only Trouble's L2CAP accept path issued the
-  command, and the phone log cannot separate the two sources); encrypted reads
-  from Android; hopping
-  beyond the CSA#2 `ChSel` negotiation. The budget terminate path passed with two
+  encrypted reads from Android; hopping beyond the CSA#2 `ChSel` negotiation;
+  the Peripheral-initiated Connection Parameters Request procedure is
+  host-test only (trouble-host 0.8 has no Host-side trigger for an HCI `LE
+  Connection Update`). One transient boot failure at the entropy gate was seen
+  after a full `wlink erase` (four boots at stage 2, `BONDSTATS` 1 = 0) and
+  cleared after the next flash; not reproduced, now diagnosable through
+  `LINKSTATS[0..3]`. The budget terminate path passed with two
   shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
   `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped
   30-minute duration is blocked by the test peers, not the board: both Android

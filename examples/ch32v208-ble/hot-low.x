@@ -8,5 +8,10 @@ SECTIONS
         *(.highcode .highcode.*)
         . = ALIGN(4);
     } >FLASH AT>FLASH
+
+    /* The bond store owns 0x70000..0x70200. A growing image that links over
+     * it would let a bond save erase or overwrite application bytes. */
+    ASSERT(_data_lma + SIZEOF(.data) <= 0x70000,
+           "image overlaps the bond slots at 0x70000")
 }
 INSERT BEFORE .text;
