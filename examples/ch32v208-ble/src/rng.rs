@@ -2,8 +2,8 @@
 //!
 //! The controller owns one ChaCha20 DRBG for LL randomness; the Host needs a
 //! second, independent stream for SMP. It is seeded from the first DRBG after
-//! that one consumes the measured entropy seed, so both streams start from the
-//! same physical noise without sharing keystream.
+//! that one consumes the health-gated ADC/SysTick seed, so both streams start
+//! from the same physical noise without sharing keystream.
 //!
 //! Single-core firmware: only the pinned Host future calls `fill_bytes`, never
 //! from an interrupt, so an `UnsafeCell` is enough. A call before seeding
