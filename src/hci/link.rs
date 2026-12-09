@@ -321,6 +321,12 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         }
         self.bridge_mut().take_connection_update()
     }
+    fn connection_update_diagnostic(&mut self) -> bool {
+        if !self.live() {
+            return false;
+        }
+        self.bridge().connection_update_diagnostic()
+    }
     fn push_ltk_request(&mut self, rand: [u8; 8], ediv: u16) -> bool {
         if !self.live() {
             return false;

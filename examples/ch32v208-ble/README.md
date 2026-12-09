@@ -559,7 +559,7 @@ unless they say `-e`.
 | default | `28ee2a99…` | erase-flash boot checks |
 | `secure` | `4e27d3a8…` | 30-minute cap |
 | `secure,cp-trigger` | `e33e1ebe…` / `113f3095…` | earlier CP trigger runs (HCI-injected) |
-| `cp-trigger` | `d6e06604…` | CP trigger via the controller entry |
+| `cp-trigger` | `e3aeb1b6…` / `d6e06604…` | CP trigger via the controller entry (final / first run) |
 | `secure,entropy-raw` | `c3fa3c30…` | raw entropy samples |
 | `secure,dle,2m` | `45a5e1d8…` | secure + DLE + 2M |
 
@@ -588,26 +588,30 @@ TX/RX 8/8, active 1, MIC 0. `V208[69]` (`PhyUpdated`) 1, `[71]`
 (`DataLengthUpdated`) 1, `[72]`/`[73]` (TX/RX PHY) 2/2, `[74]` (DLE request
 failures) 0. Close `0x13`, `TERMINATED_ACK` 1, TX errors 0. The link shows
 the same high duplicate/retransmit counts as other secure runs (below), and
-21 CRC errors out of 360 RX PDUs.
+21 CRC errors alongside 360 RX PDUs.
 
 **Board-initiated Connection Parameters Request.** `--features cp-trigger`
 queues one connection update at least 6 s after acceptance, once a handle
-exists and the update queue is free; this is diagnostic-only. It calls the
-same controller entry the HCI runner uses, so it bypasses the command
-transport instead of injecting an unowned HCI command. Against the macOS
-central (which advertises feature bit 1) the `cp-trigger` image
-(`d6e06604…`) sent `LL_CONNECTION_PARAM_REQ` (0x0F, 24 bytes) at event 201
+exists and the update queue is free; this is diagnostic-only. It uses the
+controller bridge that the HCI runner feeds, with a diagnostic provenance so
+its completion stays out of the Host event stream; the bridge applies the
+same interval/latency/timeout bounds as the HCI command. Against the macOS
+central (which advertises feature bit 1) the final `cp-trigger` image
+(`e3aeb1b6…`) sent `LL_CONNECTION_PARAM_REQ` (0x0F, 24 bytes) at event 201
 with interval min/max 20 (25 ms), latency 0 and timeout 400 (4 s); the
-capture is `cp-req-mac-direct.pcap`. The Mac answered with
-`LL_CONNECTION_UPDATE_IND` (0x00) at event 203, window size 3 and the same
-interval, latency and timeout; the firmware receive mask records bit 0
-(`LINK[5]` = `0x1307`) and no 0x10/0x11/0x07, so this Mac applied the
-parameters without sending the 0x10 RSP. The earlier HCI-injected capture
-(`cp-req-mac.pcap`, event 202) recorded the 0x0F and no reply. Against
-Android the phone's `LL_FEATURE_REQ` has feature bit 1 clear (`0xfd` first
-octet), so the controller finishes the request with `0x1A` without sending
-anything. The HCI command path and the RSP/reject/unknown handling with the
-30 s bound remain host-tested only.
+capture is `cp-req-mac-final.pcap`. The firmware receive mask records bit 0
+(`LINK[5]` = `0x1307`) and no 0x10/0x11/0x07, so the Mac applied the update
+without sending the 0x10 RSP. The previous build's capture
+(`cp-req-mac-direct.pcap`) recorded that 0x00 at event 203, window size 3 and
+the requested values; two later captures missed some control PDUs while
+hopping, so the firmware mask and the capture are reported separately. The
+earlier HCI-injected capture (`cp-req-mac.pcap`, event 202) recorded the
+0x0F and no reply in the capture. Against Android the earlier HCI-injected
+image saw the phone's `LL_FEATURE_REQ` with feature bit 1 clear (`0xfd`
+first octet), so the controller finishes the request with `0x1A` without
+sending anything. The HCI command path was exercised on board by those
+earlier images; the RSP, reject and unknown-response handling with the 30 s
+bound remain host-tested only.
 
 **Entropy.** Six boots of the `entropy-raw` image keep the 128 ADC values and
 their co-sampled SysTick ticks. ADC samples span 11–14 counts with 5–7

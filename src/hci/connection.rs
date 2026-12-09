@@ -198,6 +198,9 @@ pub struct ConnectionBridge {
     phy_pending: bool,
     /// Pending Host `LE Connection Update` range for the RF owner.
     update_request: Option<(u16, u16, u16, u16)>,
+    /// True while the queued update comes from the diagnostic entry, so its
+    /// completion can stay out of the Host event stream.
+    update_diagnostic: bool,
     /// Current TX/RX PHY codes (1 = 1M, 2 = 2M), reported by the LL owner.
     phy_tx: u8,
     phy_rx: u8,
@@ -237,6 +240,7 @@ impl ConnectionBridge {
             phy_request: None,
             phy_pending: false,
             update_request: None,
+            update_diagnostic: false,
             phy_tx: 1,
             phy_rx: 1,
         }
@@ -283,9 +287,10 @@ impl ConnectionBridge {
     }
 
     /// Queue a Host `LE Connection Update` range for the RF owner. Returns an
-    /// HCI status: 0x00 accepted, 0x02 unknown connection, 0x0c disallowed.
-    /// The HCI runner calls this; an embedded host without the command
-    /// transport may call it directly instead of faking a command packet.
+    /// HCI status: 0x00 accepted, 0x02 unknown connection, 0x0c disallowed,
+    /// 0x12 invalid parameters. The HCI runner calls this; an embedded host
+    /// without the command transport may call it directly instead of faking
+    /// a command packet.
     pub fn request_connection_update(
         &mut self,
         handle: u16,
@@ -294,22 +299,64 @@ impl ConnectionBridge {
         latency: u16,
         timeout: u16,
     ) -> u8 {
+        self.queue_connection_update(handle, min, max, latency, timeout, false)
+    }
+
+    /// Same queue, but the resulting completion is diagnostic-only and must
+    /// not be published to the Host. Used by the opt-in `cp-trigger` image.
+    pub fn request_diagnostic_connection_update(
+        &mut self,
+        handle: u16,
+        min: u16,
+        max: u16,
+        latency: u16,
+        timeout: u16,
+    ) -> u8 {
+        self.queue_connection_update(handle, min, max, latency, timeout, true)
+    }
+
+    fn queue_connection_update(
+        &mut self,
+        handle: u16,
+        min: u16,
+        max: u16,
+        latency: u16,
+        timeout: u16,
+        diagnostic: bool,
+    ) -> u8 {
         if self.handle() != Some(handle) {
             return 0x02;
         }
         if self.disconnecting || self.resetting || self.info.is_none() {
             return 0x0c;
         }
+        // The same bounds the HCI command applies (Core 5.4 Vol 4 Part E
+        // 7.8.18); direct callers must not reach the LL with invalid values.
+        if !(0x0006..=0x0c80).contains(&min)
+            || max < min
+            || max > 0x0c80
+            || latency > 499
+            || !(0x000a..=0x0c80).contains(&timeout)
+            || u32::from(timeout) * 10_000 <= 2 * u32::from(latency + 1) * u32::from(max) * 1250
+        {
+            return 0x12;
+        }
         if self.update_request.is_some() {
             return 0x0c;
         }
         self.update_request = Some((min, max, latency, timeout));
+        self.update_diagnostic = diagnostic;
         0
     }
 
     /// Take the pending update range; the LL procedure owns it from here.
     pub fn take_connection_update(&mut self) -> Option<(u16, u16, u16, u16)> {
         self.update_request.take()
+    }
+
+    /// Whether the update request just taken belongs to the diagnostic entry.
+    pub(crate) fn connection_update_diagnostic(&self) -> bool {
+        self.update_diagnostic
     }
 
     /// Take the pending PHY request; from here the LL procedure owns it.
@@ -881,6 +928,7 @@ impl ConnectionBridge {
         self.data_length_request = None;
         self.phy_request = None;
         self.update_request = None;
+        self.update_diagnostic = false;
         self.phy_pending = false;
         self.phy_tx = 1;
         self.phy_rx = 1;
