@@ -91,6 +91,8 @@ pub struct CentralLink<E: AesEngine> {
     update_failure: Option<(u8, u16, u16, u16)>,
     /// Host update not yet armed; armed only when its IND is queued.
     update_request: Option<(u16, u16, u16, u16)>,
+    /// Peer terminate decrypted after an event whose TX did not ACK it.
+    deferred_terminate: Option<u8>,
 }
 
 impl<E: AesEngine> CentralLink<E> {
@@ -133,6 +135,7 @@ impl<E: AesEngine> CentralLink<E> {
             update_report: None,
             update_failure: None,
             update_request: None,
+            deferred_terminate: None,
         }
     }
 
@@ -532,7 +535,12 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                         l.pending_control =
                             Some(DataPdu::new(3, reply.as_bytes()).expect("control reply"));
                     }
-                    ControlAction::Terminate(reason) => l.request_terminate(reason, now),
+                    ControlAction::Terminate(reason) => {
+                        // The Central transmits before it receives, so this
+                        // event cannot ACK the peer's terminate. Close after
+                        // the next fresh TX, which carries the NESN.
+                        l.deferred_terminate = Some(reason);
+                    }
                     ControlAction::None => {}
                 }
             }
@@ -1277,6 +1285,17 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             return EventEnd::Stopped;
         }
         return EventEnd::Close(reason);
+    }
+    // A deferred terminate whose ACK was late closes on the first fresh TX:
+    // this event's response carried the NESN that acknowledges the resend.
+    if !retry {
+        if let Some(reason) = l.deferred_terminate.take() {
+            host.stat_inc(STAT_TERMINATED_ACK);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
+            return EventEnd::Close(reason);
+        }
     }
     match l.expiration(host, clock.now_us()) {
         Some(reason) => EventEnd::Close(reason),

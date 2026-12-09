@@ -3096,6 +3096,39 @@ fn central_answers_a_peer_terminate_with_an_empty_pdu_and_closes() {
 }
 
 #[test]
+fn central_encrypted_terminate_closes_on_the_next_ack() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let mut peer = establish_encryption(&mut h);
+    // Acknowledge the empty PDU left outstanding by the start procedure.
+    h.complete();
+    assert!(exchange_plain(&mut h, &mut peer).is_empty());
+
+    // The Peripheral's encrypted LL_TERMINATE_IND arrives after this event's
+    // TX, so the deferred path cannot ACK it in the same event.
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let len = peer.encrypt(0x03, &[0x02, 0x13], &mut wire).unwrap();
+    let mut frame = std::vec![peer_header(3, !h.tx_sn, h.peer_sn), len as u8];
+    frame.extend_from_slice(&wire[..len]);
+    h.complete();
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(frame.clone()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(), Control::Continue);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+
+    // The Peripheral resends until it sees the ACK; this event's fresh TX
+    // carries it, and the link closes with the peer's reason instead of the
+    // Central's own terminate handshake.
+    h.complete();
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(), Control::Closed(0x13));
+    assert_eq!(h.host.closes, std::vec![0x13]);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[test]
 fn central_without_the_encryption_bit_answers_ll_enc_req_with_unknown_rsp() {
     let mut h = CentralHarness::new_at(0);
     h.advance_to(h.prepare());

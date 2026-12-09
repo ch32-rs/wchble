@@ -526,9 +526,11 @@ ACK (`an_encrypted_remote_terminate_closes_once_its_ack_is_sent`); a late TX
 still waits for the peer's retransmission, and `prefetch_encrypted` stages no
 queued traffic until that ACK leaves
 (`an_encrypted_remote_terminate_waits_for_a_late_ack`). The `0x13` closes
-above are the board check. On the Central side a Host update whose completion
-the HCI queue refuses is retained and retried
-(`central_retries_a_refused_update_completion`), not dropped.
+above are the board check. The Central transmits before it receives, so its
+deferred terminate closes after the next fresh TX instead of running its own
+terminate handshake (`central_encrypted_terminate_closes_on_the_next_ack`).
+A Central Host update whose completion the HCI queue refuses is retained and
+retried (`central_retries_a_refused_update_completion`), not dropped.
 
 Connection parameters: only the Central sends `LL_CONNECTION_UPDATE_IND`
 (Core 5.4 Vol 6 Part B 5.1.1). A Host `LE Connection Update` on the

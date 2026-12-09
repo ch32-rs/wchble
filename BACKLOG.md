@@ -413,7 +413,7 @@ peripheral connection run below, and a minimal NUS GATT server in
   (`TERMINATED_ACK` 1, close `0x13`), no queued traffic is prefetched while
   that ACK is pending, a refused Host update completion is retained and
   retried, and the Host gets the real update completion status. Host tests:
-  541 passed, small-ram 505. Evidence:
+  542 passed, small-ram 506. Evidence:
   `local-docs/results/ch32v208-p0p1-20261208/` (`counters-*-d9e03f75`,
   `counters-default-98f96c3a`, plus the final-image `counters-reconnect-4e27`
   and `counters-default-9f4888ee` with their `run-*.log`); the earlier
@@ -471,14 +471,15 @@ peripheral connection run below, and a minimal NUS GATT server in
   Long-term open item: a driver-owned fixed DMA workspace (copy in/out, poison
   on a failed stop) would remove the caller obligation; evaluate RAM, copy and
   T_IFS cost per chip before adopting it.
-- [ ] Shared engine, encrypted remote terminate: a decrypted
-  `LL_TERMINATE_IND` handled by `finish_deferred` still calls
-  `request_terminate`, so the peripheral sends its own terminate instead of
-  only acknowledging the peer. The plaintext persistence fix and its tests
+- [x] Shared engine, encrypted remote terminate (2026-12-09). The Peripheral
+  closes once its event TX carried the ACK (late TX waits for the peer's
+  resend), matching the plaintext path; the board runs close `0x13` with
+  `TERMINATED_ACK` 1. The Central decrypted the terminate after its TX, so it
+  closes after the next fresh TX; host-tested
+  (`central_encrypted_terminate_closes_on_the_next_ack`), no encrypted Central
+  board role yet. Plaintext tests remain
   (`a_remote_terminate_survives_a_late_ack`,
-  `a_crc_error_retransmission_closes_a_pending_terminate`) do not cover this
-  path. Fix together with an encrypted-link hardware regression; V208 does
-  not enable encryption, so do not change it blind there.
+  `a_crc_error_retransmission_closes_a_pending_terminate`).
 - [ ] Open: one 2026-12-06 run left the board silent right after `wlink flash`
   (80 s capture, no ADV frames; macOS peer saw nothing for 120 s). Re-flashing
   restored it. A debug attach in that state resets the core, so counters read a
