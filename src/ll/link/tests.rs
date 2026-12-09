@@ -283,7 +283,6 @@ struct RecHost {
     phy_events: Vec<(u8, u8, u8)>,
     enable_request: Option<crate::hci::runner::EnableEncryption>,
     update_request: Option<(u16, u16, u16, u16)>,
-    update_diagnostic: bool,
     updates: Vec<(u8, u16, u16, u16)>,
     /// Refuse this many `connection_updated` calls before accepting one.
     update_refusals: u32,
@@ -337,7 +336,6 @@ impl RecHost {
             phy_events: Vec::new(),
             enable_request: None,
             update_request: None,
-            update_diagnostic: false,
             updates: Vec::new(),
             update_refusals: 0,
             ltk_reply: None,
@@ -368,9 +366,6 @@ impl LinkHost for RecHost {
     }
     fn take_connection_update(&mut self) -> Option<(u16, u16, u16, u16)> {
         self.update_request.take()
-    }
-    fn connection_update_diagnostic(&mut self) -> bool {
-        self.update_diagnostic
     }
 
     fn stat_inc(&mut self, slot: usize) {
@@ -3354,39 +3349,6 @@ fn host_update_without_the_peer_feature_completes_unsupported() {
         h.session.update_report,
         Some((0x1a, p.interval, p.latency, p.timeout))
     );
-}
-
-#[test]
-fn diagnostic_update_failure_stays_out_of_the_host_report() {
-    let features =
-        crate::ll::ctrl::feature_bits(&[crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ]);
-    let mut h = Harness::new_with_features(features);
-    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
-    h.session.control.peer_features = Some([0; 8]);
-    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
-    h.host.update_diagnostic = true;
-
-    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
-    assert!(h.session.update_report.is_none());
-    assert!(!h.session.update_diagnostic);
-}
-
-#[test]
-fn diagnostic_update_completion_stays_out_of_the_host_report() {
-    let features =
-        crate::ll::ctrl::feature_bits(&[crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ]);
-    let mut h = Harness::new_with_features(features);
-    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
-    h.session.control.peer_features = Some(features);
-    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
-    h.host.update_diagnostic = true;
-    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
-    assert!(h.session.pending_control.take().is_some());
-
-    h.session.update_instant = Some(h.session.conn.event_counter());
-    h.session.report_update_instant();
-    assert!(h.session.update_report.is_none());
-    assert!(!h.session.update_diagnostic);
 }
 
 #[test]

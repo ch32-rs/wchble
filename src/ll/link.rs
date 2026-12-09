@@ -224,11 +224,6 @@ pub trait LinkHost {
     fn take_encryption_request(&mut self) -> Option<crate::hci::runner::EnableEncryption>;
     /// Host `LE Connection Update` range waiting for the Central engine.
     fn take_connection_update(&mut self) -> Option<(u16, u16, u16, u16)>;
-    /// True when the request just taken is diagnostic-only; its completion
-    /// must not reach the Host event stream.
-    fn connection_update_diagnostic(&mut self) -> bool {
-        false
-    }
     fn take_data_length_request(&mut self) -> Option<(u16, u16)>;
 
     /// Host `LE Set PHY` preference masks (1M bit0, 2M bit1).
@@ -524,8 +519,6 @@ pub struct Session<E: AesEngine> {
     /// Status plus the live interval/latency/timeout for the Host's LE
     /// Connection Update Complete, held until the bridge accepts it.
     update_report: Option<(u8, u16, u16, u16)>,
-    /// The running update came from the diagnostic entry; swallow its report.
-    update_diagnostic: bool,
     began: u32,
     start: PeripheralStart,
     enc: Option<Encryption<E>>,
@@ -599,7 +592,6 @@ impl<E: AesEngine> Session<E> {
             terminate_requested: None,
             update_instant: None,
             update_report: None,
-            update_diagnostic: false,
             began: now,
             start: PeripheralStart::new(),
             enc: None,
@@ -655,16 +647,12 @@ impl<E: AesEngine> Session<E> {
     fn report_update_instant(&mut self) {
         if self.update_instant == Some(self.conn.event_counter()) {
             self.update_instant = None;
-            if self.update_diagnostic {
-                self.update_diagnostic = false;
-            } else {
-                self.update_report = Some((
-                    0,
-                    self.conn.params.interval,
-                    self.conn.params.latency,
-                    self.conn.params.timeout,
-                ));
-            }
+            self.update_report = Some((
+                0,
+                self.conn.params.interval,
+                self.conn.params.latency,
+                self.conn.params.timeout,
+            ));
         }
     }
 
@@ -1926,7 +1914,7 @@ pub fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     if s.control.conn_param_busy() {
         // A procedure runs; the extra command cannot start another.
-        if host.take_connection_update().is_some() && !host.connection_update_diagnostic() {
+        if host.take_connection_update().is_some() {
             let p = s.conn.params;
             s.update_report = Some((0x0c, p.interval, p.latency, p.timeout));
         }
@@ -1935,7 +1923,6 @@ pub fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(
     let Some((min, max, latency, timeout)) = host.take_connection_update() else {
         return None;
     };
-    let diagnostic = host.connection_update_diagnostic();
     let params = ConnParamParams {
         interval_min: min,
         interval_max: max,
@@ -1944,17 +1931,14 @@ pub fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(
     };
     match s.control.start_conn_param_request(params, now) {
         Ok(()) => {
-            s.update_diagnostic = diagnostic;
             if let Some(pdu) = s.control.conn_param_request_pdu(s.conn.event_counter()) {
                 s.pending_control = Some(pdu);
             }
             publish_conn_param_status(s);
         }
         Err(status) => {
-            if !diagnostic {
-                let p = s.conn.params;
-                s.update_report = Some((status, p.interval, p.latency, p.timeout));
-            }
+            let p = s.conn.params;
+            s.update_report = Some((status, p.interval, p.latency, p.timeout));
         }
     }
     None
@@ -1964,9 +1948,7 @@ pub fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(
 /// update already in flight owns that completion instead.
 fn publish_conn_param_status<E: AesEngine>(s: &mut Session<E>) {
     if let Some(status) = s.control.take_conn_param_status() {
-        if s.update_diagnostic {
-            s.update_diagnostic = false;
-        } else if s.update_instant.is_none() && s.update_report.is_none() {
+        if s.update_instant.is_none() && s.update_report.is_none() {
             let p = s.conn.params;
             s.update_report = Some((status, p.interval, p.latency, p.timeout));
         }

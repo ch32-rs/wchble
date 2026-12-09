@@ -429,11 +429,12 @@ peripheral connection run below, and a minimal NUS GATT server in
   3 notifications, encryption active, `PhyUpdated` 1, `DataLengthUpdated` 1,
   PHY 2/2, DLE failures 0, close `0x13`. The opt-in `cp-trigger` puts
   `LL_CONNECTION_PARAM_REQ` (0x0F, interval 25 ms, timeout 4 s) on air
-  against the macOS central. The final controller-entry image (`e3aeb1b6…`)
-  sends it at event 201 and receives the peer's `CONNECTION_UPDATE_IND`
-  (`LINK[5]` = `0x1307`) with no 0x10 RSP; one earlier capture recorded that
-  0x00 at event 203 with the requested values. The earlier HCI-injected
-  image (`113f3095…`) recorded the 0x0F and no reply in its capture.
+  against the macOS central. The final controller-entry image (`9ee6eb84…`)
+  sends it at event 201; the receive mask has opcode 0x00 (`LINK[5]` =
+  `0x1307`) and no 0x10 RSP, but no parameters. One earlier capture recorded
+  a 0x00 at event 203 carrying the requested values. The earlier
+  HCI-injected image (`113f3095…`) recorded the 0x0F and no reply in its
+  capture.
   Android's feature bit 1 is clear, so it sends nothing and completes
   `0x1A`. Entropy over six boots (`c3fa3c30…`): ADC min-entropy
   1.0-1.25 bits per sample (5-7 distinct values, range 11-14), tick-delta

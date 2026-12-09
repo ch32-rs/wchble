@@ -486,15 +486,15 @@ fn enable_ble_clock_and_hse_trim() {
 }
 
 /// Diagnostic only: queue one connection update on the controller so the
-/// Peripheral runs the Connection Parameters Request procedure. The
-/// diagnostic entry keeps its completion out of the Host event stream.
+/// Peripheral runs the Connection Parameters Request procedure. This is the
+/// same entry the HCI runner uses after `LE Connection Update`; calling it
+/// directly avoids a command packet the Host never reserved.
 #[cfg(feature = "cp-trigger")]
 fn inject_connection_update(soft: &mut SoftRunner, handle: u16) -> bool {
     // Distinctive values so the resulting update is traceable: 25 ms
     // interval, 0 latency, 4 s supervision.
-    soft.link_bridge_mut(0).is_some_and(|b| {
-        b.request_diagnostic_connection_update(handle, 0x14, 0x14, 0x00, 0x0190) == 0
-    })
+    soft.link_bridge_mut(0)
+        .is_some_and(|b| b.request_connection_update(handle, 0x14, 0x14, 0x00, 0x0190) == 0)
 }
 
 #[embassy_executor::task]
