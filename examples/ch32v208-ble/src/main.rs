@@ -165,6 +165,13 @@ mod rng;
 #[used]
 pub static BONDSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
+/// Diagnostic: the 128 ADC values and their co-sampled SysTick ticks, so the
+/// entropy estimate can be computed from the raw samples.
+#[cfg(all(feature = "secure", feature = "entropy-raw"))]
+#[no_mangle]
+#[used]
+pub static ENTROPY_RAW: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
 #[cfg(feature = "secure")]
 fn bond_set(slot: usize, value: u32) {
     BONDSTATS[slot].store(value, Ordering::Relaxed);
@@ -359,6 +366,10 @@ impl LinkExtras for Extras {
         if opcode < 32 {
             lstat_or(5, 1 << opcode);
         }
+        #[cfg(feature = "cp-trigger")]
+        if opcode == 0x0f {
+            lstat(63, 2);
+        }
     }
     fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
     fn note_rx_frame(&mut self, _len: usize) {}
@@ -478,6 +489,29 @@ fn enable_ble_clock_and_hse_trim() {
     }
 }
 
+/// Diagnostic only: queue one Host `LE Connection Update` (0x2013) so the
+/// Peripheral runs the Connection Parameters Request procedure. Requires the
+/// `cp-trigger` feature; the Host does not otherwise issue this command.
+#[cfg(feature = "cp-trigger")]
+fn inject_connection_update(handle: u16) -> bool {
+    use bt_hci::transport::PacketKind;
+    // Distinctive values so the resulting update is traceable: 25 ms
+    // interval, 0 latency, 4 s supervision, CE lengths unspecified.
+    let params = [
+        0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut cmd = [0u8; 17];
+    cmd[0..2].copy_from_slice(&0x2013u16.to_le_bytes());
+    // HCI parameter length covers the handle and all six update fields.
+    cmd[2] = (params.len() + 2) as u8;
+    cmd[3..5].copy_from_slice(&handle.to_le_bytes());
+    cmd[5..].copy_from_slice(&params);
+    match wchble::hci::transport::Packet::from_bytes(PacketKind::Cmd, &cmd) {
+        Ok(packet) => wchble::hci::transport::try_send_host_packet(packet).is_ok(),
+        Err(_) => false,
+    }
+}
+
 #[embassy_executor::task]
 async fn controller_task(
     soft: &'static mut SoftRunner,
@@ -492,6 +526,10 @@ async fn controller_task(
     let mut was_enabled = false;
     let mut adv_len = 0usize;
     let mut session: Option<Session<Aes128>> = None;
+    #[cfg(feature = "cp-trigger")]
+    let mut cp_start: Option<u32> = None;
+    #[cfg(feature = "cp-trigger")]
+    let mut cp_sent = false;
     // Hard cap on a connection; the engine reports `Finish` once it is reached.
     let mut finish = 0u32;
     let mut terminate_at = 0u32;
@@ -519,6 +557,19 @@ async fn controller_task(
             stat_add(46);
             STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
             let now = clock.now_us();
+            #[cfg(feature = "cp-trigger")]
+            if !cp_sent {
+                if let Some(start) = cp_start {
+                    if now.wrapping_sub(start) > 6_000_000 {
+                        if let Some(handle) = soft.link_bridge(0).and_then(|b| b.handle()) {
+                            if inject_connection_update(handle) {
+                                cp_sent = true;
+                                lstat(63, 1);
+                            }
+                        }
+                    }
+                }
+            }
             if !terminating && now.wrapping_sub(terminate_at) as i32 >= 0 {
                 // Budget: let the engine send LL_TERMINATE_IND so the peer sees
                 // the link end instead of waiting for its supervision timeout.
@@ -542,6 +593,11 @@ async fn controller_task(
                     stat(31, u32::from(reason));
                     println!("link closed reason={:02x}", reason);
                     session = None;
+                    #[cfg(feature = "cp-trigger")]
+                    {
+                        cp_start = None;
+                        cp_sent = false;
+                    }
                     was_enabled = false;
                     adv_len = 0;
                 }
@@ -558,6 +614,11 @@ async fn controller_task(
                     stat(31, 0x16);
                     println!("link finished (budget)");
                     session = None;
+                    #[cfg(feature = "cp-trigger")]
+                    {
+                        cp_start = None;
+                        cp_sent = false;
+                    }
                     was_enabled = false;
                     adv_len = 0;
                 }
@@ -565,6 +626,11 @@ async fn controller_task(
                     stat(31, 0xfffe);
                     println!("link reset");
                     session = None;
+                    #[cfg(feature = "cp-trigger")]
+                    {
+                        cp_start = None;
+                        cp_sent = false;
+                    }
                     was_enabled = false;
                     adv_len = 0;
                 }
@@ -776,6 +842,11 @@ async fn controller_task(
             // `end` is the CONNECT_IND completion time the anchor is built
             // from; the budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], LOCAL_FEATURES);
+            #[cfg(feature = "cp-trigger")]
+            {
+                cp_start = Some(clock.now_us());
+                cp_sent = false;
+            }
             finish = clock.now_us().wrapping_add(BUDGET_US);
             // Start the terminate handshake one termination window plus a few
             // intervals early so it completes before the hard cap.
@@ -1180,8 +1251,14 @@ async fn main(spawner: Spawner) -> ! {
         let mut max = 0u32;
         for _ in 0..128 {
             let value = u32::from(adc.convert(&mut temperature, SampleTime::CYCLES239_5, Pga::X1));
+            let tick = raw_ticks();
             pool.add_sample(value);
-            pool.add_sample(raw_ticks());
+            pool.add_sample(tick);
+            #[cfg(feature = "entropy-raw")]
+            {
+                ENTROPY_RAW[count as usize].store(value, Ordering::Relaxed);
+                ENTROPY_RAW[128 + count as usize].store(tick, Ordering::Relaxed);
+            }
             count += 1;
             min = min.min(value);
             max = max.max(value);

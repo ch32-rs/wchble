@@ -418,22 +418,39 @@ peripheral connection run below, and a minimal NUS GATT server in
   `counters-default-98f96c3a`, plus the final-image `counters-reconnect-4e27`
   and `counters-default-9f4888ee` with their `run-*.log`); the earlier
   `cea6a534…` runs are in the same page.
-- [ ] Open for this role: the 30-minute budget run and links longer than 30 s;
-  encrypted reads from Android; hopping beyond the CSA#2 `ChSel` negotiation;
-  the Peripheral-initiated Connection Parameters Request procedure is
-  host-test only (trouble-host 0.8 has no Host-side trigger for an HCI `LE
-  Connection Update`). One transient boot failure at the entropy gate was seen
-  after a full `wlink erase` (four boots at stage 2, `BONDSTATS` 1 = 0) and
-  cleared after the next flash; not reproduced, now diagnosable through
-  `LINKSTATS[0..3]`. The budget terminate path passed with two
-  shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
-  `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped
-  30-minute duration is blocked by the test peers, not the board: both Android
-  and CoreBluetooth drop an ATT-idle link at about 30 s (CoreBluetooth sends
-  `LL_TERMINATE_IND` 0x13 after 1008 events). Re-advertising after a link ends
+- [x] Closeout round (2026-12-09/10, branch `ch32v208-closeout`, base
+  `97de7e4`). The 30-minute cap ran on an encrypted Android link and closed at
+  1794.7 s with status 22 (`0x16`): budget terminate requested,
+  `TERMINATED_ACK` 1, close `0x16`, 2622 writes/2622 notifications with 0
+  errors, SEC active 1, MIC 0; the terminate handshake finished 5.2 s before
+  the cap. A CSA#2 follow capture matches 1180/1180 events over the full
+  37-channel map (CSA#1 34/1180). `secure,dle,2m` (`45a5e1d8…`): 3 writes/
+  3 notifications, encryption active, `PhyUpdated` 1, `DataLengthUpdated` 1,
+  PHY 2/2, DLE failures 0, close `0x13`. The opt-in `cp-trigger`
+  (`113f3095…`) puts `LL_CONNECTION_PARAM_REQ` (0x0F, interval 25 ms, timeout
+  4 s) on air at event 202 against the macOS central; Android's feature bit 1
+  is clear so it sends nothing and completes `0x1A`; macOS ACKs the request
+  but never answers. Entropy over six boots (`c3fa3c30…`): ADC min-entropy
+  1.0-1.25 bits per sample (5-7 distinct values, range 11-14), tick-delta
+  min-entropy 1.5-1.7 bits; the health gate passes; still health-gated noise,
+  not a quantified source. Real stop failures: 0 across all runs. Two
+  `flash -e` cycles and four boots did not reproduce the stage-2 stall or the
+  80 s silent start. Evidence:
+  `local-docs/results/ch32v208-closeout-20261210/`.
+- [ ] Open for this role: encrypted reads from Android; a central that
+  completes the Peripheral-initiated CP procedure (Android lacks feature bit 1;
+  macOS ACKs 0x0F and never answers); the Central-side encrypted terminate;
+  the local close at the cap itself (the peer ACK arrived first); a real stop
+  failure (the false return is not reachable from the current call sites and
+  remains fault-injection/host-test only); the high duplicate/retransmit/late
+  counts on encrypted links (dup = retx = 21178 and 8009 late in the 30-minute
+  run; clean GATT/MIC, not root-caused); the one-off entropy-gate boot failure
+  after `wlink erase` (seen once, not reproduced in this round's four boots).
+  The budget terminate path also passed with two shortened budgets: 8 s
+  (Android, status 22) and 20 s (`85e48050…`, macOS `CBErrorDomain` 7, close
+  `0x16`, `MAX_CONNECTION_US` 19.20 s). Re-advertising after a link ends
   passed ten Android and ten macOS cycles (10/10 each, one board run each);
-  the park path passed a fault-injected stop (diagnostic image `7b0952…`). Not
-  exercised: the local close at the cap and a real stop failure.
+  the park path passed a fault-injected stop (diagnostic image `7b0952…`).
   Before the GATT slice above, a client that discovered services waited for
   its own timeout (30 s on Android and macOS) because no ATT server existed.
   The peer-miss in
