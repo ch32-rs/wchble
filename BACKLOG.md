@@ -419,30 +419,35 @@ peripheral connection run below, and a minimal NUS GATT server in
   and `counters-default-9f4888ee` with their `run-*.log`); the earlier
   `cea6a534…` runs are in the same page.
 - [x] Closeout round (2026-12-09/10, branch `ch32v208-closeout`, base
-  `97de7e4`). The 30-minute cap ran on an encrypted Android link and closed at
-  1794.7 s with status 22 (`0x16`): budget terminate requested,
-  `TERMINATED_ACK` 1, close `0x16`, 2622 writes/2622 notifications with 0
-  errors, SEC active 1, MIC 0; the terminate handshake finished 5.2 s before
-  the cap. A CSA#2 follow capture matches 1180/1180 events over the full
+  `97de7e4`). The early budget-terminate path ran on an encrypted Android
+  link and closed at 1794.7 s with status 22 (`0x16`): budget terminate
+  requested, `TERMINATED_ACK` 1, close `0x16`, 2622 writes/2622 notifications
+  with 0 errors, SEC active 1, MIC 0. The terminate handshake finished 5.2 s
+  before the cap, so the local hard-cap fallback was not reached. A CSA#2
+  follow capture matches 1180/1180 events over the full
   37-channel map (CSA#1 34/1180). `secure,dle,2m` (`45a5e1d8…`): 3 writes/
   3 notifications, encryption active, `PhyUpdated` 1, `DataLengthUpdated` 1,
-  PHY 2/2, DLE failures 0, close `0x13`. The opt-in `cp-trigger`
-  (`113f3095…`) puts `LL_CONNECTION_PARAM_REQ` (0x0F, interval 25 ms, timeout
-  4 s) on air at event 202 against the macOS central; Android's feature bit 1
-  is clear so it sends nothing and completes `0x1A`; macOS ACKs the request
-  but never answers. Entropy over six boots (`c3fa3c30…`): ADC min-entropy
+  PHY 2/2, DLE failures 0, close `0x13`. The opt-in `cp-trigger` puts
+  `LL_CONNECTION_PARAM_REQ` (0x0F, interval 25 ms, timeout 4 s) on air
+  against the macOS central. The controller-entry image (`d6e06604…`) gets a
+  `CONNECTION_UPDATE_IND` with the requested parameters at event 203 and no
+  0x10 RSP; the earlier HCI-injected image (`113f3095…`) got no reply.
+  Android's feature bit 1 is clear, so it sends nothing and completes
+  `0x1A`. Entropy over six boots (`c3fa3c30…`): ADC min-entropy
   1.0-1.25 bits per sample (5-7 distinct values, range 11-14), tick-delta
   min-entropy 1.5-1.7 bits; the health gate passes; still health-gated noise,
-  not a quantified source. Real stop failures: 0 across all runs. Two
+  not a quantified source. No stop failure was observed across all runs. Two
   `flash -e` cycles and four boots did not reproduce the stage-2 stall or the
   80 s silent start. Evidence:
   `local-docs/results/ch32v208-closeout-20261210/`.
 - [ ] Open for this role: encrypted reads from Android; a central that
-  completes the Peripheral-initiated CP procedure (Android lacks feature bit 1;
-  macOS ACKs 0x0F and never answers); the Central-side encrypted terminate;
+  completes the Peripheral-initiated CP procedure with the 0x10 RSP (Android
+  lacks feature bit 1; the macOS central applies the update via 0x00 and
+  sends no 0x10); the Central-side encrypted terminate;
   the local close at the cap itself (the peer ACK arrived first); a real stop
-  failure (the false return is not reachable from the current call sites and
-  remains fault-injection/host-test only); the high duplicate/retransmit/late
+  failure (none observed; the engine can stop at deadlines before the RX
+  completes, so a false return is not ruled out; currently fault-injection and
+  host-test only); the high duplicate/retransmit/late
   counts on encrypted links (dup = retx = 21178 and 8009 late in the 30-minute
   run; clean GATT/MIC, not root-caused); the one-off entropy-gate boot failure
   after `wlink erase` (seen once, not reproduced in this round's four boots).

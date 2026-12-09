@@ -366,10 +366,6 @@ impl LinkExtras for Extras {
         if opcode < 32 {
             lstat_or(5, 1 << opcode);
         }
-        #[cfg(feature = "cp-trigger")]
-        if opcode == 0x0f {
-            lstat(63, 2);
-        }
     }
     fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
     fn note_rx_frame(&mut self, _len: usize) {}
@@ -489,27 +485,16 @@ fn enable_ble_clock_and_hse_trim() {
     }
 }
 
-/// Diagnostic only: queue one Host `LE Connection Update` (0x2013) so the
-/// Peripheral runs the Connection Parameters Request procedure. Requires the
-/// `cp-trigger` feature; the Host does not otherwise issue this command.
+/// Diagnostic only: queue one connection update on the controller so the
+/// Peripheral runs the Connection Parameters Request procedure. This is the
+/// same entry the HCI runner uses after `LE Connection Update`; calling it
+/// directly avoids a command packet the Host never reserved.
 #[cfg(feature = "cp-trigger")]
-fn inject_connection_update(handle: u16) -> bool {
-    use bt_hci::transport::PacketKind;
+fn inject_connection_update(soft: &mut SoftRunner, handle: u16) -> bool {
     // Distinctive values so the resulting update is traceable: 25 ms
-    // interval, 0 latency, 4 s supervision, CE lengths unspecified.
-    let params = [
-        0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let mut cmd = [0u8; 17];
-    cmd[0..2].copy_from_slice(&0x2013u16.to_le_bytes());
-    // HCI parameter length covers the handle and all six update fields.
-    cmd[2] = (params.len() + 2) as u8;
-    cmd[3..5].copy_from_slice(&handle.to_le_bytes());
-    cmd[5..].copy_from_slice(&params);
-    match wchble::hci::transport::Packet::from_bytes(PacketKind::Cmd, &cmd) {
-        Ok(packet) => wchble::hci::transport::try_send_host_packet(packet).is_ok(),
-        Err(_) => false,
-    }
+    // interval, 0 latency, 4 s supervision.
+    soft.link_bridge_mut(0)
+        .is_some_and(|b| b.request_connection_update(handle, 0x14, 0x14, 0x00, 0x0190) == 0)
 }
 
 #[embassy_executor::task]
@@ -561,10 +546,11 @@ async fn controller_task(
             if !cp_sent {
                 if let Some(start) = cp_start {
                     if now.wrapping_sub(start) > 6_000_000 {
-                        if let Some(handle) = soft.link_bridge(0).and_then(|b| b.handle()) {
-                            if inject_connection_update(handle) {
+                        let handle = soft.link_bridge(0).and_then(|b| b.handle());
+                        if let Some(handle) = handle {
+                            if inject_connection_update(soft, handle) {
                                 cp_sent = true;
-                                lstat(63, 1);
+                                lstat(32, 1);
                             }
                         }
                     }

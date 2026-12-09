@@ -284,7 +284,9 @@ impl ConnectionBridge {
 
     /// Queue a Host `LE Connection Update` range for the RF owner. Returns an
     /// HCI status: 0x00 accepted, 0x02 unknown connection, 0x0c disallowed.
-    pub(crate) fn request_connection_update(
+    /// The HCI runner calls this; an embedded host without the command
+    /// transport may call it directly instead of faking a command packet.
+    pub fn request_connection_update(
         &mut self,
         handle: u16,
         min: u16,
