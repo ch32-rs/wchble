@@ -275,11 +275,17 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
             let _ = self.soft.encryption_change(handle, status, enabled);
         }
     }
-    fn connection_updated(&mut self, interval: u16, latency: u16, timeout: u16) -> bool {
+    fn connection_updated(
+        &mut self,
+        status: u8,
+        interval: u16,
+        latency: u16,
+        timeout: u16,
+    ) -> bool {
         self.live()
             && self
                 .bridge_mut()
-                .connection_updated(interval, latency, timeout)
+                .connection_updated(status, interval, latency, timeout)
                 .is_ok()
     }
     fn data_length_change(

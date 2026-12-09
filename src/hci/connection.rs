@@ -500,6 +500,7 @@ impl ConnectionBridge {
 
     pub fn connection_updated(
         &mut self,
+        status: u8,
         interval: u16,
         latency: u16,
         timeout: u16,
@@ -518,6 +519,7 @@ impl ConnectionBridge {
         }
         let mut parameters = [0; 10];
         parameters[0] = 3;
+        parameters[1] = status;
         parameters[2..4].copy_from_slice(&handle.to_le_bytes());
         parameters[4..6].copy_from_slice(&interval.to_le_bytes());
         parameters[6..8].copy_from_slice(&latency.to_le_bytes());
@@ -626,6 +628,10 @@ impl ConnectionBridge {
 
     /// Check this before advancing NESN for a new, CRC-valid data PDU. The
     /// caller must not interleave another producer between this and receive_acl.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn can_receive_acl(&self, llid: u8, len: usize) -> bool {
         self.info.is_some()
             && !self.disconnecting
@@ -635,6 +641,10 @@ impl ConnectionBridge {
             && (llid == 1 && len == 0 || self.rx.iter().any(Option::is_none))
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn receive_acl(&mut self, llid: u8, payload: &[u8]) -> Result<(), BridgeError> {
         let info = self.info.ok_or(BridgeError::NotConnected)?;
         // Do not rely on the destination buffer happening to be large enough:
@@ -669,6 +679,10 @@ impl ConnectionBridge {
     }
 
     /// Whether [`Self::take_tx_acl`] would return a packet.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn has_tx_acl(&self) -> bool {
         !self.disconnecting
             && !self.resetting
@@ -677,6 +691,10 @@ impl ConnectionBridge {
 
     /// Moving a packet to LL does not release its HCI credit. The caller owns
     /// retransmission and must retain this tag until the LL acknowledges it.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn take_tx_acl(&mut self) -> Option<TxAcl> {
         if self.disconnecting || self.resetting {
             return None;
@@ -693,6 +711,10 @@ impl ConnectionBridge {
 
     /// Only the first acknowledgement of a live, in-flight ACL tag returns a
     /// credit. Empty/control PDUs have no TxTag and cannot call this by accident.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn ack_tx(&mut self, tag: TxTag) -> bool {
         if tag.key != self.link_key() || self.resetting {
             return false;

@@ -153,6 +153,10 @@ impl LinkSequence {
         self.outstanding_valid
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn queue(&mut self, llid: u8, payload: &[u8]) -> Result<(), TxError> {
         if self.outstanding_valid {
             return Err(TxError::Busy);
@@ -218,6 +222,10 @@ impl LinkSequence {
     /// delivered twice. The caller delivers payload only on `Accepted`.
     /// Header RFU bits 6 and 7 are ignored. CP=1 (a third CTEInfo header byte)
     /// is not supported by this two-byte-header legacy path.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn on_rx(&mut self, header: u8, payload: &[u8], crc_ok: bool, accept: bool) -> RxOutcome {
         let llid = header & 3;
         if !crc_ok

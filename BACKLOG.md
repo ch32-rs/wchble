@@ -376,9 +376,56 @@ peripheral connection run below, and a minimal NUS GATT server in
   neither encryption nor CRC-error injection, so the control-PDU collision and
   the CRC-error terminate branch remain host-test only there. Evidence:
   `local-docs/results/ch32v208-review-20261207/`.
-- [ ] Open for this role: supervision-timeout recovery, connection parameter
-  updates, CSA #2, encryption, the 30-minute budget run, and links
-  longer than 30 s. The budget terminate path passed with two
+- [x] Security/bond de-risk spike (2026-12-08, image `e3b801e6…`). The RE'd
+  BLE AES at `0x4002_4300` never completes the FIPS-197 KAT, before or after
+  RF init; link-layer AES-CCM stays on the shared software `Aes128`. A 256-byte
+  fast-program page at `0x10000`/`0x40000`/`0x70000` survives a PFIC system
+  reset, `wlink reset run` and a 3.3V power cycle, so `DualCopyStore` (one
+  256-byte slot per page) is viable and needs a V208 `FlashRegion`. After
+  `wlink flash -e`, repeated core resets read the erased pattern until a power
+  cycle; verify persistence with a power cycle, not `-e` followed by a reset.
+  V208 has
+  no documented TRNG (temperature channel: 6 distinct values in 64 samples)
+  and no documented hardware PKE, so LESC needs software P-256 and a measured
+  DRBG seed.
+  Evidence: `local-docs/results/ch32v208-security-spike-20261208/`.
+- [x] LE Security + bonding (P0) and connection updates/CSA#2 (P1, 2026-12-09,
+  image `4e27d3a8…`, `--features secure`; default `9f4888ee…`). LESC Just Works
+  pairs with Android (one Pair tap); the NUS write/notify runs encrypted at
+  MTU 23; the bond survives a flash reset (later run: `BONDSTATS` load 1, one
+  record, added to the Host; `PairingComplete` 0) and reconnects through
+  `LL_ENC_REQ`/`LL_ENC_RSP`, LTK reply and start (`SECSTATS` 1/1 for each,
+  `active` 1, last error 0). With the phone bonded but the board's pages
+  erased, the board rejects the LTK request (`SECSTATS` LTK request 1, reply 0,
+  last error `0x06`), closes `0x06`, and Android removes its bond
+  (`HCI_ERR_KEY_MISSING`); the next connection re-pairs fresh. A phone
+  `CONNECTION_PRIORITY_HIGH` applies (`onConnectionUpdated interval=12→6→12
+  status=0`) and the link keeps carrying encrypted traffic; `LINKSTATS[10]`
+  and `V208STATS[57]` show CSA#2. Killing the phone's Bluetooth stack produced
+  a real supervision timeout (`LINKSTATS[29]` 1, close `0x08`). The bond store
+  is a two-page `DualCopyStore` at `0x70000`/`0x70100`; `hot-low.x` asserts the
+  image stays below it; flash erase/program must run in `.highcode` or the
+  core faults (`mcause=2`) and the pairing dies. Review fixes in this image:
+  the Peripheral no longer sends `LL_CONNECTION_UPDATE_IND` (a Host `LE
+  Connection Update` runs the Connection Parameters Request procedure, and
+  the board shows only the Central's own update in `LINKSTATS[5]`), the
+  deferred (encrypted) terminate closes on the sent ACK
+  (`TERMINATED_ACK` 1, close `0x13`), no queued traffic is prefetched while
+  that ACK is pending, a refused Host update completion is retained and
+  retried, and the Host gets the real update completion status. Host tests:
+  542 passed, small-ram 506. Evidence:
+  `local-docs/results/ch32v208-p0p1-20261208/` (`counters-*-d9e03f75`,
+  `counters-default-98f96c3a`, plus the final-image `counters-reconnect-4e27`
+  and `counters-default-9f4888ee` with their `run-*.log`); the earlier
+  `cea6a534…` runs are in the same page.
+- [ ] Open for this role: the 30-minute budget run and links longer than 30 s;
+  encrypted reads from Android; hopping beyond the CSA#2 `ChSel` negotiation;
+  the Peripheral-initiated Connection Parameters Request procedure is
+  host-test only (trouble-host 0.8 has no Host-side trigger for an HCI `LE
+  Connection Update`). One transient boot failure at the entropy gate was seen
+  after a full `wlink erase` (four boots at stage 2, `BONDSTATS` 1 = 0) and
+  cleared after the next flash; not reproduced, now diagnosable through
+  `LINKSTATS[0..3]`. The budget terminate path passed with two
   shortened budgets: 8 s (Android, status 22) and 20 s (`85e48050…`, macOS
   `CBErrorDomain` 7, close `0x16`, `MAX_CONNECTION_US` 19.20 s). The shipped
   30-minute duration is blocked by the test peers, not the board: both Android
@@ -424,14 +471,15 @@ peripheral connection run below, and a minimal NUS GATT server in
   Long-term open item: a driver-owned fixed DMA workspace (copy in/out, poison
   on a failed stop) would remove the caller obligation; evaluate RAM, copy and
   T_IFS cost per chip before adopting it.
-- [ ] Shared engine, encrypted remote terminate: a decrypted
-  `LL_TERMINATE_IND` handled by `finish_deferred` still calls
-  `request_terminate`, so the peripheral sends its own terminate instead of
-  only acknowledging the peer. The plaintext persistence fix and its tests
+- [x] Shared engine, encrypted remote terminate (2026-12-09). The Peripheral
+  closes once its event TX carried the ACK (late TX waits for the peer's
+  resend), matching the plaintext path; the board runs close `0x13` with
+  `TERMINATED_ACK` 1. The Central decrypted the terminate after its TX, so it
+  closes after the next fresh TX; host-tested
+  (`central_encrypted_terminate_closes_on_the_next_ack`), no encrypted Central
+  board role yet. Plaintext tests remain
   (`a_remote_terminate_survives_a_late_ack`,
-  `a_crc_error_retransmission_closes_a_pending_terminate`) do not cover this
-  path. Fix together with an encrypted-link hardware regression; V208 does
-  not enable encryption, so do not change it blind there.
+  `a_crc_error_retransmission_closes_a_pending_terminate`).
 - [ ] Open: one 2026-12-06 run left the board silent right after `wlink flash`
   (80 s capture, no ADV frames; macOS peer saw nothing for 120 s). Re-flashing
   restored it. A debug attach in that state resets the core, so counters read a

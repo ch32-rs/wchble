@@ -87,8 +87,12 @@ pub struct CentralLink<E: AesEngine> {
     enc_random: [u8; 12],
     /// `(instant, interval, latency, timeout)` reported once the update lands.
     update_report: Option<(u16, u16, u16, u16)>,
+    /// `(status, interval, latency, timeout)` completion the Host queue refused.
+    update_failure: Option<(u8, u16, u16, u16)>,
     /// Host update not yet armed; armed only when its IND is queued.
     update_request: Option<(u16, u16, u16, u16)>,
+    /// Peer terminate decrypted after an event whose TX did not ACK it.
+    deferred_terminate: Option<u8>,
 }
 
 impl<E: AesEngine> CentralLink<E> {
@@ -129,7 +133,9 @@ impl<E: AesEngine> CentralLink<E> {
             start_req_seen: false,
             enc_random: [0; 12],
             update_report: None,
+            update_failure: None,
             update_request: None,
+            deferred_terminate: None,
         }
     }
 
@@ -410,6 +416,7 @@ fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         &mut l.conn,
         &mut l.update_request,
         &mut l.update_report,
+        &mut l.update_failure,
         // A staged PDU leaves this event in the pre-event pass; after the
         // event body it waits for the next one.
         if l.event_served { 7 } else { 6 },
@@ -528,7 +535,12 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                         l.pending_control =
                             Some(DataPdu::new(3, reply.as_bytes()).expect("control reply"));
                     }
-                    ControlAction::Terminate(reason) => l.request_terminate(reason, now),
+                    ControlAction::Terminate(reason) => {
+                        // The Central transmits before it receives, so this
+                        // event cannot ACK the peer's terminate. Close after
+                        // the next fresh TX, which carries the NESN.
+                        l.deferred_terminate = Some(reason);
+                    }
                     ControlAction::None => {}
                 }
             }
@@ -683,15 +695,26 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
 /// The instant is not stamped here: the PDU may leave in a later event on an
 /// encrypted link, so [`stage_update`] arms the procedure when it is queued.
 fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(host: &mut H, l: &mut CentralLink<E>) {
+    if let Some((status, interval, latency, timeout)) = l.update_failure {
+        // A refused queue must not lose the command's completion: retry until
+        // the Host accepts it, and do not arm another update meanwhile.
+        if host.connection_updated(status, interval, latency, timeout) {
+            l.update_failure = None;
+        }
+    }
     if let Some((instant, interval, latency, timeout)) = l.update_report {
         // The complete event names the parameters the link now uses.
         if l.conn.event_counter().wrapping_sub(instant) < 0x8000
-            && host.connection_updated(interval, latency, timeout)
+            && host.connection_updated(0, interval, latency, timeout)
         {
             l.update_report = None;
         }
     }
-    if !l.conn.established() || l.update_report.is_some() || l.update_request.is_some() {
+    if !l.conn.established()
+        || l.update_report.is_some()
+        || l.update_failure.is_some()
+        || l.update_request.is_some()
+    {
         return;
     }
     l.update_request = host.take_connection_update();
@@ -704,6 +727,7 @@ fn stage_update<H: LinkHost>(
     conn: &mut CentralConnection,
     request: &mut Option<(u16, u16, u16, u16)>,
     report: &mut Option<(u16, u16, u16, u16)>,
+    failure: &mut Option<(u8, u16, u16, u16)>,
     margin: u16,
 ) -> Option<([u8; 12], usize)> {
     let (min, max, latency, timeout) = request.take()?;
@@ -731,7 +755,9 @@ fn stage_update<H: LinkHost>(
         Err(_) => {
             host.stat_inc(STAT_INVALID_PDU);
             let p = conn.params;
-            let _ = host.connection_updated(p.interval, p.latency, p.timeout);
+            if !host.connection_updated(0x1f, p.interval, p.latency, p.timeout) {
+                *failure = Some((0x1f, p.interval, p.latency, p.timeout));
+            }
             None
         }
     }
@@ -950,6 +976,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             &mut l.conn,
             &mut l.update_request,
             &mut l.update_report,
+            &mut l.update_failure,
             6,
         ) {
             l.link.queue(3, &bytes[..len]).expect("control PDU fits");
@@ -1138,6 +1165,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                     payload: copy,
                     len: payload.len() as u8,
                     end: packet.end,
+                    acked: false,
                 });
             } else {
                 match llid {
@@ -1257,6 +1285,17 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             return EventEnd::Stopped;
         }
         return EventEnd::Close(reason);
+    }
+    // A deferred terminate whose ACK was late closes on the first fresh TX:
+    // this event's response carried the NESN that acknowledges the resend.
+    if !retry {
+        if let Some(reason) = l.deferred_terminate.take() {
+            host.stat_inc(STAT_TERMINATED_ACK);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
+            return EventEnd::Close(reason);
+        }
     }
     match l.expiration(host, clock.now_us()) {
         Some(reason) => EventEnd::Close(reason),

@@ -469,6 +469,10 @@ impl Ch32v208Radio {
         }
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn guard_enter(&mut self) -> u32 {
         let saved = unsafe { regs::read(LLE_BASE, lle::GUARD) };
         unsafe {
@@ -478,6 +482,10 @@ impl Ch32v208Radio {
         saved
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn guard_exit(&mut self, saved: u32) {
         analog::fence_i();
         unsafe {
@@ -487,6 +495,10 @@ impl Ch32v208Radio {
     }
 
     /// Open `engine_stop` / `phy_status_clear`.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn engine_stop(&mut self) {
         unsafe {
             regs::rmw(LLE_BASE, lle::MODE, lle_mode::DIR_MASK, 0);
@@ -496,6 +508,10 @@ impl Ch32v208Radio {
     }
 
     /// Open `dev_set_channel` — BLE channel-number mode (no RFEND+0x44 synth).
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn program_channel(&mut self, channel: Channel, phy: PhyMode) {
         let whiten = if self.whiten_disabled {
             rfctrl::WHITEN_OFF
@@ -537,6 +553,10 @@ impl Ch32v208Radio {
     }
 
     /// Open `set_phy_tx_mode` — programs RFCTRL PHY bits + LLE TX window.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn set_phy_tx_mode_timed<T: InstantUs>(&mut self, clock: &T, mode: PhyMode, payload_len: u8) {
         let mut mask = rfctrl::PHY_MASK;
         if Self::phy_is_coded(mode) {
@@ -561,6 +581,10 @@ impl Ch32v208Radio {
     }
 
     /// Open `set_phy_rx_mode` — demod CFG group + RFCTRL PHY bits.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn set_phy_rx_mode(&mut self, mode: PhyMode) {
         unsafe {
             if Self::phy_is_coded(mode) {
@@ -609,6 +633,10 @@ impl Ch32v208Radio {
         }
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn apply_aa_crc_regs(&self) {
         unsafe {
             regs::write(BB_BASE, bb::ACCESSADDR, self.access_address);
@@ -702,6 +730,10 @@ impl Radio for Ch32v208Radio {
         self.calibrate(clock)
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn shut(&mut self) {
         let saved = self.guard_enter();
         self.engine_stop();
@@ -715,6 +747,10 @@ impl Radio for Ch32v208Radio {
         self.guard_exit(saved);
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn set_channel(&mut self, channel: Channel) -> Result<()> {
         if channel > 39 {
             return Err(Error::InvalidState);
@@ -729,11 +765,19 @@ impl Radio for Ch32v208Radio {
         self.channel
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn set_aa_crc(&mut self, access_address: u32, crc_init: u32) {
         self.access_address = access_address;
         self.crc_init = crc_init & 0x00ff_ffff;
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
         self.phy_tx = tx;
         self.phy_rx = rx;
@@ -751,6 +795,10 @@ impl Radio for Ch32v208Radio {
         self.isr.callback = cb;
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     unsafe fn tx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
@@ -882,6 +930,10 @@ impl Radio for Ch32v208Radio {
         rc
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     unsafe fn rx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
@@ -975,12 +1027,20 @@ impl Radio for Ch32v208Radio {
 
 /// Primitives the shared connection-event loop polls between arm and capture.
 impl LinkRadio for Ch32v208Radio {
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn clear_rx_status(&mut self) {
         // W1C: 0xf0 drops CRC_ERR, CLKCAP and both timer flags (bits 4/7), so
         // a stale latch cannot be read as this window's capture or verdict.
         unsafe { regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR) };
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn rx_state(&mut self) -> RxState {
         let status = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
         // Basic mode: bit 0 is the only RX completion. Bit 13 (window expiry)

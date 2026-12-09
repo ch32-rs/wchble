@@ -686,6 +686,10 @@ impl PeripheralConnection {
     /// must denote the on-air end, with backend interrupt latency removed.
     /// A later packet in the same event refreshes supervision, not the anchor.
     /// Returns false for an invalid length or a link that already expired.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn on_rx_anchor(&mut self, rx_done_us: u32, payload_len: u8) -> bool {
         self.received_packet(rx_done_us, payload_len, true)
     }
@@ -693,10 +697,18 @@ impl PeripheralConnection {
     /// A received packet with a matching access address but a CRC error still
     /// establishes the link and determines the first anchor (Core 5.4 Vol 6
     /// Part B §4.5.5); it does not refresh supervision.
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     pub fn on_rx_anchor_crc(&mut self, rx_done_us: u32, payload_len: u8) -> bool {
         self.received_packet(rx_done_us, payload_len, false)
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn received_packet(&mut self, rx_done_us: u32, payload_len: u8, crc_ok: bool) -> bool {
         if self.supervision_expired(rx_done_us)
             || (crc_ok && usize::from(payload_len) > usize::from(self.rx_max_payload))

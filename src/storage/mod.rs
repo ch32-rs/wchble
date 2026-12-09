@@ -406,9 +406,20 @@ impl<R: FlashRegion> DualCopyStore<R> {
             payload_crc: crc32(payload),
         };
         let raw = header.encode();
-        self.region.program(offset, &raw)?;
-        if !payload.is_empty() {
-            self.region.program(offset + HEADER_LEN as u32, payload)?;
+        // One program call per record: a page-programmed backend (CH32V208)
+        // writes the whole page once instead of re-programming it in place.
+        const PAGE_IMAGE: usize = 512;
+        if HEADER_LEN + payload.len() <= PAGE_IMAGE {
+            let mut image = [0xFFu8; PAGE_IMAGE];
+            image[..HEADER_LEN].copy_from_slice(&raw);
+            image[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+            self.region
+                .program(offset, &image[..HEADER_LEN + payload.len()])?;
+        } else {
+            self.region.program(offset, &raw)?;
+            if !payload.is_empty() {
+                self.region.program(offset + HEADER_LEN as u32, payload)?;
+            }
         }
         let mut check = [0u8; HEADER_LEN];
         self.region.read(offset, &mut check)?;
@@ -687,9 +698,10 @@ mod tests {
             for (slot, byte) in self.data[start..end].iter_mut().zip(data) {
                 *slot &= *byte;
             }
-            // Model a cell that programs but reads back wrong. Only payload
-            // writes consume the flag, so the header stays valid.
-            if self.corrupt_next_payload && start % PAGE >= HEADER_LEN && !data.is_empty() {
+            // Model a payload cell that programs but reads back wrong. The
+            // combined header+payload write is longer than the header, so the
+            // header itself stays valid.
+            if self.corrupt_next_payload && data.len() > HEADER_LEN {
                 self.data[end - 1] ^= 0x01;
                 self.corrupt_next_payload = false;
             }

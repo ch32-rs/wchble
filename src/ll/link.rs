@@ -16,8 +16,8 @@ use crate::hci::runner::LtkReply;
 use crate::ll::acl::{LinkSequence, RxStatus};
 use crate::ll::conn::{ChannelSelectionAlgorithm, ConnError, ConnectParams, PeripheralConnection};
 use crate::ll::ctrl::{
-    termination_reason, ControlAction, ControlPdu, ControlState, EncReq, LocalVersion,
-    FEATURE_LE_ENCRYPTION,
+    termination_reason, ConnParamParams, ControlAction, ControlPdu, ControlState, EncReq,
+    LocalVersion, FEATURE_LE_ENCRYPTION,
 };
 use crate::ll::dle::LL_LEGACY_PAYLOAD;
 use crate::ll::enc::{
@@ -206,7 +206,10 @@ pub trait LinkHost {
         None
     }
     fn encryption_change(&mut self, handle: u16, status: u8, enabled: u8);
-    fn connection_updated(&mut self, interval: u16, latency: u16, timeout: u16) -> bool;
+    /// LE Connection Update Complete for `status` with the parameters now in
+    /// use. Returns false when the bridge is full; the engine retries.
+    fn connection_updated(&mut self, status: u8, interval: u16, latency: u16, timeout: u16)
+        -> bool;
     fn data_length_change(
         &mut self,
         tx_octets: u16,
@@ -394,6 +397,9 @@ struct DeferredRx {
     payload: [u8; MAX_ENCRYPTED],
     len: u8,
     end: u32,
+    /// The event's TX carried the NESN that acknowledges this PDU. A late or
+    /// retransmitted TX only repeats an older NESN, so the peer resends.
+    acked: bool,
 }
 
 /// Control PDUs that carry no Instant and may be answered one event later.
@@ -510,7 +516,9 @@ pub struct Session<E: AesEngine> {
     terminate_after_control: Option<u8>,
     terminate_requested: Option<u8>,
     update_instant: Option<u16>,
-    update_report: Option<(u16, u16, u16)>,
+    /// Status plus the live interval/latency/timeout for the Host's LE
+    /// Connection Update Complete, held until the bridge accepts it.
+    update_report: Option<(u8, u16, u16, u16)>,
     began: u32,
     start: PeripheralStart,
     enc: Option<Encryption<E>>,
@@ -640,6 +648,7 @@ impl<E: AesEngine> Session<E> {
         if self.update_instant == Some(self.conn.event_counter()) {
             self.update_instant = None;
             self.update_report = Some((
+                0,
                 self.conn.params.interval,
                 self.conn.params.latency,
                 self.conn.params.timeout,
@@ -1292,6 +1301,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         payload: copy,
                         len: payload.len() as u8,
                         end: packet.end,
+                        acked: false,
                     });
                 } else if llid == 3 {
                     host.stat_inc(STAT_CONTROL_RX);
@@ -1519,6 +1529,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         };
         if sent {
             note_tx_pdu(s, frame_len - 2);
+        }
+        // Only a fresh PDU carries the NESN that ACKs the deferred one; a
+        // retransmission repeats the older NESN and leaves it unacknowledged.
+        if let Some(rx) = s.deferred_rx.as_mut() {
+            rx.acked = sent && !retry;
         }
         host.stat_put(STAT_SEQUENCE_US, sequence_us);
         host.stat_put(STAT_HANDLED_US, handled_us);
@@ -1865,6 +1880,81 @@ pub fn service_phy<E: AesEngine, H: LinkHost<Aes = E>>(
     None
 }
 
+/// Start a Host-requested parameter change on the Peripheral.
+///
+/// Only the Central sends `LL_CONNECTION_UPDATE_IND`; the Peripheral runs the
+/// Connection Parameters Request procedure instead (Core 5.4 Vol 6 Part B
+/// 5.1.1 and 5.1.7) and reports the Host completion when the Central's update
+/// applies. A failure completes with its HCI status through `update_report`.
+pub fn service_update<E: AesEngine, H: LinkHost<Aes = E>>(
+    host: &mut H,
+    s: &mut Session<E>,
+    now: u32,
+) -> Option<u8> {
+    if s.control.conn_param_expired(now) {
+        s.control.fail_conn_param(0x1f);
+    }
+    publish_conn_param_status(s);
+    if !s.conn.established() {
+        return None;
+    }
+    // Queue the request once the Central's features are known.
+    if s.pending_control.is_none() && s.encryption_idle() {
+        if let Some(pdu) = s.control.conn_param_request_pdu(s.conn.event_counter()) {
+            s.pending_control = Some(pdu);
+        }
+        publish_conn_param_status(s);
+    }
+    if s.pending_control.is_some()
+        || !s.encryption_idle()
+        || s.update_instant.is_some()
+        || s.update_report.is_some()
+    {
+        return None;
+    }
+    if s.control.conn_param_busy() {
+        // A procedure runs; the extra command cannot start another.
+        if host.take_connection_update().is_some() {
+            let p = s.conn.params;
+            s.update_report = Some((0x0c, p.interval, p.latency, p.timeout));
+        }
+        return None;
+    }
+    let Some((min, max, latency, timeout)) = host.take_connection_update() else {
+        return None;
+    };
+    let params = ConnParamParams {
+        interval_min: min,
+        interval_max: max,
+        latency,
+        timeout,
+    };
+    match s.control.start_conn_param_request(params, now) {
+        Ok(()) => {
+            if let Some(pdu) = s.control.conn_param_request_pdu(s.conn.event_counter()) {
+                s.pending_control = Some(pdu);
+            }
+            publish_conn_param_status(s);
+        }
+        Err(status) => {
+            let p = s.conn.params;
+            s.update_report = Some((status, p.interval, p.latency, p.timeout));
+        }
+    }
+    None
+}
+
+/// Move a failed procedure's status into the Host completion slot. A Central
+/// update already in flight owns that completion instead.
+fn publish_conn_param_status<E: AesEngine>(s: &mut Session<E>) {
+    if let Some(status) = s.control.take_conn_param_status() {
+        if s.update_instant.is_none() && s.update_report.is_none() {
+            let p = s.conn.params;
+            s.update_report = Some((status, p.interval, p.latency, p.timeout));
+        }
+    }
+}
+
 /// Report a PHY completion that is not tied to an Instant (collision).
 fn service_phy_report<E: AesEngine, H: LinkHost<Aes = E>>(host: &mut H, s: &mut Session<E>) {
     if let Some(status) = s.control.take_phy_status() {
@@ -1877,7 +1967,13 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     s: &mut Session<E>,
 ) -> Option<u8> {
-    if !s.enc_active || s.pending_enc_control.is_some() || s.pending_enc_acl.is_some() {
+    // The peer's terminate is waiting for an ACK event: only the empty
+    // continuation may go out, matching the plaintext rule.
+    if !s.enc_active
+        || s.remote_terminate.is_some()
+        || s.pending_enc_control.is_some()
+        || s.pending_enc_acl.is_some()
+    {
         return None;
     }
     let enc = s.enc.as_mut()?;
@@ -2054,7 +2150,17 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             s.pending_control = Some(pdu);
                         }
                         ControlAction::Terminate(reason) => {
-                            s.request_terminate(host, reason, rx.end)
+                            // Mirror the plaintext path. The peer stops after
+                            // seeing its terminate acknowledged, so close now
+                            // if this event's TX carried the ACK. A late or
+                            // retransmitted TX makes the peer resend the
+                            // terminate; close on that event instead.
+                            s.pending_acl_reply = None;
+                            if rx.acked {
+                                host.stat_inc(STAT_TERMINATED_ACK);
+                                return Some(reason);
+                            }
+                            s.remote_terminate = Some(reason);
                         }
                         ControlAction::None => {
                             if plain[0] == 0 && len == 12 {
@@ -2147,6 +2253,9 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     if reason.is_none() {
         reason = service_phy(host, s);
+    }
+    if reason.is_none() {
+        reason = service_update(host, s, now);
     }
     if reason.is_none() {
         reason = prefetch_encrypted(host, s);
@@ -2260,8 +2369,8 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
         serviced = true;
         reason = service_pending(host, s, clock.now_us());
     }
-    if let Some((interval, latency, timeout)) = s.update_report {
-        if host.connection_updated(interval, latency, timeout) {
+    if let Some((status, interval, latency, timeout)) = s.update_report {
+        if host.connection_updated(status, interval, latency, timeout) {
             s.update_report = None;
         }
     }

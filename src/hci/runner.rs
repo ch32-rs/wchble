@@ -2091,8 +2091,10 @@ impl SoftRunner {
         HCI_SUCCESS
     }
 
-    /// Validate `LE Connection Update` and let the Central engine run it.
-    /// Only the Central starts the procedure; a Peripheral uses L2CAP.
+    /// Validate `LE Connection Update` and queue it for the link engine.
+    /// Trouble's L2CAP accept path issues this command from the Peripheral too;
+    /// the link engine then runs the Peripheral's Connection Parameters Request
+    /// procedure, since only the Central may send `LL_CONNECTION_UPDATE_IND`.
     fn connection_update_command(&mut self, params: &[u8]) -> u8 {
         if params.len() != 14 {
             return HCI_INVALID_PARAMETERS;
@@ -2106,9 +2108,6 @@ impl SoftRunner {
         let Some(key) = self.live_key(handle) else {
             return HCI_UNKNOWN_CONNECTION;
         };
-        if self.bridge_slot(key.slot).role() != Some(crate::ll::Role::Central) {
-            return HCI_COMMAND_DISALLOWED;
-        }
         if !(0x0006..=0x0c80).contains(&min)
             || max < min
             || max > 0x0c80
@@ -4097,7 +4096,7 @@ mod tests {
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
         open(&mut runner);
-        runner.bridge.connection_updated(30, 1, 300).unwrap();
+        runner.bridge.connection_updated(0, 30, 1, 300).unwrap();
         assert!(runner.pump_once());
         assert_eq!(
             transport::try_receive_controller_packet()
@@ -4108,14 +4107,14 @@ mod tests {
         inject_cmd(0x2001, &[0; 8]);
         assert!(runner.pump_once());
         expect_command_complete(0x2001, 0, &[]);
-        runner.bridge.connection_updated(32, 0, 300).unwrap();
+        runner.bridge.connection_updated(0, 32, 0, 300).unwrap();
         assert!(!runner.pump_once());
         runner.bridge.set_masks(u64::MAX, 0x1f);
         for _ in 0..15 {
-            runner.bridge.connection_updated(32, 0, 300).unwrap();
+            runner.bridge.connection_updated(0, 32, 0, 300).unwrap();
         }
         assert_eq!(
-            runner.bridge.connection_updated(32, 0, 300),
+            runner.bridge.connection_updated(0, 32, 0, 300),
             Err(BridgeError::Full)
         );
         runner.bridge.disconnected(0x08); // Reserved slot, even with fifteen updates.
@@ -4939,7 +4938,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_update_is_validated_and_queued_for_the_central() {
+    fn connection_update_is_validated_and_queued_for_the_link_owner() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
@@ -5016,13 +5015,19 @@ mod tests {
         });
         assert!(runner.bridge.take_connection_update().is_none());
 
+        // Trouble's L2CAP accept path issues this from the Peripheral too; the
+        // Peripheral engine turns it into LL_CONNECTION_UPDATE_IND.
         let mut runner = SoftRunner::new();
         open(&mut runner);
         pollster::block_on(async {
             inject_cmd(0x2013, &params);
             runner.serve_one().await;
-            expect_command_status(0x2013, HCI_COMMAND_DISALLOWED);
+            expect_command_status(0x2013, HCI_SUCCESS);
         });
+        assert_eq!(
+            runner.bridge.take_connection_update(),
+            Some((0x0018, 0x0028, 0, 0x0190))
+        );
     }
 
     #[test]
@@ -5178,7 +5183,7 @@ mod tests {
         let mut runner = SoftRunner::new();
         open(&mut runner);
         // Fill the event queue down to the lifecycle reserve.
-        while runner.bridge.connection_updated(30, 1, 300).is_ok() {}
+        while runner.bridge.connection_updated(0, 30, 1, 300).is_ok() {}
         // Only the reserved disconnect slot is left; security events must not
         // take it.
         assert_eq!(
@@ -5426,12 +5431,12 @@ mod tests {
         connect_two(&mut runner);
         while runner
             .bridge_slot_mut(0)
-            .connection_updated(30, 1, 300)
+            .connection_updated(0, 30, 1, 300)
             .is_ok()
         {}
         runner
             .bridge_slot_mut(1)
-            .connection_updated(30, 1, 300)
+            .connection_updated(0, 30, 1, 300)
             .unwrap();
 
         let mut handles = [0u16; 4];
@@ -5760,7 +5765,7 @@ mod tests {
         connect_two(&mut runner);
         // Keep slot 0's output queue non-empty for the whole window.
         for _ in 0..8 {
-            let _ = runner.bridge_slot_mut(0).connection_updated(24, 0, 200);
+            let _ = runner.bridge_slot_mut(0).connection_updated(0, 24, 0, 200);
         }
         inject_cmd(0x1009, &[]);
 
@@ -5873,7 +5878,7 @@ mod tests {
         open(&mut runner);
         runner.bridge.set_masks(u64::MAX, 0x1f);
         let mut queued = 0;
-        while runner.bridge.connection_updated(32, 0, 300).is_ok() {
+        while runner.bridge.connection_updated(0, 32, 0, 300).is_ok() {
             queued += 1;
             assert!(queued < 16);
         }

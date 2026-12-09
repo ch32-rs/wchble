@@ -1014,7 +1014,13 @@ impl LinkHost for P4Host<'_> {
     fn disable_adv(&mut self) {}
     fn connection_closed(&mut self, _reason: u8) {}
     fn encryption_change(&mut self, _handle: u16, _status: u8, _enabled: u8) {}
-    fn connection_updated(&mut self, _interval: u16, _latency: u16, _timeout: u16) -> bool {
+    fn connection_updated(
+        &mut self,
+        _status: u8,
+        _interval: u16,
+        _latency: u16,
+        _timeout: u16,
+    ) -> bool {
         true
     }
     fn data_length_change(&mut self, _a: u16, _b: u16, _c: u16, _d: u16) -> bool {

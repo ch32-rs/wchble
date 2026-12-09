@@ -283,7 +283,9 @@ struct RecHost {
     phy_events: Vec<(u8, u8, u8)>,
     enable_request: Option<crate::hci::runner::EnableEncryption>,
     update_request: Option<(u16, u16, u16, u16)>,
-    updates: Vec<(u16, u16, u16)>,
+    updates: Vec<(u8, u16, u16, u16)>,
+    /// Refuse this many `connection_updated` calls before accepting one.
+    update_refusals: u32,
     ltk_reply: Option<crate::hci::runner::LtkReply>,
     enc_changes: Vec<(u16, u8, u8)>,
     ltk_requests: Vec<([u8; 8], u16)>,
@@ -335,6 +337,7 @@ impl RecHost {
             enable_request: None,
             update_request: None,
             updates: Vec::new(),
+            update_refusals: 0,
             ltk_reply: None,
             enc_changes: Vec::new(),
             ltk_requests: Vec::new(),
@@ -495,8 +498,18 @@ impl LinkHost for RecHost {
     fn local_handle(&self) -> Option<u16> {
         Some(1)
     }
-    fn connection_updated(&mut self, interval: u16, latency: u16, timeout: u16) -> bool {
-        self.updates.push((interval, latency, timeout));
+    fn connection_updated(
+        &mut self,
+        status: u8,
+        interval: u16,
+        latency: u16,
+        timeout: u16,
+    ) -> bool {
+        if self.update_refusals > 0 {
+            self.update_refusals -= 1;
+            return false;
+        }
+        self.updates.push((status, interval, latency, timeout));
         true
     }
     fn data_length_change(&mut self, _a: u16, _b: u16, _c: u16, _d: u16) -> bool {
@@ -1828,6 +1841,129 @@ fn a_crc_error_retransmission_closes_a_pending_terminate() {
 }
 
 #[test]
+fn an_encrypted_remote_terminate_closes_once_its_ack_is_sent() {
+    const LTK: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    const SKDS: [u8; 8] = [0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+    const IVS: [u8; 4] = [0x55, 0x66, 0x77, 0x88];
+
+    let mut h = Harness::new();
+    let session = SessionKey::from_parts(&LTK, &[0x12; 8], &SKDS, &[0x34; 4], &IVS);
+    let mut local = Encryption::new(
+        session.clone(),
+        EncRole::Peripheral,
+        Aes128::new(session.key()),
+    );
+    local.enable_tx();
+    local.enable_rx();
+    h.session.enc = Some(local);
+    h.session.enc_active = true;
+    h.session.rx_encrypted = true;
+
+    // The Central's encrypted LL_TERMINATE_IND is parsed after the event; its
+    // ACK left with this event's empty response.
+    let mut peer = Encryption::new(
+        session.clone(),
+        EncRole::Central,
+        Aes128::new(session.key()),
+    );
+    peer.enable_tx();
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let len = peer.encrypt(0x03, &[0x02, 0x13], &mut wire).unwrap();
+    let mut frame = std::vec![peer_header(3, false, false), len as u8];
+    frame.extend_from_slice(&wire[..len]);
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    let mut control = Control::Continue;
+    for _ in 0..10 {
+        control = h.step(FINISH);
+        if control != Control::Continue {
+            break;
+        }
+    }
+    // No further Central PDU is required: the peer stops after the ACK.
+    assert_eq!(control, Control::Closed(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+    assert_eq!(h.radio.sent.len(), 1, "empty PDU carried the ACK");
+    assert_eq!(h.radio.sent[0][0] & 3, 1);
+}
+
+#[test]
+fn an_encrypted_remote_terminate_waits_for_a_late_ack() {
+    const LTK: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    const SKDS: [u8; 8] = [0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+    const IVS: [u8; 4] = [0x55, 0x66, 0x77, 0x88];
+
+    let mut h = Harness::new();
+    let session = SessionKey::from_parts(&LTK, &[0x12; 8], &SKDS, &[0x34; 4], &IVS);
+    let mut local = Encryption::new(
+        session.clone(),
+        EncRole::Peripheral,
+        Aes128::new(session.key()),
+    );
+    local.enable_tx();
+    local.enable_rx();
+    h.session.enc = Some(local);
+    h.session.enc_active = true;
+    h.session.rx_encrypted = true;
+
+    let mut peer = Encryption::new(
+        session.clone(),
+        EncRole::Central,
+        Aes128::new(session.key()),
+    );
+    peer.enable_tx();
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let len = peer.encrypt(0x03, &[0x02, 0x13], &mut wire).unwrap();
+    let mut frame = std::vec![peer_header(3, false, false), len as u8];
+    frame.extend_from_slice(&wire[..len]);
+    // The acknowledge cannot go on air in this event.
+    h.radio.late = true;
+    h.radio.push(FakeRadio::frame(frame.clone()));
+    h.radio.push(FakeRadio::missed());
+    let mut control = Control::Continue;
+    for _ in 0..10 {
+        control = h.step(FINISH);
+        if h.host.stats[STAT_RX_PDUS] > 0 {
+            break;
+        }
+    }
+    assert_eq!(control, Control::Continue);
+    assert_eq!(h.session.remote_terminate, Some(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
+
+    // Queued traffic must wait: only the ACK continuation may go out. The
+    // empty ACK staged by the terminate event is consumed first, so this is
+    // the state where a fresh prefetch would otherwise take the ACL.
+    h.session.pending_enc_control = None;
+    h.host
+        .acl_tx
+        .push_back(queued_data_acl(crate::hci::connection::test_tag(0, 1, 7)));
+    assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
+    assert!(h.session.pending_enc_acl.is_none());
+    assert!(h.session.pending_host.is_none());
+    assert_eq!(h.host.acl_tx.len(), 1, "the ACL was not taken");
+
+    // The Central resends its terminate; this response carries the ACK.
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..10 {
+        control = h.step(FINISH);
+        if control != Control::Continue {
+            break;
+        }
+    }
+    assert_eq!(control, Control::Closed(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[test]
 fn establishment_limit_closes_at_the_configured_event_and_counts_once() {
     let mut h = Harness::new();
     h.host.establishment_limit = Some(6);
@@ -2742,8 +2878,36 @@ fn central_schedules_the_host_connection_update() {
         h.complete();
         assert_eq!(h.exchange(1, &[]), Control::Continue);
     }
-    assert_eq!(h.host.updates, std::vec![(0x0018, 0, 0x0190)]);
+    assert_eq!(h.host.updates, std::vec![(0, 0x0018, 0, 0x0190)]);
     assert_eq!(h.link.conn.params.interval, 0x0018);
+}
+
+#[test]
+fn central_retries_a_refused_update_completion() {
+    let mut h = CentralHarness::new_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+
+    // The HCI layer accepted these parameters but the link rejects the timing
+    // (100 ms supervision cannot cover 4 * 30 ms). Both the failure report and
+    // its retry are refused, so the completion must be retained.
+    let current = (
+        0x1f,
+        h.link.conn.params.interval,
+        h.link.conn.params.latency,
+        h.link.conn.params.timeout,
+    );
+    h.host.update_request = Some((0x0018, 0x0018, 4, 0x000a));
+    h.host.update_refusals = 2;
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.host.updates.is_empty());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert_eq!(h.host.updates, std::vec![current]);
 }
 
 /// Run the scripted start procedure to `Encryption Change` and hand back the
@@ -2932,6 +3096,39 @@ fn central_answers_a_peer_terminate_with_an_empty_pdu_and_closes() {
 }
 
 #[test]
+fn central_encrypted_terminate_closes_on_the_next_ack() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let mut peer = establish_encryption(&mut h);
+    // Acknowledge the empty PDU left outstanding by the start procedure.
+    h.complete();
+    assert!(exchange_plain(&mut h, &mut peer).is_empty());
+
+    // The Peripheral's encrypted LL_TERMINATE_IND arrives after this event's
+    // TX, so the deferred path cannot ACK it in the same event.
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let len = peer.encrypt(0x03, &[0x02, 0x13], &mut wire).unwrap();
+    let mut frame = std::vec![peer_header(3, !h.tx_sn, h.peer_sn), len as u8];
+    frame.extend_from_slice(&wire[..len]);
+    h.complete();
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(frame.clone()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(), Control::Continue);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+
+    // The Peripheral resends until it sees the ACK; this event's fresh TX
+    // carries it, and the link closes with the peer's reason instead of the
+    // Central's own terminate handshake.
+    h.complete();
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(), Control::Closed(0x13));
+    assert_eq!(h.host.closes, std::vec![0x13]);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[test]
 fn central_without_the_encryption_bit_answers_ll_enc_req_with_unknown_rsp() {
     let mut h = CentralHarness::new_at(0);
     h.advance_to(h.prepare());
@@ -3100,5 +3297,125 @@ fn set_phy_prefs_seeds_the_link_preferences() {
     assert_eq!(
         (h.session.control.phy_pref_tx, h.session.control.phy_pref_rx),
         (3, 1)
+    );
+}
+
+#[test]
+fn host_update_starts_the_connection_parameters_request() {
+    let features = crate::ll::ctrl::feature_bits(&[
+        crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ,
+        crate::ll::ctrl::FEATURE_LE_CSA2,
+    ]);
+    let mut h = Harness::new_with_features(features);
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    h.session.control.peer_features = Some(features);
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+
+    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
+    // Only the Central may send LL_CONNECTION_UPDATE_IND.
+    assert!(h.session.update_instant.is_none());
+    let pdu = h
+        .session
+        .pending_control
+        .take()
+        .expect("parameter request queued");
+    let bytes = pdu.as_bytes();
+    assert_eq!(bytes.len(), 24);
+    assert_eq!(bytes[0], 0x0f, "LL_CONNECTION_PARAM_REQ");
+    assert_eq!(u16::from_le_bytes([bytes[1], bytes[2]]), 0x0018);
+    assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 0x0028);
+    assert_eq!(u16::from_le_bytes([bytes[5], bytes[6]]), 0);
+    assert_eq!(u16::from_le_bytes([bytes[7], bytes[8]]), 0x0190);
+    assert_eq!(bytes[9], 0, "no preferred periodicity");
+    // Unused anchor offsets stay 0xFFFF.
+    assert!(bytes[12..24].chunks_exact(2).all(|o| o == [0xff, 0xff]));
+}
+
+#[test]
+fn host_update_without_the_peer_feature_completes_unsupported() {
+    let features =
+        crate::ll::ctrl::feature_bits(&[crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ]);
+    let mut h = Harness::new_with_features(features);
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    // The Central's feature set lacks the procedure.
+    h.session.control.peer_features = Some([0; 8]);
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+
+    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
+    assert!(h.session.pending_control.is_none());
+    assert!(h.session.update_instant.is_none());
+    let p = h.session.conn.params;
+    assert_eq!(
+        h.session.update_report,
+        Some((0x1a, p.interval, p.latency, p.timeout))
+    );
+}
+
+#[test]
+fn a_rejected_parameters_request_completes_with_the_ll_reason() {
+    let features =
+        crate::ll::ctrl::feature_bits(&[crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ]);
+    let mut h = Harness::new_with_features(features);
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    h.session.control.peer_features = Some(features);
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
+    let _ = h.session.pending_control.take();
+
+    // The Central rejects LL_CONNECTION_PARAM_REQ with 0x3B.
+    let action = h
+        .session
+        .control
+        .on_pdu(&mut h.session.conn, &[0x11, 0x0f, 0x3b], LOCAL_VERSION)
+        .unwrap();
+    assert_eq!(action, ControlAction::None);
+    assert_eq!(service_update(&mut h.host, &mut h.session, 2_000), None);
+    let p = h.session.conn.params;
+    assert_eq!(
+        h.session.update_report,
+        Some((0x3b, p.interval, p.latency, p.timeout))
+    );
+}
+
+#[test]
+fn a_silent_central_times_out_the_parameters_request() {
+    let features =
+        crate::ll::ctrl::feature_bits(&[crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ]);
+    let mut h = Harness::new_with_features(features);
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    h.session.control.peer_features = Some(features);
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
+    let _ = h.session.pending_control.take();
+
+    assert_eq!(
+        service_update(&mut h.host, &mut h.session, 30_001_000),
+        None
+    );
+    let p = h.session.conn.params;
+    assert_eq!(
+        h.session.update_report,
+        Some((0x1f, p.interval, p.latency, p.timeout))
+    );
+    assert!(!h.session.control.conn_param_busy());
+}
+
+#[test]
+fn a_second_host_update_during_the_procedure_is_disallowed() {
+    let features =
+        crate::ll::ctrl::feature_bits(&[crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ]);
+    let mut h = Harness::new_with_features(features);
+    h.session.conn.on_rx_anchor(CONNECT_END + 200, 2);
+    h.session.control.peer_features = Some(features);
+    h.host.update_request = Some((0x0018, 0x0028, 0, 0x0190));
+    assert_eq!(service_update(&mut h.host, &mut h.session, 1_000), None);
+    let _ = h.session.pending_control.take();
+
+    h.host.update_request = Some((0x0024, 0x0024, 0, 0x0190));
+    assert_eq!(service_update(&mut h.host, &mut h.session, 2_000), None);
+    let p = h.session.conn.params;
+    assert_eq!(
+        h.session.update_report,
+        Some((0x0c, p.interval, p.latency, p.timeout))
     );
 }
