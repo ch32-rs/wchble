@@ -435,8 +435,8 @@ peripheral connection run below, and a minimal NUS GATT server in
   a 0x00 at event 203 carrying the requested values. The earlier
   HCI-injected image (`113f3095…`) recorded the 0x0F and no reply in its
   capture.
-  Android's feature bit 1 is clear, so it sends nothing and completes
-  `0x1A`. Entropy over six boots (`c3fa3c30…`): ADC min-entropy
+  Android's feature bit 1 is clear, so the controller sends no 0x0F and
+  completes the request with `0x1A`. Entropy over six boots (`c3fa3c30…`): ADC min-entropy
   1.0-1.25 bits per sample (5-7 distinct values, range 11-14), tick-delta
   min-entropy 1.5-1.7 bits; the health gate passes; still health-gated noise,
   not a quantified source. No stop failure was observed across all runs. Two
