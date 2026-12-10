@@ -523,13 +523,16 @@ features by product demand. Details and evidence stay in the sections below;
 this is the entry point. Items marked “code landed” still need gate evidence.
 
 1. **Must fix — accepted behavior is incomplete or wrong.**
-   - Issue #9 B6 residue: under policy 0, Filter_Duplicates and directed-ADV
-     target filtering are still accepted but not applied. Initiator **policy 1
-     already uses the accept list and ignores Peer_Address (PR #35)**; scan
-     policies 1–3 and initiator policies 2–3 still return `0x12`. Remaining
-     acceptance: Filter_Duplicates on hardware and directed ADV observed with
-     event type `0x01`. (**Issue #9** A2/B1 were fixed in PR #10 — not Phase 1
-     A2/B1.)
+   - Issue #9 B6 residue: scan policy 0 now applies Filter_Duplicates by
+     device address and ignores directed advertising not addressed to this
+     scanner; scan policy 1 applies the Filter Accept List, and the list is
+     locked while scanning. **Initiator policy 1 already uses the accept list
+     and ignores Peer_Address (PR #35)**; scan policies 2–3 and initiator
+     policies 2–3 still return `0x12`. Filter_Duplicates and policy-1
+     accept-list filtering were observed on CH585 hardware on 2026-12-10
+     (`local-docs/results/ch585-scan-filter-20261210/`); a directed ADV with
+     event type `0x01` is still unobserved, so this row stays open.
+     (**Issue #9** A2/B1 were fixed in PR #10 — not Phase 1 A2/B1.)
    - X3.3 / Phase 1 A2 acceptance gap: the controller-level ACL credit ledger
      landed in PR #35 and is covered offline; end-to-end hardware streaming
      (≥10k fragments both ways across two handles) is still missing. Outbound
@@ -618,14 +621,22 @@ engineering-grade real-device bring-up, not a certification claim.
 
 - **A1 — HCI policy matrix.** Every scan/initiator policy value is either
   applied exactly as specified or rejected with `0x12`; no value is accepted
-  silently. Required rows: scan policy 0 with Filter_Duplicates (an exact
-  duplicate address+payload is suppressed, a changed payload or a second
-  device is still reported, and the cache resets when scanning is disabled);
-  initiator policy 1 connects to a device from the accept list and ignores
-  Peer_Address; scan policies 1–3 and initiator policies 2–3 are rejected with
-  `0x12`. Directed advertising under policy 0 is delivered with event type
-  `0x01`; target filtering exists only in the rejected policies. PASS = 100%
-  of matrix rows, with the applied rows also observed on hardware.
+  silently. Required rows: scan policy 0 with Filter_Duplicates (a repeated
+  device address is suppressed even when its payload changed, a second device
+  is still reported, and the window resets only when scanning leaves the
+  Scanning state); scan policy 1 reports only devices in the Filter Accept
+  List, which is locked while active; initiator policy 1 connects to a device
+  from the accept list and ignores Peer_Address; scan policies 2–3 are rejected
+  with `0x12` because Extended Scanner Filter Policies is not advertised, and
+  initiator policies 2–3 are reserved values also rejected with `0x12`.
+  Directed advertising is delivered with event type `0x01` only when TargetA
+  matches this scanner, under every policy (§4.3.3).
+  PASS = 100% of matrix rows, with the applied rows also observed on hardware.
+  Status 2026-12-10: every row has host coverage; on CH585 hardware policy 1
+  with/without accept-list membership and Filter_Duplicates on/off were
+  observed (`local-docs/results/ch585-scan-filter-20261210/`), but directed
+  ADV, the policy-0 two-device/window-reset row and policy 2–3 rejection have
+  no board evidence yet, so A1 is not PASS.
 - **A2 — ACL credit conservation.** With a central and a peripheral link
   active concurrently, move at least 10,000 LL fragments both ways (Host ACL
   packets fragmented to the negotiated air length). For each handle, the sum
@@ -742,13 +753,30 @@ periodic/PAwR/ISO and the other optional features.
   Current-tree P3/C1/reconnect/fresh-pair rounds pass, but none exercised a
   connection-update instant across the old deadline; air fixed-point evidence
   for the instant boundary is still pending.
-- [ ] **B6 — scan/filter policy application.** Under policy 0, Filter_Duplicates
-  and directed-ADV target filtering are still accepted but not applied.
+- [ ] **B6 — scan/filter policy application.** Policy 0 now applies
+  Filter_Duplicates by device address (§4.4.3.5: a changed payload from the
+  same address is still a duplicate) and ignores directed advertising not
+  addressed to this scanner (§4.3.3). Policy 1 applies the Filter Accept List
+  and locks the list while scanning; scan policies 2–3 return `0x12` because
+  Extended Scanner Filter Policies (feature bit 7) is not advertised.
   Initiator policy 1 already matches the accept list and ignores Peer_Address
-  (PR #35; Phase 1 A1 policy-1 hardware row). Scan policies 1–3 and initiator
-  policies 2–3 return `0x12` (S4b). Remaining: Filter_Duplicates observed on
-  hardware and directed ADV delivered with event type `0x01`. Tests:
-  `scan_filter_policies_are_rejected`,
+  (PR #35; Phase 1 A1 policy-1 hardware row); initiator policies 2–3 still
+  return `0x12` (S4b).
+
+  Hardware evidence (2026-12-10, CH585 `ch585-central` scan-a1 images with a
+  CH573 `ch573-adv` source, `local-docs/results/ch585-scan-filter-20261210/`):
+  policy 1 with the CH573 address in the Filter Accept List delivered 372
+  reports with Filter_Duplicates off and 1 report with it on (1417 pushes
+  filtered); the same policy with an accept list without that address
+  delivered 0 reports (1282 pushes filtered). Filters ran in the controller
+  report path; `HOST_STATS[3]/[4]` and `STATS[58]/[60]` read back as expected.
+  Remaining: directed ADV delivered with event type `0x01` was not observed
+  because no peer in the bench can emit ADV_DIRECT_IND. Tests:
+  `filter_duplicates_suppresses_by_device_address`,
+  `scan_filter_policy_one_uses_the_accept_list`,
+  `directed_adv_is_reported_only_when_targeted`,
+  `directed_adv_rpa_target_needs_local_resolution`,
+  `scan_filter_policies_zero_and_one_are_accepted`,
   `create_connection_rejects_invalid_parameters`,
   `initiator_policy_one_uses_the_accept_list`.
 - [x] **B7 — HCI state restrictions.** Set Random Address now returns Command

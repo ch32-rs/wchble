@@ -16,8 +16,17 @@ bogus-peer = []
 # Bring-up diagnostic: at boot, transmit a small ADV_IND and the 36-byte
 # CONNECT_IND repeatedly so a sniffer can prove what reaches the air.
 tx-probe = []
+# A1 diagnostic: scan one fixed CH573 advertiser through the Filter Accept
+# List for 10 s, then park. `scan-dedup` enables Filter_Duplicates;
+# `scan-a1-reject` lists only an absent address.
+scan-a1 = []
+scan-dedup = []
+scan-a1-reject = []
+# Control row: empty accept list (policy 0), same advertiser.
+scan-a1-open = []
 
 [dependencies]
+bt-hci = { version = "0.11", features = ["uuid"] }
 ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch585", "rt", "memory-x"], default-features = false }
 wchble = { path = "../..", features = ["ch585", "controller"] }
 qingke-rt = { version = "0.8.4", features = ["highcode"] }

@@ -13,7 +13,12 @@ use embassy_futures::yield_now;
 use embassy_time::Duration;
 use trouble_host::advertise::AdStructure;
 use trouble_host::prelude::*;
+#[cfg(feature = "scan-a1")]
+use bt_hci::param::FilterDuplicates;
 
+#[cfg(feature = "scan-a1")]
+pub const TARGET_NAME: &[u8] = b"wch573";
+#[cfg(not(feature = "scan-a1"))]
 pub const TARGET_NAME: &[u8] = b"wch585-c1";
 pub const SERVICE_UUID: Uuid =
     Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
@@ -209,6 +214,11 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
         let _ = runner.run_with_handler(&scan).await;
         fatal(stats, 1).await;
     };
+    #[cfg(feature = "scan-a1")]
+    let app_task = async {
+        scan_a1(&mut central, stats).await;
+    };
+    #[cfg(not(feature = "scan-a1"))]
     let app_task = async {
         for _ in 0..CYCLES {
             #[cfg(not(feature = "bogus-peer"))]
@@ -294,6 +304,48 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
         match pending::<Infallible>().await {}
     };
     let _ = join(runner_task, app_task).await;
+    match pending::<Infallible>().await {}
+}
+
+/// A1 scan-filter run: scan one fixed CH573 advertiser for 10 s, then park.
+#[cfg(feature = "scan-a1")]
+async fn scan_a1(
+    central: &mut Central<'_, wchble::hci::SoftController, DefaultPacketPool>,
+    stats: &HostStats,
+) {
+    // CH573 broadcaster: raw AdvA bytes as ch573-adv writes them (random).
+    #[cfg(feature = "scan-a1-open")]
+    let accept: &[Address] = &[];
+    #[cfg(all(not(feature = "scan-a1-open"), not(feature = "scan-a1-reject")))]
+    let accept: &[Address] = &[
+        Address::random([0xc1, 0xff, 0xee, 0x00, 0x00, 0x73]),
+        Address::random([0xaa; 6]),
+    ];
+    #[cfg(all(not(feature = "scan-a1-open"), feature = "scan-a1-reject"))]
+    let accept: &[Address] = &[Address::random([0xaa; 6])];
+    let mut scanner = Scanner::new(central);
+    let scan_config = ScanConfig {
+        active: false,
+        filter_accept_list: &accept,
+        filter_duplicates: if cfg!(feature = "scan-dedup") {
+            FilterDuplicates::Enabled
+        } else {
+            FilterDuplicates::Disabled
+        },
+        phys: PhySet::M1,
+        interval: Duration::from_millis(30),
+        window: Duration::from_millis(15),
+        timeout: Duration::from_secs(0),
+        ..Default::default()
+    };
+    stats.phase(PHASE_SCANNING);
+    let session = match scanner.scan(&scan_config).await {
+        Ok(session) => session,
+        Err(_) => fatal(stats, 2).await,
+    };
+    embassy_time::Timer::after(Duration::from_secs(10)).await;
+    session.stop().await;
+    stats.phase(PHASE_DONE);
     match pending::<Infallible>().await {}
 }
 

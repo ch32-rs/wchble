@@ -70,6 +70,14 @@ All builds share `target/riscv32imc-unknown-none-elf/release/ch585-central`.
 The `bogus-peer` image has a different `BOGUS_PEER` symbol value; copy it aside
 before rebuilding the default image and pass it with `--bogus-elf`.
 
+### A1 scan-filter diagnostic
+
+`--features scan-a1` replaces the connect loop with a 10 s scan for the CH573
+broadcaster (`wch573`, raw AdvA bytes `C1:FF:EE:00:00:73`), then parks. The non-empty accept
+list selects the basic filtered policy. `scan-dedup` enables Filter_Duplicates;
+`scan-a1-reject` lists only an absent address. Read `HOST_STATS[3]` (reports)
+and `HOST_STATS[4]` (name matches) after `RUN_SECONDS + 5`.
+
 ## Run
 
 ```sh

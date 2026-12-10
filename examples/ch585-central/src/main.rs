@@ -1463,6 +1463,19 @@ fn main() -> ! {
         soft.connection_closed(0x08);
     }
     host_snapshot(&app_stats);
+    let scan = soft.scan_state();
+    put(
+        58,
+        u32::from(scan.enabled)
+            | (u32::from(scan.filter_policy) << 8)
+            | (u32::from(scan.filter_duplicates) << 16),
+    );
+    let member = [0xc1, 0xff, 0xee, 0x00, 0x00, 0x73];
+    put(
+        60,
+        u32::from(soft.filter_accept_contains(1, member))
+            | (u32::from(soft.filter_accept_contains(0, member)) << 8),
+    );
     put(3, clock.now_us().wrapping_sub(started));
     put(56, reg(LLE_BASE, lle::CMD));
     put(57, reg(LLE_BASE, lle::MODE));

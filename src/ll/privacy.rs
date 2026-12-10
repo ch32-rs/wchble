@@ -536,6 +536,19 @@ impl Privacy {
         None
     }
 
+    /// Resolve a TargetA RPA with the local IRK (Core Vol 6 Part B §6.3).
+    pub fn resolve_local(&self, address: [u8; 6]) -> bool {
+        if !is_resolvable(address) {
+            return false;
+        }
+        let Some(table) = self.local_table.as_ref() else {
+            return false;
+        };
+        let prand = [address[3], address[4], address[5]];
+        let hash = [address[0], address[1], address[2]];
+        ah_with(table, prand) == hash
+    }
+
     /// Network-mode peers may only connect or scan with an RPA from their IRK.
     pub fn blocks_identity(&self, kind: u8, address: [u8; 6]) -> bool {
         self.find(kind, address).is_some_and(|slot| {
