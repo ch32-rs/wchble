@@ -2108,16 +2108,9 @@ impl SoftRunner {
         let Some(key) = self.live_key(handle) else {
             return HCI_UNKNOWN_CONNECTION;
         };
-        if !(0x0006..=0x0c80).contains(&min)
-            || max < min
-            || max > 0x0c80
-            || latency > 499
-            || !(0x000a..=0x0c80).contains(&timeout)
-            || u32::from(timeout) * 10_000 <= 2 * u32::from(latency + 1) * u32::from(max) * 1250
-            // §7.8.18 bounds both CE lengths and requires the order.
-            || max_ce > 0x0c80
-            || max_ce < min_ce
-        {
+        // §7.8.18 bounds both CE lengths and requires the order. The bridge
+        // applies the interval/latency/timeout bounds for every caller.
+        if max_ce > 0x0c80 || max_ce < min_ce {
             return HCI_INVALID_PARAMETERS;
         }
         self.bridge_slot_mut(key.slot)

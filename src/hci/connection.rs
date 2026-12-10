@@ -283,8 +283,11 @@ impl ConnectionBridge {
     }
 
     /// Queue a Host `LE Connection Update` range for the RF owner. Returns an
-    /// HCI status: 0x00 accepted, 0x02 unknown connection, 0x0c disallowed.
-    pub(crate) fn request_connection_update(
+    /// HCI status: 0x00 accepted, 0x02 unknown connection, 0x0c disallowed,
+    /// 0x12 invalid parameters. The HCI runner calls this; an embedded host
+    /// without the command transport may call it directly instead of faking
+    /// a command packet. Its completion is a normal update event.
+    pub fn request_connection_update(
         &mut self,
         handle: u16,
         min: u16,
@@ -294,6 +297,17 @@ impl ConnectionBridge {
     ) -> u8 {
         if self.handle() != Some(handle) {
             return 0x02;
+        }
+        // The same bounds the HCI command applies (Core 5.4 Vol 4 Part E
+        // 7.8.18); direct callers must not reach the LL with invalid values.
+        if !(0x0006..=0x0c80).contains(&min)
+            || max < min
+            || max > 0x0c80
+            || latency > 499
+            || !(0x000a..=0x0c80).contains(&timeout)
+            || u32::from(timeout) * 10_000 <= 2 * u32::from(latency + 1) * u32::from(max) * 1250
+        {
+            return 0x12;
         }
         if self.disconnecting || self.resetting || self.info.is_none() {
             return 0x0c;

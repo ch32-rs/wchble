@@ -90,8 +90,9 @@ addresses move with the build, so always take them from the ELF you flashed.
 Example-side slots in the same array: 0–3 entropy sample min/max/distinct/count
 (secure build), 10 advertising `ChSel` (CSA#2), 11/12
 Host runner started / exit status, 13 plaintext ACL fragments, 14 store error
-code, 22/45–50/53 SMP opcode counts and masks, 39 last raw flash error, 61/62
-Host ACL fragments moved / queued in the controller.
+code, 22/45–50/53 SMP opcode counts and masks, 32 CP-request queued
+(`cp-trigger`), 39 last raw flash error, 61/62 Host ACL fragments moved /
+queued in the controller.
 
 `GATTSTATS`:
 
@@ -538,14 +539,112 @@ Peripheral now runs the Connection Parameters Request procedure instead
 (`service_update` queues `LL_CONNECTION_PARAM_REQ`, 0x0F) once the Central's
 feature bit is known, and handles the Central's RSP, reject, unknown response
 and the 30 s bound through `update_report`. The Peripheral advertises feature
-bit 1 for it and answers an incoming 0x0F with an echoed RSP. The board runs
-show the Central's own `LL_CONNECTION_UPDATE_IND` (LINK opcode-mask bit 0) and
-no 0x0F; the Peripheral-initiated procedure has no Host trigger in
-trouble-host 0.8, so it is host-tested only.
+bit 1 for it and answers an incoming 0x0F with an echoed RSP. The Host does
+not issue the command, so normal board runs only show the Central's own
+`LL_CONNECTION_UPDATE_IND` (LINK opcode-mask bit 0). The opt-in
+`cp-trigger` diagnostic queues one update request and puts 0x0F on air; see
+the closeout section for what the available centrals do with it.
 
-Not verified: encrypted reads from Android (the probe app only writes),
-hopping beyond the CSA#2 `ChSel` negotiation, and the 30-minute cap with an
-encrypted peer. The 2M and DLE features have no secure-build run.
+Not verified: encrypted reads from Android (the probe app only writes) and
+the Central-side encrypted terminate; both were outside this round.
+
+## Closeout round (2026-12-09/10)
+
+Baseline `97de7e4`, branch `ch32v208-closeout`. Every run resets the board
+first and reads the counters once at the end. Flashes keep the stored bond
+unless they say `-e`.
+
+| Build | SHA256 | Used for |
+| --- | --- | --- |
+| default | `28ee2a99…` | erase-flash boot checks |
+| `secure` | `4e27d3a8…` | 30-minute cap |
+| `secure,cp-trigger` | `e33e1ebe…` / `113f3095…` | earlier CP trigger runs (HCI-injected) |
+| `cp-trigger` | `9ee6eb84…` / `d6e06604…` | CP trigger via the controller entry (final / first run) |
+| `secure,entropy-raw` | `c3fa3c30…` | raw entropy samples |
+| `secure,dle,2m` | `45a5e1d8…` | secure + DLE + 2M |
+
+**30-minute cap.** An encrypted link from `dev.wchble.probe` was held for
+1794.7 s and disconnected with phone status 22 (`0x16`). The board set
+`V208[64]` (budget terminate requested), closed with `0x16`, and
+`LINK[28]` (`TERMINATED_ACK`) is 1; `SEC` active 1, MIC failures 0. GATT
+counters are 2622 writes and 2622 notifications with 0 errors. The terminate
+handshake finished 5.2 s before the cap, so this exercises the early
+budget-terminate path and a link well past 30 s; the local hard-cap fallback
+(`Control::Finish`) was not reached.
+
+**CSA #2 on air.** A follow capture (`csa-hop-23m.pcap`, AA `0x97cb420b`)
+covers connection events 0–5025 (about 4 minutes at the 48.75 ms interval)
+and has 1180 captured events; the observed channel matches CSA#2
+with the full 37-channel map 1180/1180. CSA#1 matches 34/1180 and a 13-channel
+sub-map 4/1180. Firmware sees `V208[57]` (CONNECT_IND `ChSel`) 1 and the
+central's full map. The sniffer's own `ChSel` bit and channel map for the
+CONNECT_IND disagree with the firmware and cannot be used here (see
+`local-docs/pitfalls.md` #49).
+
+**Secure + DLE + 2M.** One Android run on `45a5e1d8…`: 3 writes and 3
+notifications, MTU 23, `GATTSTATS (1,0,3,3,0,5,23,0)`; SEC
+`ENC_REQ/RSP` 1/1, `LTK_REQUEST/REPLY` 1/1, `START_ENC` 1/1, encrypted
+TX/RX 8/8, active 1, MIC 0. `V208[69]` (`PhyUpdated`) 1, `[71]`
+(`DataLengthUpdated`) 1, `[72]`/`[73]` (TX/RX PHY) 2/2, `[74]` (DLE request
+failures) 0. Close `0x13`, `TERMINATED_ACK` 1, TX errors 0. The link shows
+the same high duplicate/retransmit counts as other secure runs (below), and
+21 CRC errors alongside 360 RX PDUs.
+
+**Board-initiated Connection Parameters Request.** `--features cp-trigger`
+queues one connection update at least 6 s after acceptance, once a handle
+exists and the update queue is free; this is diagnostic-only. It calls the
+same controller entry the HCI runner uses, so it bypasses the command
+transport instead of injecting an unowned HCI command; the bridge applies
+the same interval/latency/timeout bounds as the HCI command. A successful
+completion is a normal `LE Connection Update Complete` event, so the Host
+refreshes its cached parameters; a failure event leaves them unchanged. Against the macOS central (which advertises feature bit
+1) the final `cp-trigger` image (`9ee6eb84…`) sent
+`LL_CONNECTION_PARAM_REQ` (0x0F, 24 bytes) at event 201 with interval
+min/max 20 (25 ms), latency 0 and timeout 400 (4 s); the capture is
+`cp-req-mac-current.pcap`. The firmware receive mask records opcode 0x00
+(`LINK[5]` = `0x1307`) and no 0x10/0x11/0x07; the mask has no parameters, so
+it does not by itself prove which values were applied. The previous build's
+capture (`cp-req-mac-direct.pcap`) recorded a 0x00 at event 203, window size
+3 and the requested values; two later captures did not record part of the
+control exchange, so the firmware mask and the capture are reported
+separately. The earlier HCI-injected capture (`cp-req-mac.pcap`, event 202)
+recorded the 0x0F and no reply in the capture. Against Android the earlier
+HCI-injected image saw the phone's `LL_FEATURE_REQ` with feature bit 1 clear
+(`0xfd` first octet), so the controller finishes the request with `0x1A`
+without sending anything. The HCI command path was exercised on board by
+those earlier images; the RSP, reject and unknown-response handling with the
+30 s bound remain host-tested only.
+
+**Entropy.** Six boots of the `entropy-raw` image keep the 128 ADC values and
+their co-sampled SysTick ticks. ADC samples span 11–14 counts with 5–7
+distinct values of 128; Shannon 1.7–1.9 bits and min-entropy 1.0–1.25 bits
+per sample. Tick low bytes give 5.2–6.5 bits Shannon and 4.0–5.4 bits
+min-entropy; tick deltas are 83–90 counts with 1.5–1.7 bits min-entropy.
+All boots pass the `range ≥ 2 && distinct ≥ 4` gate. This quantifies the
+health-gated noise, not a CSPRNG-grade source; the part has no TRNG.
+
+**Stop failure.** No stop failure was observed: `V208[27]` (a failed
+advertising stop) is 0 and the park sites stayed 0 across the long link, the
+CP run, the secure+DLE+2M run and the erase boots. That is an observation,
+not proof of unreachability: the engine also stops at event deadlines before
+the RX completes, and a persistent LLE busy state would return false. The
+real-failure case stays open, covered only by the fault-injected image
+described above.
+
+**Erase-boot anomalies.** The default image was erase-flashed twice,
+followed by four boots (3–10 s of advertising each): stage 7,
+advertising enabled, 87/87/144/285 ADV TX with 0 errors and 0 stop failures.
+Neither the stage-2 stall nor the earlier 80 s silent start reproduced; the
+2026-12-06 silent case still points at the WCH-Link debug path.
+
+**Open observation.** Encrypted links report many duplicates/retransmits and
+late TXs while GATT, MIC and supervision stay clean: the 30-minute run has
+dup = retx = 21178, TX ok 34358, late 8009, TX error 0 (42367 attempts);
+the secure+DLE+2M run has 174/174 with TX ok 188, late 172 (360 attempts).
+Duplicate and retransmit rose identically
+in every run, so they likely count the same event, but the size is not
+explained; the deferred-ciphertext ACK design is a plausible contributor
+and this is not root-caused.
 
 ## Build / flash
 

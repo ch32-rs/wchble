@@ -11,6 +11,11 @@ default = []
 # Opt-in LL features. Off by default: both were still under bring-up.
 dle = []
 2m = []
+# Diagnostic: send one Host LE Connection Update after the link settles, so
+# the Peripheral-initiated Connection Parameters Request runs on hardware.
+cp-trigger = []
+# Diagnostic: keep the 128 raw ADC/SysTick entropy samples in ENTROPY_RAW.
+entropy-raw = ["secure"]
 # P0: LE Security Connections Just Works, bonding and the persisted bond list.
 # RustCrypto supplies the SMP AES-128 CMAC and P-256 ECDH; the RNG driver in
 # this example is seeded from measured ADC noise.
