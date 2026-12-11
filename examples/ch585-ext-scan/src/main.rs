@@ -32,7 +32,10 @@ const CHANNELS: [u8; 3] = [37, 38, 39];
 /// LLE WINDOW count above 0x7FFF is not established on this part.
 const MAX_WINDOW_HALF_US: u32 = 30_000;
 const AUX_WINDOW_HALF_US: u32 = 4_000;
-const AUX_WAIT_US: u32 = 3_000;
+/// Arm this long before the AuxPtr instant to cover the arm path.
+const AUX_ARM_LEAD_US: u32 = 400;
+/// Extra search time after the expected packet start.
+const AUX_SEARCH_MARGIN_US: u32 = 800;
 const NO_CAPTURE_MARGIN_US: u32 = 1_000;
 const POST_CAPTURE_US: u32 = 2_500;
 const AUX_ATTEMPTS: usize = 3;
@@ -50,7 +53,7 @@ pub static RUN_SECONDS_SYM: u32 = RUN_SECONDS;
 #[no_mangle]
 static mut STATS: [u32; 48] = [0; 48];
 #[no_mangle]
-static mut LAST_REPORT: [u8; 240] = [0; 240];
+static mut EVENT_DATA: [u8; 240] = [0; 240];
 #[no_mangle]
 static mut REPORT_DATA: [u8; REPORT_DATA_MAX] = [0; REPORT_DATA_MAX];
 
@@ -164,6 +167,8 @@ struct RxWindow {
     completed: bool,
     crc_ok: bool,
     rssi: i8,
+    /// Clock reading at the BB capture of the packet start (0 = no capture).
+    captured_at: u32,
 }
 
 /// One arm/capture/stop cycle. The DMA buffer is untouched until stop.
@@ -228,6 +233,7 @@ fn receive(
         completed,
         crc_ok,
         rssi,
+        captured_at: capture_at,
     })
 }
 
@@ -249,17 +255,10 @@ fn report_data() -> &'static [u8; REPORT_DATA_MAX] {
     unsafe { &*core::ptr::addr_of!(REPORT_DATA) }
 }
 
-fn record_last(data: &[u8], header: &scan::ExtHeader<'_>, secondary_phy: u8) {
-    let n = data.len().min(240);
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            data.as_ptr(),
-            core::ptr::addr_of_mut!(LAST_REPORT).cast(),
-            n,
-        );
-    }
-    put(LAST_DATA_LEN, n as u32);
-    put(LAST_SID, u32::from(header.adv_sid().unwrap_or(0)));
+/// Header-side observations; the report bytes themselves are read back from
+/// the HCI event in [`drain_events`].
+fn record_header(header: &scan::ExtHeader<'_>, secondary_phy: u8) {
+    put(LAST_SID, u32::from(header.adv_sid().unwrap_or(0xff)));
     put(
         LAST_AUX_CHANNEL,
         u32::from(header.aux_ptr.map(|a| a.channel).unwrap_or(0xff)),
@@ -315,21 +314,29 @@ impl AuxIdentity {
     }
 }
 
+/// Arm lead and search margin for one AuxPtr hop, allowing 500 ppm drift.
+fn aux_search(aux: &scan::AuxPtr) -> (u32, u32) {
+    let drift = aux.offset_us() / 2_000;
+    (AUX_ARM_LEAD_US + drift, AUX_SEARCH_MARGIN_US + drift)
+}
+
 /// Follow AuxPtr hops, appending each packet's AdvData.
 ///
-/// Returns the number of auxiliary packets accepted (data in `REPORT_DATA`)
-/// and the last accepted header's identity, or `None` if the first AUX was
-/// never received.
+/// `reference_us` is the capture time of the packet that carried the first
+/// AuxPtr. Returns the accumulated length, the last accepted identity and the
+/// data status, or `None` if the first AUX was never received.
 #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
 #[inline(never)]
 fn follow_aux(
     radio: &mut Ch585Radio,
     clock: &Clock,
     primary: &scan::ExtHeader<'_>,
+    reference_us: u32,
     aux_rx: &mut DmaBuf<RX_DMA_MIN>,
     chain_rx: &mut DmaBuf<RX_DMA_MIN>,
 ) -> Option<(usize, u8, Option<scan::ExtHeader<'static>>, u8)> {
     let data = report_data_mut();
+    let mut reference_us = reference_us;
     let mut data_len = 0usize;
     let mut truncated = false;
     let mut aux_ptr = primary.aux_ptr?;
@@ -343,8 +350,18 @@ fn follow_aux(
             break;
         };
         radio.set_phy(mode, mode);
+        let (lead, margin) = aux_search(&aux_ptr);
         let mut accepted = None;
         for attempt in 0..AUX_ATTEMPTS {
+            if attempt == 0 {
+                // AuxPtr Offset counts from the start of the packet carrying
+                // it (Core §2.3.4.7); open the window just before that point.
+                let due = reference_us.wrapping_add(aux_ptr.offset_us());
+                let until = due.wrapping_sub(clock.now_us()) as i32;
+                if until > lead as i32 {
+                    clock.delay_us(until as u32 - lead);
+                }
+            }
             let window = if hops == 0 {
                 receive(
                     radio,
@@ -352,7 +369,7 @@ fn follow_aux(
                     &mut *aux_rx,
                     aux_ptr.channel,
                     AUX_WINDOW_HALF_US,
-                    AUX_WAIT_US,
+                    lead + margin,
                 )
             } else {
                 receive(
@@ -361,7 +378,7 @@ fn follow_aux(
                     &mut *chain_rx,
                     aux_ptr.channel,
                     AUX_WINDOW_HALF_US,
-                    AUX_WAIT_US,
+                    lead + margin,
                 )
             };
             let Some(window) = window else {
@@ -384,16 +401,14 @@ fn follow_aux(
             let Some(header) = pdu.ext_header() else {
                 continue;
             };
-            if hops == 0 {
-                // The first auxiliary packet must belong to the primary's set.
-                match (primary.adi, header.adi) {
-                    (Some(primary_adi), Some(aux_adi)) if primary_adi == aux_adi => {}
-                    _ => {
-                        if attempt + 1 < AUX_ATTEMPTS {
-                            inc(AUX_RETRIES);
-                        }
-                        continue;
+            // ADI identifies the advertising set; a hop that carries it must
+            // match the primary's. ADI is optional in AUX_CHAIN_IND.
+            if let (Some(primary_adi), Some(hop_adi)) = (primary.adi, header.adi) {
+                if primary_adi != hop_adi {
+                    if hops == 0 && attempt + 1 < AUX_ATTEMPTS {
+                        inc(AUX_RETRIES);
                     }
+                    continue;
                 }
             }
             let copy = header.data.len().min(REPORT_DATA_MAX - data_len);
@@ -401,6 +416,7 @@ fn follow_aux(
             data_len += copy;
             truncated |= copy < header.data.len();
             put(LAST_RSSI, u32::from(window.rssi as u8));
+            reference_us = window.captured_at;
             accepted = Some(AuxIdentity::from(&header));
             break;
         }
@@ -431,13 +447,9 @@ fn follow_aux(
         }
     }
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
-    let status = if truncated {
-        2
-    } else if complete {
-        0
-    } else {
-        1
-    };
+    // No continuation report follows an abandoned or truncated chain, so the
+    // Host must see "truncated", never "more data to come".
+    let status = if complete && !truncated { 0 } else { 2 };
     secondary.map(|header| (data_len, secondary_phy, Some(header), status))
 }
 
@@ -506,14 +518,14 @@ fn scan_window(
         };
         if soft.push_ext_adv_report(&report) {
             inc(REPORTS);
-            record_last(primary.data, &primary, 0);
+            record_header(&primary, 0);
         } else {
             inc(REPORTS_DROPPED);
         }
         return;
     }
     let Some((data_len, secondary_phy, secondary, data_status)) =
-        follow_aux(radio, clock, &primary, aux_rx, chain_rx)
+        follow_aux(radio, clock, &primary, window.captured_at, aux_rx, chain_rx)
     else {
         return;
     };
@@ -529,14 +541,16 @@ fn scan_window(
     };
     if soft.push_ext_adv_report(&report) {
         inc(REPORTS);
-        record_last(data, &primary, secondary_phy);
+        record_header(&primary, secondary_phy);
     } else {
         inc(REPORTS_DROPPED);
     }
 }
 
 fn command(soft: &mut SoftRunner, opcode: u16, params: &[u8]) -> bool {
-    let packet = transport::command_packet(opcode, params);
+    let Some(packet) = transport::command_packet(opcode, params) else {
+        return false;
+    };
     if transport::try_send_host_packet(packet).is_err() {
         return false;
     }
@@ -570,11 +584,21 @@ fn drain_events(soft: &mut SoftRunner) {
         let payload = packet.payload();
         if payload.len() >= 3 && payload[0] == 0x3e {
             inc(EVENTS);
-            if payload[2] == 0x0d && payload.len() >= 6 {
+            // One report: subevent, count, 24 fixed bytes, Data_Length, data.
+            if payload[2] == 0x0d && payload.len() >= 28 && payload[3] != 0 {
                 put(
                     LAST_EVENT_TYPE,
                     u32::from(u16::from_le_bytes([payload[4], payload[5]])),
                 );
+                let len = usize::from(payload[27]).min(payload.len() - 28).min(240);
+                put(LAST_DATA_LEN, len as u32);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        payload[28..].as_ptr(),
+                        core::ptr::addr_of_mut!(EVENT_DATA).cast::<u8>(),
+                        len,
+                    );
+                }
             }
         }
     }
@@ -592,7 +616,7 @@ fn main() -> ! {
         put(i, 0);
     }
     unsafe {
-        core::ptr::write_bytes(core::ptr::addr_of_mut!(LAST_REPORT).cast::<u8>(), 0, 240);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(EVENT_DATA).cast::<u8>(), 0, 240);
         core::ptr::write_bytes(
             core::ptr::addr_of_mut!(REPORT_DATA).cast::<u8>(),
             0,

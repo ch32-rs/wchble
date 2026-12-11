@@ -201,9 +201,20 @@ impl<'a> Pdu<'a> {
         if payload.len() < 1 + ext_len {
             return None;
         }
-        let mut rest = &payload[1..1 + ext_len];
         let data = &payload[1 + ext_len..];
-        let flags = *split(&mut rest, 1)?.first()?;
+        // The Extended Header exists only when ExtHdrLen is non-zero
+        // (Core 5.4 Vol 6 Part B §2.3.4); with no header there are no flags.
+        let (flags, mut rest) = if ext_len == 0 {
+            (0u8, &[][..])
+        } else {
+            let mut rest = &payload[1..1 + ext_len];
+            let flags = *split(&mut rest, 1)?.first()?;
+            // Bit 7 is RFU; ACAD is the unflagged remainder.
+            if flags & 0x80 != 0 {
+                return None;
+            }
+            (flags, rest)
+        };
 
         let adv_a = if flags & 0x01 != 0 {
             Some(array6(split(&mut rest, 6)?)?)
@@ -241,18 +252,8 @@ impl<'a> Pdu<'a> {
         } else {
             None
         };
-        // ACAD runs to the end of the extended header; without the flag no
-        // trailing octets are defined.
-        let acad = if flags & 0x80 != 0 {
-            let field = rest;
-            rest = &[];
-            field
-        } else {
-            &[][..]
-        };
-        if !rest.is_empty() {
-            return None;
-        }
+        // Whatever follows the flagged fields is ACAD (Core 5.4 §2.3.4.8).
+        let acad = rest;
         Some(ExtHeader {
             adv_mode: first >> 6,
             tx_add: self.tx_add(),
@@ -767,8 +768,9 @@ mod tests {
         let mut dma = [0u8; 260];
         dma[0] = 0x07;
         dma[1] = 200;
-        dma[2] = 0x00; // ExtHdrLen 0 leaves the flags octet missing
-        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
+        dma[2] = 0x00; // ExtHdrLen 0: no flags octet, all bytes are AdvData.
+        let header = Pdu::parse(&dma, true).unwrap().ext_header().unwrap();
+        assert_eq!(header.data.len(), 199);
         dma[2] = 0x01;
         dma[3] = 0x00; // flags only
         assert!(Pdu::parse(&dma, true).is_some());
@@ -777,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn ext_header_rejects_truncated_and_trailing_bytes() {
+    fn ext_header_rejects_truncated_and_rfu_bytes() {
         let mut dma = ext_pdu(0x07, &[0x06, 0x18, 0x23, 0x11, 0x19, 0x14, 0x00]);
         // ExtHdrLen larger than the payload.
         dma[2] = 0x07;
@@ -785,23 +787,23 @@ mod tests {
         // Flags promise fields the header does not contain.
         dma[2] = 0x01;
         assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
-        // A completed header with an undeclared trailing octet.
+        // Trailing octets after the flagged fields are ACAD, not an error.
         dma[2] = 0x02;
         dma[3] = 0x00;
         dma[4] = 0xaa;
         dma[1] = 6;
-        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
-        // ACAD consumes the trailing octets when declared.
-        dma[3] = 0x80;
         let header = Pdu::parse(&dma, true).unwrap().ext_header().unwrap();
         assert_eq!(header.acad, &[0xaa]);
+        // Bit 7 of the flags octet is RFU and makes the PDU invalid.
+        dma[3] = 0x80;
+        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
     }
 
     #[test]
     fn ext_header_field_order_and_optional_fields() {
         let mut payload = [0u8; 2 + 33 + 2];
         payload[0] = 33; // ExtHdrLen
-        payload[1] = 0xf9; // AdvA|ADI|AuxPtr|SyncInfo|TxPower|ACAD
+        payload[1] = 0x79; // AdvA|ADI|AuxPtr|SyncInfo|TxPower; ACAD is unflagged
         payload[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
         payload[8..10].copy_from_slice(&[0xff, 0x1f]); // SID 1, DID 0xfff
         payload[10..13].copy_from_slice(&[0x24, 0x14, 0x20]); // ch 36, 20*30, 2M

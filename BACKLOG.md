@@ -1386,20 +1386,28 @@ duplicate filtering by address+SID, duration/period and `LE Scan Timeout`, and
 encodes `LE Extended Advertising Report` (subevent 0x0d).
 `examples/ch585-ext-scan` drives the controller through raw HCI and follows
 AuxPtr on 1M/2M. Extended and legacy scanning are mutually exclusive. Host
-tests pass: `cargo test` 77; `--features ch585,controller` 565;
-`--features ch32v208,controller` 565; `--features ch585,controller,multi-link`
-567. The capability is `board-verified` on CH585 (2026-12-12).
+tests pass: `cargo test` 77; `--features ch585,controller` 570;
+`--features ch32v208,controller` 570; `--features ch585,controller,multi-link`
+572. The capability is `board-verified` on CH585 (2026-12-12) for the
+fixture's fixed 600 µs single-AUX case.
 
-- [x] **CH585 board round.** Scanner image `1de04cc4…` on probe
-  `1a86:8010:F93D8F067E10`; source was the CH32V208 beacon fixture in
-  `examples/ch32v208-ble --features x2-ext-adv-beacon[-2m]` on probe
-  `1a86:8010:7E238F0602BE` (images `b6d2d30c…`/`0f5b92cb…`). Both runs
-  reported the 128-byte X2a marker byte-for-byte, with no arm or drop errors:
-  1M 46/47 AUX followed (one timing miss), 2M 46/46. Evidence:
-  `local-docs/results/ch585-ext-scan-20261212.md`. No nRF sniffer was attached
-  for a cross-check; the CH32V208 image was a signal source, not a role claim.
+- [x] **CH585 board round.** Second round after the PR #57 review fixes:
+  scanner image `cc98d51b…` on probe `1a86:8010:F93D8F067E10`; source was the
+  CH32V208 beacon fixture on probe `1a86:8010:7E238F0602BE` (images
+  `c032bea1…`/`32a333f3…`). Both runs compared the `Data` field of the actual
+  HCI 0x0d event with the 128-byte X2a marker, byte for byte, with no arm or
+  drop errors: 1M 42/42 AUX followed, 2M 36/36. Evidence:
+  `local-docs/results/ch585-ext-scan-20261212.md` (first round and the
+  review-fix round are both kept). No nRF sniffer was attached for a
+  cross-check; the CH32V208 image was a signal source, not a role claim.
+- [x] **PR #57 review fixes.** AuxPtr windows are scheduled from the offset
+  with 500 ppm drift, every hop with ADI must match, abandoned/truncated
+  chains report status 2, `run.py` compares the HCI event payload,
+  `Scanning_PHYs` accepts only bit 0, anonymous/SID/TargetA-RxAdd handling
+  and the timeout retry are covered by host tests, and elapsed time is u64 so
+  long Periods do not drift.
 - [x] **2M AUX on air.** The 2M run reported `secondary_phy=2` and the same
-  byte-exact marker.
+  byte-exact event marker.
 - [ ] **AUX chain follow is code-only.** The example concatenates up to three
   `AUX_CHAIN_IND` packets, but the X2a advertiser emits a single AUX packet,
   so chain assembly has no on-air source. Either add a chained X2a mode or

@@ -36,7 +36,7 @@ EXAMPLE = ROOT / 'examples/ch585-ext-scan'
 DEFAULT_ELF = EXAMPLE / 'target/riscv32imc-unknown-none-elf/release/ch585-ext-scan'
 SMOKE = ROOT / 'examples/ch585-rf-smoke/target/riscv32imc-unknown-none-elf/release/ch585-rf-smoke'
 
-SYMBOLS = ('STATS', 'LAST_REPORT', 'REPORT_DATA', 'RUN_SECONDS_SYM')
+SYMBOLS = ('STATS', 'EVENT_DATA', 'REPORT_DATA', 'RUN_SECONDS_SYM')
 MAGIC = 0x45585331
 STAGE = 2
 RUN_US = 3
@@ -66,7 +66,7 @@ SCAN_ENABLED = 27
 SCAN_TIMEOUT = 28
 COMMAND_FAIL = 33
 
-LAST_REPORT_BYTES = 240
+EVENT_DATA_BYTES = 240
 
 
 def marker():
@@ -95,10 +95,10 @@ def symbols_from(text):
 
 def read_bytes(words):
     raw = b''.join(word.to_bytes(4, 'little') for word in words)
-    return raw[:LAST_REPORT_BYTES]
+    return raw[:EVENT_DATA_BYTES]
 
 
-def evaluate(stats, last_report, expected_secondary, run_seconds):
+def evaluate(stats, event_data, expected_secondary, run_seconds):
     errors = []
     if stats[0] != MAGIC or stats[1] != 1:
         errors.append('unexpected statistics magic or version')
@@ -134,7 +134,7 @@ def evaluate(stats, last_report, expected_secondary, run_seconds):
     if stats[LAST_SID] != 0:
         errors.append(f'ADI SID {stats[LAST_SID]} != 0')
     expected = marker()
-    if last_report[:128] != expected:
+    if event_data[:128] != expected:
         errors.append('reported AdvData does not match the X2a marker')
     return errors
 
@@ -178,12 +178,12 @@ def main():
             time.sleep(max(0, wait - time.monotonic()))
 
         stats = io.read32(symbols['STATS'], 48, args.out / 'stats.txt')
-        last = io.read32(symbols['LAST_REPORT'], LAST_REPORT_BYTES // 4,
-                         args.out / 'last_report.txt')
+        last = io.read32(symbols['EVENT_DATA'], EVENT_DATA_BYTES // 4,
+                         args.out / 'event_data.txt')
         report_data = io.read32(symbols['REPORT_DATA'], 128,
                                 args.out / 'report_data.txt')
         metadata['stats'] = stats
-        metadata['last_report'] = read_bytes(last).hex()
+        metadata['event_data'] = read_bytes(last).hex()
         metadata['report_data'] = read_bytes(report_data).hex()
         (args.out / 'stats.json').write_text(json.dumps(stats, indent=2) + '\n')
         errors += evaluate(stats, read_bytes(last), expected_secondary, run_seconds)

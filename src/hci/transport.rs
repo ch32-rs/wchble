@@ -413,7 +413,13 @@ pub fn try_receive_host_packet() -> Option<HostPacket> {
 }
 
 /// Build a raw HCI command packet for a cooperative pump or example.
-pub fn command_packet(opcode: u16, params: &[u8]) -> Packet {
+///
+/// Returns `None` when the parameters do not fit the 255-byte packet with
+/// the three-octet command header (more than 252 parameter octets).
+pub fn command_packet(opcode: u16, params: &[u8]) -> Option<Packet> {
+    if params.len() > 252 {
+        return None;
+    }
     let mut packet = Packet::empty(PacketKind::Cmd);
     let [lo, hi] = opcode.to_le_bytes();
     packet.bytes[0] = lo;
@@ -421,7 +427,7 @@ pub fn command_packet(opcode: u16, params: &[u8]) -> Packet {
     packet.bytes[2] = params.len() as u8;
     packet.bytes[3..3 + params.len()].copy_from_slice(params);
     packet.len = 3 + params.len();
-    packet
+    Some(packet)
 }
 
 /// Push a Host→Controller packet without going through `Transport::write`.
@@ -668,6 +674,16 @@ mod tests {
             Packet::from_bytes(PacketKind::AclData, &[0; HCI_PACKET_CAPACITY + 1]).err(),
             Some(Error::PacketTooLarge)
         );
+    }
+
+    #[test]
+    fn command_packet_accepts_252_parameter_octets_only() {
+        let params = [0xa5u8; 252];
+        let packet = command_packet(0x2041, &params).unwrap();
+        assert_eq!(packet.len, 3 + 252);
+        assert_eq!(&packet.bytes[..3], &[0x41, 0x20, 252]);
+        assert_eq!(packet.bytes[3..], params);
+        assert!(command_packet(0x2041, &[0; 253]).is_none());
     }
 
     #[cfg(not(feature = "small-ram"))]
