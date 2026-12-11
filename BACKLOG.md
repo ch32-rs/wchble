@@ -632,9 +632,10 @@ engineering-grade real-device bring-up, not a certification claim.
   Directed advertising is delivered with event type `0x01` only when TargetA
   matches this scanner, under every policy (§4.3.3).
   PASS = 100% of matrix rows, with the applied rows also observed on hardware.
-  Status 2026-12-11: every matrix row has host coverage, including duplicate
-  retention across a Filter_Duplicates change and network-mode identity
-  admission; suppression is bounded by the four-entry cache. On CH585
+  Status 2026-12-11: host tests cover the applied rows, duplicate retention
+  across a Filter_Duplicates change, the same-record TargetA rule and
+  network-mode identity admission, but not every policy/role combination;
+  suppression is bounded by the four-entry cache. On CH585
   hardware policy 1 with/without accept-list membership and Filter_Duplicates
   on/off were observed
   (`local-docs/results/ch585-scan-filter-20261210/`), but directed ADV, the
@@ -761,8 +762,8 @@ periodic/PAwR/ISO and the other optional features.
   same address is still a duplicate) and ignores directed advertising not
   addressed to this scanner (§4.3.3). The duplicate window spans the Scanning
   state and survives a Filter_Duplicates change; it is held in a four-entry
-  round-robin cache, so eviction is an implementation limit, not a window
-  reset. Policy 1 applies the Filter Accept List and locks the list while
+  round-robin cache with one slot per distinct device, so eviction is an
+  implementation limit, not a window reset. Policy 1 applies the Filter Accept List and locks the list while
   scanning; scan policies 2–3 return `0x12` because Extended Scanner Filter
   Policies (feature bit 7) is not advertised. With resolution enabled,
   network-mode identity advertisements are rejected (§4.7) and TargetA is

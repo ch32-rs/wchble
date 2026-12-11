@@ -121,6 +121,10 @@ impl DedupCache {
     }
 
     fn remember(&mut self, kind: u8, addr: [u8; 6]) {
+        // Keep one slot per distinct device; repeats must not evict others.
+        if self.contains(kind, addr) {
+            return;
+        }
         let slot = usize::from(self.next) % DEDUP_SLOTS;
         self.entries[slot] = DedupEntry {
             used: true,
@@ -1152,7 +1156,12 @@ impl SoftRunner {
         };
         // §4.7: resolve TargetA with the record used for AdvA.
         let (peer_kind, peer_identity) = if pdu.tx_add() {
-            self.privacy.resolve(*adv_a).unwrap_or((1, *adv_a))
+            match self.privacy.resolve(*adv_a) {
+                Some(identity) => identity,
+                // Two unpaired RPAs cannot satisfy §4.7's same-record rule.
+                None if crate::ll::privacy::is_resolvable(*adv_a) => return false,
+                None => (1, *adv_a),
+            }
         } else {
             (0, *adv_a)
         };
@@ -1888,7 +1897,7 @@ impl SoftRunner {
             // LE Set Scan Enable. Enabled scanning is refused only when no
             // free slot or initiator is left; the RF owner schedules the
             // window in its gaps.
-            0x200c if params.len() == 2 && params.iter().all(|value| *value <= 1) => {
+            0x200c if params.len() == 2 && params[0] <= 1 && (params[0] == 0 || params[1] <= 1) => {
                 let enable = params[0] != 0;
                 let was_enabled = self.scan.enabled;
                 if enable && (self.all_links_connected() || self.pending_connect.is_some()) {
@@ -3920,7 +3929,14 @@ mod tests {
         // A public TargetA is never resolved, even with RPA-like bits.
         dma[0] = 0x01;
         assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // Two unpaired RPAs cannot share a record (§4.7): the AdvA RPA does
+        // not resolve, so the TargetA must not be accepted with a global key.
+        dma[0] = 0x01 | 0x40 | 0x80;
+        dma[2..8].copy_from_slice(&[0x44, 0x55, 0x66, 0x12, 0x34, 0x56]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
         dma[0] = 0x01 | 0x80;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
 
         // Resolution off: an RPA TargetA is not this public scanner address.
         drain_controller(&mut runner);
@@ -4697,6 +4713,51 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
+    fn filter_duplicates_keeps_one_slot_per_device() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+
+        pollster::block_on(async {
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 19];
+        dma[0] = 0x00;
+        dma[1] = 17;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        dma[8] = 10;
+        dma[9] = 0x09;
+        dma[10..19].copy_from_slice(b"wch585-c1");
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        drain_controller(&mut runner);
+
+        dma[2..8].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        for _ in 0..4 {
+            assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+            drain_controller(&mut runner);
+        }
+
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        // Repeats must not evict the first device from the window.
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        dma[2..8].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
     fn network_mode_identity_advertisement_is_not_reported() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4960,8 +5021,17 @@ mod tests {
             inject_cmd(0x200c, &[1, 2]);
             runner.serve_one().await;
             expect_command_complete(0x200c, HCI_INVALID_PARAMETERS, &[]);
+            assert!(!runner.scan_state().enabled);
+
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            // §7.8.11: the ignored field must not block a disable.
+            inject_cmd(0x200c, &[0, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            assert!(!runner.scan_state().enabled);
         });
-        assert!(!runner.scan_state().enabled);
     }
 
     #[test]
