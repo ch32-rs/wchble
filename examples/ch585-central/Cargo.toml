@@ -16,8 +16,18 @@ bogus-peer = []
 # Bring-up diagnostic: at boot, transmit a small ADV_IND and the 36-byte
 # CONNECT_IND repeatedly so a sniffer can prove what reaches the air.
 tx-probe = []
+# A1 diagnostic: scan the CH573 broadcaster through the accept list for 10 s,
+# then park. `scan-dedup` and `scan-a1-reject` change the filter setup.
+scan-a1 = []
+scan-dedup = []
+scan-a1-reject = []
+# Control row: empty accept list (policy 0), same advertiser.
+scan-a1-open = []
+# Policy-0 window row: two 5 s scans with a stop between them.
+scan-a1-window = ["scan-a1"]
 
 [dependencies]
+bt-hci = { version = "0.11", features = ["uuid"] }
 ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch585", "rt", "memory-x"], default-features = false }
 wchble = { path = "../..", features = ["ch585", "controller"] }
 qingke-rt = { version = "0.8.4", features = ["highcode"] }

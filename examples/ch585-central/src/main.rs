@@ -1463,6 +1463,26 @@ fn main() -> ! {
         soft.connection_closed(0x08);
     }
     host_snapshot(&app_stats);
+    // Diagnostic image only: indices 58/60 are stop_failures/host_acl_rx in
+    // the run.py contract, which never runs scan-a1 images.
+    #[cfg(feature = "scan-a1")]
+    {
+        let scan = soft.scan_state();
+        put(
+            58,
+            u32::from(scan.enabled)
+                | (u32::from(scan.filter_policy) << 8)
+                | (u32::from(scan.filter_duplicates) << 16),
+        );
+        let member = [0xc1, 0xff, 0xee, 0x00, 0x00, 0x73];
+        put(
+            60,
+            u32::from(soft.filter_accept_contains(1, member))
+                | (u32::from(soft.filter_accept_contains(0, member)) << 8),
+        );
+        put(61, app_stats.word(host::STAT_DIRECTED));
+        put(62, app_stats.word(host::STAT_SECOND_MATCHES));
+    }
     put(3, clock.now_us().wrapping_sub(started));
     put(56, reg(LLE_BASE, lle::CMD));
     put(57, reg(LLE_BASE, lle::MODE));

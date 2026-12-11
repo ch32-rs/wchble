@@ -13,7 +13,12 @@ use embassy_futures::yield_now;
 use embassy_time::Duration;
 use trouble_host::advertise::AdStructure;
 use trouble_host::prelude::*;
+#[cfg(feature = "scan-a1")]
+use bt_hci::param::{FilterDuplicates, LeAdvEventKind};
 
+#[cfg(feature = "scan-a1")]
+pub const TARGET_NAME: &[u8] = b"wch573";
+#[cfg(not(feature = "scan-a1"))]
 pub const TARGET_NAME: &[u8] = b"wch585-c1";
 pub const SERVICE_UUID: Uuid =
     Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
@@ -28,6 +33,18 @@ pub const WRITE_VALUE: u32 = 0x2b;
 pub const CYCLES: u32 = 3;
 
 pub const HOST_STATS_WORDS: usize = 16;
+
+// scan-a1 diagnostics: slots 14/15 are unused there (gatt_cycle does not run).
+#[cfg(feature = "scan-a1")]
+pub const STAT_SECOND_MATCHES: usize = 14;
+#[cfg(feature = "scan-a1")]
+pub const STAT_DIRECTED: usize = 15;
+#[cfg(feature = "scan-a1-window")]
+pub const STAT_WINDOW1_REPORTS: usize = 5;
+#[cfg(feature = "scan-a1-window")]
+pub const STAT_WINDOW1_MATCHES: usize = 6;
+#[cfg(feature = "scan-a1-window")]
+pub const STAT_WINDOW1_SECOND: usize = 7;
 pub const STAT_PHASE: usize = 0;
 pub const STAT_CONNECTIONS: usize = 1;
 pub const STAT_DISCONNECTS: usize = 2;
@@ -111,6 +128,21 @@ impl EventHandler for TargetScan<'_> {
                 self.stats.inc(STAT_TARGET_MATCHES);
                 if self.found.get().is_none() {
                     self.found.set(Some(Address::new(report.addr_kind, report.addr)));
+                }
+            }
+            #[cfg(feature = "scan-a1")]
+            {
+                let second = AdStructure::decode(report.data).any(|ad| {
+                    matches!(
+                        ad,
+                        Ok(AdStructure::CompleteLocalName(name)) if name == b"wch585-c1"
+                    )
+                });
+                if second {
+                    self.stats.inc(STAT_SECOND_MATCHES);
+                }
+                if report.event_kind == LeAdvEventKind::AdvDirectInd {
+                    self.stats.inc(STAT_DIRECTED);
                 }
             }
         }
@@ -209,6 +241,11 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
         let _ = runner.run_with_handler(&scan).await;
         fatal(stats, 1).await;
     };
+    #[cfg(feature = "scan-a1")]
+    let app_task = async {
+        scan_a1(&mut central, stats).await;
+    };
+    #[cfg(not(feature = "scan-a1"))]
     let app_task = async {
         for _ in 0..CYCLES {
             #[cfg(not(feature = "bogus-peer"))]
@@ -294,6 +331,73 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
         match pending::<Infallible>().await {}
     };
     let _ = join(runner_task, app_task).await;
+    match pending::<Infallible>().await {}
+}
+
+/// A1 scan-filter run: scan one fixed CH573 advertiser for 10 s, then park.
+#[cfg(feature = "scan-a1")]
+async fn scan_a1(
+    central: &mut Central<'_, wchble::hci::SoftController, DefaultPacketPool>,
+    stats: &HostStats,
+) {
+    // CH573 broadcaster: raw AdvA bytes as ch573-adv writes them (random).
+    #[cfg(feature = "scan-a1-open")]
+    let accept: &[Address] = &[];
+    #[cfg(all(not(feature = "scan-a1-open"), not(feature = "scan-a1-reject")))]
+    let accept: &[Address] = &[
+        Address::random([0xc1, 0xff, 0xee, 0x00, 0x00, 0x73]),
+        Address::random([0xaa; 6]),
+    ];
+    #[cfg(all(not(feature = "scan-a1-open"), feature = "scan-a1-reject"))]
+    let accept: &[Address] = &[Address::random([0xaa; 6])];
+    let mut scanner = Scanner::new(central);
+    let scan_config = ScanConfig {
+        active: false,
+        filter_accept_list: &accept,
+        filter_duplicates: if cfg!(feature = "scan-dedup") {
+            FilterDuplicates::Enabled
+        } else {
+            FilterDuplicates::Disabled
+        },
+        phys: PhySet::M1,
+        interval: Duration::from_millis(30),
+        window: Duration::from_millis(15),
+        timeout: Duration::from_secs(0),
+        ..Default::default()
+    };
+    stats.phase(PHASE_SCANNING);
+    #[cfg(feature = "scan-a1-window")]
+    {
+        // First window, then leave and re-enter Scanning for the reset row.
+        {
+            let session = match scanner.scan(&scan_config).await {
+                Ok(session) => session,
+                Err(_) => fatal(stats, 2).await,
+            };
+            embassy_time::Timer::after(Duration::from_secs(5)).await;
+            session.stop().await;
+        }
+        stats.set(STAT_WINDOW1_REPORTS, stats.word(STAT_SCAN_REPORTS));
+        stats.set(STAT_WINDOW1_MATCHES, stats.word(STAT_TARGET_MATCHES));
+        stats.set(STAT_WINDOW1_SECOND, stats.word(STAT_SECOND_MATCHES));
+        embassy_time::Timer::after(Duration::from_secs(1)).await;
+        let session = match scanner.scan(&scan_config).await {
+            Ok(session) => session,
+            Err(_) => fatal(stats, 2).await,
+        };
+        embassy_time::Timer::after(Duration::from_secs(5)).await;
+        session.stop().await;
+    }
+    #[cfg(not(feature = "scan-a1-window"))]
+    {
+        let session = match scanner.scan(&scan_config).await {
+            Ok(session) => session,
+            Err(_) => fatal(stats, 2).await,
+        };
+        embassy_time::Timer::after(Duration::from_secs(10)).await;
+        session.stop().await;
+    }
+    stats.phase(PHASE_DONE);
     match pending::<Infallible>().await {}
 }
 

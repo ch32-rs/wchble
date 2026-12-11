@@ -69,30 +69,29 @@ pub struct ScanState {
     /// HCI units of 0.625 ms.
     pub interval_slots: u16,
     pub window_slots: u16,
+    /// Own_Address_Type of the scanning PDU (0 = public, 1 = random).
+    pub own_addr_type: u8,
+    /// Basic scanner filter policy: 0 unfiltered, 1 Filter Accept List.
+    pub filter_policy: u8,
     pub filter_duplicates: bool,
 }
 
-/// `LE Set Scan Enable` Filter_Duplicates cache: an advertising report is a
-/// duplicate only when address and payload both match (Core 5.4 Vol 6 Part B
-/// §4.4.3). Cleared whenever scanning is re-enabled or disabled.
+/// `LE Set Scan Enable` duplicate window: a legacy report repeats when its
+/// device address matches one already reported (§4.4.3.5; payload ignored).
 const DEDUP_SLOTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DedupEntry {
     used: bool,
-    random: bool,
+    kind: u8,
     addr: [u8; 6],
-    len: u8,
-    data: [u8; 31],
 }
 
 impl DedupEntry {
     const EMPTY: Self = Self {
         used: false,
-        random: false,
+        kind: 0,
         addr: [0; 6],
-        len: 0,
-        data: [0; 31],
     };
 }
 
@@ -115,29 +114,23 @@ impl DedupCache {
         self.next = 0;
     }
 
-    fn contains(&self, random: bool, addr: [u8; 6], data: &[u8]) -> bool {
-        let len = data.len().min(31);
-        self.entries.iter().any(|entry| {
-            entry.used
-                && entry.random == random
-                && entry.addr == addr
-                && usize::from(entry.len) == len
-                && entry.data[..len] == data[..len]
-        })
+    fn contains(&self, kind: u8, addr: [u8; 6]) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.used && entry.kind == kind && entry.addr == addr)
     }
 
-    fn remember(&mut self, random: bool, addr: [u8; 6], data: &[u8]) {
-        let len = data.len().min(31);
-        let mut entry = DedupEntry {
-            used: true,
-            random,
-            addr,
-            len: len as u8,
-            data: [0; 31],
-        };
-        entry.data[..len].copy_from_slice(&data[..len]);
+    fn remember(&mut self, kind: u8, addr: [u8; 6]) {
+        // Keep one slot per distinct device; repeats must not evict others.
+        if self.contains(kind, addr) {
+            return;
+        }
         let slot = usize::from(self.next) % DEDUP_SLOTS;
-        self.entries[slot] = entry;
+        self.entries[slot] = DedupEntry {
+            used: true,
+            kind,
+            addr,
+        };
         self.next = ((slot + 1) % DEDUP_SLOTS) as u8;
     }
 }
@@ -948,10 +941,15 @@ impl SoftRunner {
         }
     }
 
-    /// Scan and initiator filter policies are rejected, so only an active
-    /// filtered advertisement can pin the accept list.
+    /// Filter Accept List commands are disallowed while a filtered role is
+    /// active (Core 5.4 Vol 4 Part E §7.8.15–7.8.17).
     fn fal_busy(&self) -> bool {
-        self.ll.adv.enabled && self.privacy.filter_policy() != 0
+        (self.ll.adv.enabled && self.privacy.filter_policy() != 0)
+            || (self.scan.enabled && self.scan.filter_policy == 1)
+            || self
+                .pending_connect
+                .as_ref()
+                .is_some_and(|request| request.use_accept_list)
     }
 
     fn clear_filter_accept_list(&mut self) -> Result<&'static [u8], u8> {
@@ -1136,9 +1134,53 @@ impl SoftRunner {
         self.adv_reports_dropped
     }
 
+    /// §4.3.3: a directed advertisement is ignored unless TargetA is this
+    /// scanner's address, or an RPA the local IRK resolves.
+    fn directed_to_self(&self, pdu: &scan::Pdu<'_>) -> bool {
+        let Some(target) = pdu.target_a() else {
+            return false;
+        };
+        let (own, own_random) = match self.scan.own_addr_type {
+            1 => (self.random_addr.unwrap_or([0; 6]), true),
+            _ => (self.bd_addr, false),
+        };
+        if pdu.rx_add() == own_random && *target == own {
+            return true;
+        }
+        // Only a random TargetA can be an RPA (Core Vol 6 Part B §4.3.3).
+        if !pdu.rx_add() || !self.privacy.enabled() {
+            return false;
+        }
+        let Some(adv_a) = pdu.adv_a() else {
+            return false;
+        };
+        // §4.7: resolve TargetA with the record used for AdvA.
+        let (peer_kind, peer_identity) = if pdu.tx_add() {
+            match self.privacy.resolve(*adv_a) {
+                Some(identity) => identity,
+                // Two unpaired RPAs cannot satisfy §4.7's same-record rule.
+                None if crate::ll::privacy::is_resolvable(*adv_a) => return false,
+                None => (1, *adv_a),
+            }
+        } else {
+            (0, *adv_a)
+        };
+        self.privacy
+            .resolve_local_for(peer_kind, peer_identity, *target)
+    }
+
+    /// Resolve AdvA to the identity used for filtering and duplicate checks.
+    fn scan_device(&self, random: bool, addr: [u8; 6]) -> (u8, [u8; 6], bool) {
+        if random && self.privacy.enabled() {
+            if let Some((kind, identity)) = self.privacy.resolve(addr) {
+                return (kind, identity, true);
+            }
+        }
+        (u8::from(random), addr, false)
+    }
+
     /// Queue one HCI Advertising Report for a CRC-valid legacy PDU.
-    /// Returns false when scan is disabled, the type is not reportable, or
-    /// the event queue is full. Scan reports are droppable diagnostics.
+    /// Returns false when scanning, filtering or the event queue rejects it.
     pub fn push_adv_report(&mut self, pdu: &scan::Pdu<'_>, rssi: i8) -> bool {
         if !self.scan.enabled || !self.bridge.le_event_enabled(2) {
             return false;
@@ -1163,16 +1205,27 @@ impl SoftRunner {
             | scan::PduType::ScanRsp => pdu.payload().get(6..).unwrap_or(&[]),
             _ => &[],
         };
-        let random = pdu.tx_add();
-        if self.scan.filter_duplicates && self.dedup.contains(random, adv_a, data) {
+        if pdu.pdu_type() == scan::PduType::AdvDirectInd && !self.directed_to_self(pdu) {
+            return false;
+        }
+        let (kind, addr, resolved) = self.scan_device(pdu.tx_add(), adv_a);
+        // Network-mode peers with a peer IRK are accepted only via an RPA.
+        if !resolved && self.privacy.blocks_identity(kind, addr) {
+            return false;
+        }
+        if self.scan.filter_policy == 1 && !self.privacy.fal_contains(kind, addr) {
+            return false;
+        }
+        if self.scan.filter_duplicates && self.dedup.contains(kind, addr) {
             return false;
         }
         let mut parameters = [0u8; 2 + 10 + scan::MAX_LEGACY_ADV_PAYLOAD];
         parameters[0] = 0x02; // LE Advertising Report
         parameters[1] = 1; // one report
         parameters[2] = event_type;
-        parameters[3] = u8::from(pdu.tx_add());
-        parameters[4..10].copy_from_slice(&adv_a);
+        // Resolved peers are reported as identity addresses (§7.7.65.2).
+        parameters[3] = if resolved { kind + 2 } else { kind };
+        parameters[4..10].copy_from_slice(&addr);
         parameters[10] = data.len() as u8;
         parameters[11..11 + data.len()].copy_from_slice(data);
         parameters[11 + data.len()] = rssi as u8;
@@ -1184,11 +1237,9 @@ impl SoftRunner {
             self.adv_reports_dropped = self.adv_reports_dropped.wrapping_add(1);
             return false;
         }
-        if self.scan.filter_duplicates {
-            // Only delivered reports open the duplicate window; a report lost
-            // to a full queue must still be reportable next time.
-            self.dedup.remember(random, adv_a, data);
-        }
+        // Only delivered reports open the duplicate window; a report lost to a
+        // full queue must still be reportable next time.
+        self.dedup.remember(kind, addr);
         true
     }
 
@@ -1846,22 +1897,34 @@ impl SoftRunner {
             // LE Set Scan Enable. Enabled scanning is refused only when no
             // free slot or initiator is left; the RF owner schedules the
             // window in its gaps.
-            0x200c if params.len() == 2 && params.iter().all(|value| *value <= 1) => {
+            0x200c if params.len() == 2 && params[0] <= 1 && (params[0] == 0 || params[1] <= 1) => {
                 let enable = params[0] != 0;
+                let was_enabled = self.scan.enabled;
                 if enable && (self.all_links_connected() || self.pending_connect.is_some()) {
                     Err(HCI_COMMAND_DISALLOWED)
+                } else if enable && self.scan.own_addr_type == 1 && self.random_addr.is_none() {
+                    // §7.8.11: a random scan address must be initialized first.
+                    Err(HCI_INVALID_PARAMETERS)
                 } else {
                     if enable {
                         self.sync_adv_addr(false);
                     }
                     self.scan.enabled = enable;
-                    self.scan.filter_duplicates = params[1] != 0;
-                    // Core 5.4 Vol 6 Part B §4.4.3: the duplicate window ends
-                    // whenever scanning is enabled or disabled.
-                    self.dedup.clear();
+                    if enable {
+                        // §7.8.11: Filter_Duplicates is ignored on disable.
+                        self.scan.filter_duplicates = params[1] != 0;
+                    }
+                    // The window spans one Scanning state (§4.4.3.5); only
+                    // entering or leaving it resets.
+                    if !enable || !was_enabled {
+                        self.dedup.clear();
+                    }
                     Ok(&[][..])
                 }
             }
+            // A known opcode with a reserved value or bad length is an
+            // invalid parameter, not an unknown command.
+            0x200c => Err(HCI_INVALID_PARAMETERS),
             // LE Create Connection Cancel — no pending initiation is a
             // synchronous Command Complete with Command Disallowed
             // (Core 5.4 Vol 4 Part E §7.8.13), not Command Status.
@@ -2011,9 +2074,9 @@ impl SoftRunner {
             || !(0x0004..=0x4000).contains(&window)
             || window > interval
             || params[5] > 1
-            // Scanning filter policies 1..=3 are not implemented; rejecting
-            // them beats silently scanning unfiltered.
-            || params[6] != 0
+            // 0x02/0x03 need the optional Extended Scanner Filter Policies
+            // feature (feature bit 7), which this controller does not advertise.
+            || params[6] > 1
         {
             return Err(HCI_INVALID_PARAMETERS);
         }
@@ -2025,6 +2088,8 @@ impl SoftRunner {
         self.scan.active = false;
         self.scan.interval_slots = interval;
         self.scan.window_slots = window;
+        self.scan.own_addr_type = params[5];
+        self.scan.filter_policy = params[6];
         Ok(&[])
     }
 
@@ -3718,24 +3783,175 @@ mod tests {
     }
 
     #[test]
-    fn scan_filter_policies_are_rejected() {
+    fn scan_filter_policies_zero_and_one_are_accepted() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
         let mut params = scan_params();
 
         pollster::block_on(async {
-            for policy in 1u8..=3 {
+            for policy in 0u8..=1 {
+                params[6] = policy;
+                inject_cmd(0x200b, &params);
+                runner.serve_one().await;
+                expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            }
+            assert_eq!(runner.scan_state().filter_policy, 1);
+            // Extended policies need feature bit 7; this build lacks it.
+            for policy in 2u8..=3 {
                 params[6] = policy;
                 inject_cmd(0x200b, &params);
                 runner.serve_one().await;
                 expect_command_complete(0x200b, HCI_INVALID_PARAMETERS, &[]);
             }
-            params[6] = 0;
+        });
+    }
+
+    #[test]
+    fn scan_filter_policy_one_uses_the_accept_list() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        let mut params = scan_params();
+        params[6] = 1;
+        let member = [0u8, 1, 2, 3, 4, 5, 6];
+
+        pollster::block_on(async {
+            inject_cmd(0x2011, &member);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_SUCCESS, &[]);
             inject_cmd(0x200b, &params);
             runner.serve_one().await;
             expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+
+            // A filtered scanner pins the list (§7.8.15–7.8.17).
+            inject_cmd(0x2011, &[0u8, 7, 8, 9, 10, 11, 12]);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_COMMAND_DISALLOWED, &[]);
         });
+
+        let mut dma = [0u8; 8];
+        dma[0] = 0x00;
+        dma[1] = 6;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        dma[2..8].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // Once scanning stops, the list is editable again.
+        drain_controller(&mut runner);
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x2011, &[0u8, 7, 8, 9, 10, 11, 12]);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_SUCCESS, &[]);
+        });
+    }
+
+    #[test]
+    fn directed_adv_is_reported_only_when_targeted() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+
+        pollster::block_on(async {
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        // ADV_DIRECT_IND: AdvA public, TargetA = this scanner's random address.
+        let mut dma = [0u8; 14];
+        dma[0] = 0x01 | 0x80;
+        dma[1] = 12;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        dma[8..14].copy_from_slice(&[0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let payload = packet.payload();
+        assert_eq!(payload[2], 0x02);
+        assert_eq!(payload[4], 0x01); // ADV_DIRECT_IND
+        assert_eq!(payload[12], 0, "directed reports carry no data");
+
+        // Another target address is not this scanner.
+        dma[13] = 0x22;
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        // Same bytes but a public TargetA does not match a random own address.
+        dma[0] = 0x01;
+        dma[13] = 0x21;
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
+    fn directed_adv_rpa_target_needs_local_resolution() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        // Seed the local IRK through the default resolving-list entry.
+        let mut add = [0u8; 39];
+        add[23..39].fill(0x22);
+        let prand = crate::ll::privacy::prand_from([0x12, 0x34, 0x56]).unwrap();
+        let rpa = crate::ll::privacy::rpa_from(&[0x22; 16], prand);
+        let mut dma = [0u8; 14];
+        dma[0] = 0x01 | 0x80;
+        dma[1] = 12;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        dma[8..14].copy_from_slice(&rpa);
+
+        pollster::block_on(async {
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // A public TargetA is never resolved, even with RPA-like bits.
+        dma[0] = 0x01;
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // Two unpaired RPAs cannot share a record (§4.7): the AdvA RPA does
+        // not resolve, so the TargetA must not be accepted with a global key.
+        dma[0] = 0x01 | 0x40 | 0x80;
+        dma[2..8].copy_from_slice(&[0x44, 0x55, 0x66, 0x12, 0x34, 0x56]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        dma[0] = 0x01 | 0x80;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+
+        // Resolution off: an RPA TargetA is not this public scanner address.
+        drain_controller(&mut runner);
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
     }
 
     #[test]
@@ -4387,7 +4603,7 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "small-ram"))]
-    fn filter_duplicates_suppresses_only_identical_reports() {
+    fn filter_duplicates_suppresses_by_device_address() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
@@ -4412,17 +4628,26 @@ mod tests {
         assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
         assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
 
-        // Same address, changed payload: a new report.
+        // §4.4.3.5: changed payload from the same address is still a duplicate.
         dma[18] = b'2';
-        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
 
         // Same payload, another advertiser: a new report.
         dma[2..8].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
         dma[18] = b'1';
         assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
 
-        // Disabling resets the window, so the first report is deliverable.
+        // Re-enabling while already scanning keeps the window.
         drain_controller(&mut runner);
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // Disabling leaves the Scanning state, so the window starts again.
         pollster::block_on(async {
             inject_cmd(0x200c, &[0, 1]);
             runner.serve_one().await;
@@ -4431,9 +4656,214 @@ mod tests {
             runner.serve_one().await;
             expect_command_complete(0x200c, HCI_SUCCESS, &[]);
         });
-        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
         assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
         assert!(runner.scan_state().filter_duplicates);
+    }
+
+    #[test]
+    #[cfg(not(feature = "small-ram"))]
+    fn filter_duplicates_retains_the_window_across_a_mode_change() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+
+        pollster::block_on(async {
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 19];
+        dma[0] = 0x00;
+        dma[1] = 17;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        dma[8] = 10;
+        dma[9] = 0x09;
+        dma[10..19].copy_from_slice(b"wch585-c1");
+        // Filtering off: the report is delivered and still opens the window.
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        drain_controller(&mut runner);
+
+        pollster::block_on(async {
+            // §7.8.11: a redundant enable applies the new setting.
+            inject_cmd(0x200c, &[1, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.scan_state().filter_duplicates);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // Disable ignores Filter_Duplicates and leaves the Scanning state.
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.scan_state().filter_duplicates);
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
+    #[cfg(not(feature = "small-ram"))]
+    fn filter_duplicates_keeps_one_slot_per_device() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+
+        pollster::block_on(async {
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 19];
+        dma[0] = 0x00;
+        dma[1] = 17;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        dma[8] = 10;
+        dma[9] = 0x09;
+        dma[10..19].copy_from_slice(b"wch585-c1");
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        drain_controller(&mut runner);
+
+        dma[2..8].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        for _ in 0..4 {
+            assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+            drain_controller(&mut runner);
+        }
+
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        // Repeats must not evict the first device from the window.
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        dma[2..8].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
+    fn network_mode_identity_advertisement_is_not_reported() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        let identity = [1, 2, 3, 4, 5, 6];
+        let mut add = [0u8; 39];
+        add[1..7].copy_from_slice(&identity);
+        add[7..23].fill(0x11); // non-zero peer IRK, network mode by default
+
+        pollster::block_on(async {
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 19];
+        dma[0] = 0x00;
+        dma[1] = 17;
+        dma[2..8].copy_from_slice(&identity);
+        dma[8] = 10;
+        dma[9] = 0x09;
+        dma[10..19].copy_from_slice(b"wch585-c1");
+        // §4.7: network mode accepts only an RPA from this peer.
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        let mut mode = [0u8; 8];
+        mode[1..7].copy_from_slice(&identity);
+        mode[7] = 1; // device privacy mode
+        pollster::block_on(async {
+            inject_cmd(0x204e, &mode);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
+    fn directed_target_uses_the_record_paired_with_the_advertiser() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        let peer_a = [1, 2, 3, 4, 5, 6];
+        let peer_b = [7, 8, 9, 10, 11, 12];
+        let mut add_a = [0u8; 39];
+        add_a[1..7].copy_from_slice(&peer_a);
+        add_a[7..23].fill(0x11);
+        let mut add_b = [0u8; 39];
+        add_b[1..7].copy_from_slice(&peer_b);
+        add_b[7..23].fill(0x33);
+        add_b[23..39].fill(0x22);
+        let prand = crate::ll::privacy::prand_from([0x12, 0x34, 0x56]).unwrap();
+        let target = crate::ll::privacy::rpa_from(&[0x22; 16], prand);
+        let mut mode_a = [0u8; 8];
+        mode_a[1..7].copy_from_slice(&peer_a);
+        mode_a[7] = 1;
+        let mut mode_b = [0u8; 8];
+        mode_b[1..7].copy_from_slice(&peer_b);
+        mode_b[7] = 1;
+
+        pollster::block_on(async {
+            inject_cmd(0x2027, &add_a);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            inject_cmd(0x2027, &add_b);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            // Device mode so the identity advertisements reach the target check.
+            inject_cmd(0x204e, &mode_a);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+            inject_cmd(0x204e, &mode_b);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 14];
+        dma[0] = 0x01 | 0x80;
+        dma[1] = 12;
+        dma[2..8].copy_from_slice(&peer_a);
+        dma[8..14].copy_from_slice(&target);
+        // A's record has a zero local IRK: B's key must not resolve it.
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        dma[2..8].copy_from_slice(&peer_b);
+        // B's record pairs this local IRK with the TargetA.
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
     }
 
     #[test]
@@ -4452,6 +4882,11 @@ mod tests {
         });
         let request = runner.pending_connect().unwrap();
         assert!(request.use_accept_list);
+        pollster::block_on(async {
+            inject_cmd(0x2011, &[0, 1, 2, 3, 4, 5, 6]);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_COMMAND_DISALLOWED, &[]);
+        });
         runner.clear_pending_connect();
 
         params[4] = 2;
@@ -4573,6 +5008,29 @@ mod tests {
             inject_cmd(0x200e, &[]);
             runner.serve_one().await;
             expect_command_complete(0x200e, HCI_COMMAND_DISALLOWED, &[]);
+        });
+    }
+
+    #[test]
+    fn scan_enable_rejects_reserved_filter_duplicates() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_INVALID_PARAMETERS, &[]);
+            assert!(!runner.scan_state().enabled);
+
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            // §7.8.11: the ignored field must not block a disable.
+            inject_cmd(0x200c, &[0, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            assert!(!runner.scan_state().enabled);
         });
     }
 

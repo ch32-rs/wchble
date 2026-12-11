@@ -523,13 +523,18 @@ features by product demand. Details and evidence stay in the sections below;
 this is the entry point. Items marked “code landed” still need gate evidence.
 
 1. **Must fix — accepted behavior is incomplete or wrong.**
-   - Issue #9 B6 residue: under policy 0, Filter_Duplicates and directed-ADV
-     target filtering are still accepted but not applied. Initiator **policy 1
-     already uses the accept list and ignores Peer_Address (PR #35)**; scan
-     policies 1–3 and initiator policies 2–3 still return `0x12`. Remaining
-     acceptance: Filter_Duplicates on hardware and directed ADV observed with
-     event type `0x01`. (**Issue #9** A2/B1 were fixed in PR #10 — not Phase 1
-     A2/B1.)
+   - Issue #9 B6 residue: scan policy 0 now applies Filter_Duplicates by
+     device address and ignores directed advertising not addressed to this
+     scanner; scan policy 1 applies the Filter Accept List, and the list is
+     locked while scanning. **Initiator policy 1 already uses the accept list
+     and ignores Peer_Address (PR #35)**; scan policies 2–3 and initiator
+     policies 2–3 still return `0x12`. Filter_Duplicates and policy-1
+     accept-list filtering were observed on CH585 hardware on 2026-12-10
+     (`local-docs/results/ch585-scan-filter-20261210/`); a directed ADV with
+     event type `0x01` was observed on 2026-12-11 (335 matching / 0 wrong
+     TargetA, no sniffer capture). The row stays open for the full policy-0
+     row and common gate evidence.
+     (**Issue #9** A2/B1 were fixed in PR #10 — not Phase 1 A2/B1.)
    - X3.3 / Phase 1 A2 acceptance gap: the controller-level ACL credit ledger
      landed in PR #35 and is covered offline; end-to-end hardware streaming
      (≥10k fragments both ways across two handles) is still missing. Outbound
@@ -575,7 +580,7 @@ milestone **open**. Merge ≠ gate closure.
 - **PASS** (archived evidence): B1, B2, C2, C3, A3; A1 initiator policy 1 on
   hardware; A2 offline ledger fixture.
 - **OPEN:** C1; D1 parameter-request clause; C4 hardware; A1 Filter_Duplicates
-  hardware row and directed ADV observation; A2 hardware streaming.
+  hardware row; A2 hardware streaming.
 - Local scoreboard (not in git):
   `local-docs/results/phase1-status-20261125.md`.
 
@@ -618,14 +623,37 @@ engineering-grade real-device bring-up, not a certification claim.
 
 - **A1 — HCI policy matrix.** Every scan/initiator policy value is either
   applied exactly as specified or rejected with `0x12`; no value is accepted
-  silently. Required rows: scan policy 0 with Filter_Duplicates (an exact
-  duplicate address+payload is suppressed, a changed payload or a second
-  device is still reported, and the cache resets when scanning is disabled);
-  initiator policy 1 connects to a device from the accept list and ignores
-  Peer_Address; scan policies 1–3 and initiator policies 2–3 are rejected with
-  `0x12`. Directed advertising under policy 0 is delivered with event type
-  `0x01`; target filtering exists only in the rejected policies. PASS = 100%
-  of matrix rows, with the applied rows also observed on hardware.
+  silently. Required rows: scan policy 0 with Filter_Duplicates (a repeated
+  device address is suppressed even when its payload changed, a second device
+  is still reported, and the window resets only when scanning leaves the
+  Scanning state); scan policy 1 reports only devices in the Filter Accept
+  List, which is locked while active; initiator policy 1 connects to a device
+  from the accept list and ignores Peer_Address; scan policies 2–3 are rejected
+  with `0x12` because Extended Scanner Filter Policies is not advertised, and
+  initiator policies 2–3 are reserved values also rejected with `0x12`.
+  Directed advertising is delivered with event type `0x01` only when TargetA
+  matches this scanner, under every policy (§4.3.3).
+  PASS = 100% of matrix rows, with the applied rows also observed on hardware.
+  Status 2026-12-11: host tests cover the applied rows, duplicate retention
+  across a Filter_Duplicates change, the same-record TargetA rule and
+  network-mode identity admission, but not every policy/role combination;
+  suppression is bounded by the four-entry cache. On CH585 hardware policy 1
+  with/without accept-list membership and Filter_Duplicates on/off were
+  observed (`local-docs/results/ch585-scan-filter-20261210/`). A follow-up
+  round (`local-docs/results/ch585-scan-filter-20261211/`) recorded 335
+  Host-decoded directed reports with a matching TargetA and 0 with a wrong
+  one, one report in each of two 5 s windows separated by stop/re-enable
+  under policy 1, and 1 delivered / 1747 rejected pushes on the current
+  library. FAL modification rejection while scanning and directed behavior
+  under policy 1 remain host-only. Policy 0 repeated suppression is still
+  not clean on the bench:
+  repeated reports are consistent with four-slot cache eviction in the
+  office RF environment, but eviction was not directly traced; only
+  second-device name matches and generic reject counts were observed. Policy
+  2–3 rejection has host evidence only; the gate requires board observation
+  for applied rows, not rejected ones. A1 is not PASS because the full
+  policy-0 applied row and the common recorded-image evidence are incomplete,
+  not because of the rejection rows.
 - **A2 — ACL credit conservation.** With a central and a peripheral link
   active concurrently, move at least 10,000 LL fragments both ways (Host ACL
   packets fragmented to the negotiated air length). For each handle, the sum
@@ -742,15 +770,58 @@ periodic/PAwR/ISO and the other optional features.
   Current-tree P3/C1/reconnect/fresh-pair rounds pass, but none exercised a
   connection-update instant across the old deadline; air fixed-point evidence
   for the instant boundary is still pending.
-- [ ] **B6 — scan/filter policy application.** Under policy 0, Filter_Duplicates
-  and directed-ADV target filtering are still accepted but not applied.
-  Initiator policy 1 already matches the accept list and ignores Peer_Address
-  (PR #35; Phase 1 A1 policy-1 hardware row). Scan policies 1–3 and initiator
-  policies 2–3 return `0x12` (S4b). Remaining: Filter_Duplicates observed on
-  hardware and directed ADV delivered with event type `0x01`. Tests:
-  `scan_filter_policies_are_rejected`,
+- [ ] **B6 — scan/filter policy application.** Policy 0 now applies
+  Filter_Duplicates by device address (§4.4.3.5: a changed payload from the
+  same address is still a duplicate) and ignores directed advertising not
+  addressed to this scanner (§4.3.3). The duplicate window spans the Scanning
+  state and survives a Filter_Duplicates change; it is held in a four-entry
+  round-robin cache with one slot per distinct device, so eviction is an
+  implementation limit, not a window reset. Policy 1 applies the Filter Accept List and locks the list while
+  scanning; scan policies 2–3 return `0x12` because Extended Scanner Filter
+  Policies (feature bit 7) is not advertised. With resolution enabled,
+  network-mode identity advertisements are rejected (§4.7); TargetA is
+  resolved with the record paired with a listed AdvA, and an unlisted
+  public/identity AdvA falls back to the global local IRK. Initiator policy 1 already
+  matches the accept list and ignores Peer_Address (PR #35; Phase 1 A1
+  policy-1 hardware row); initiator policies 2–3 still return `0x12` (S4b).
+
+  Hardware evidence (2026-12-10, CH585 `ch585-central` scan-a1 images with a
+  CH573 `ch573-adv` source, `local-docs/results/ch585-scan-filter-20261210/`):
+  policy 1 with the CH573 address in the Filter Accept List delivered 372
+  reports with Filter_Duplicates off and 1 report with it on (1417 pushes
+  filtered by policy or duplicates); the same policy with an accept list
+  without that address delivered 0 reports (1282 pushes filtered). Filters
+  ran in the controller report path; `HOST_STATS[3]/[4]` and `STATS[58]/[60]`
+  read back as expected. The 2026-12-11 round
+  (`local-docs/results/ch585-scan-filter-20261211/`) added a CH573
+  `ADV_DIRECT_IND` emitter: the Host decoded 335 directed reports with a
+  matching TargetA and 0 with a wrong one (event type `0x01`; no sniffer
+  capture). A policy-1 two-window run recorded one report in each 5 s window
+  after stop/re-enable, and the current-library dedup run recorded 1
+  delivered / 1747 rejected pushes (generic count). Policy 0 repeated
+  suppression remains unproven on the bench: repeated reports are consistent
+  with four-slot cache eviction in the office RF environment (140 `wch573`
+  name matches in 10 s), but eviction was not directly traced; only
+  second-device name matches (`HOST_STATS[14]=47`, saved tail read) and
+  generic reject counts were observed. Name matches are not unique device
+  counts. Tests: `filter_duplicates_suppresses_by_device_address`,
+  `filter_duplicates_retains_the_window_across_a_mode_change`,
+  `network_mode_identity_advertisement_is_not_reported`,
+  `directed_target_uses_the_record_paired_with_the_advertiser`,
+  `scan_filter_policy_one_uses_the_accept_list`,
+  `directed_adv_is_reported_only_when_targeted`,
+  `directed_adv_rpa_target_needs_local_resolution`,
+  `scan_filter_policies_zero_and_one_are_accepted`,
   `create_connection_rejects_invalid_parameters`,
   `initiator_policy_one_uses_the_accept_list`.
+- [ ] **B6b — initiator with resolved identity addresses.** With address
+  resolution enabled, advertising reports use Address_Type 0x02/0x03
+  (§7.7.65.2), but LE Create Connection accepts only Peer_Address_Type 0x00/0x01
+  and the examples' initiator matches AdvA raw. A Host that resolves a peer and
+  then connects cannot use the reported identity address; the path needs
+  initiator-side identity matching (resolve AdvA, compare the identity, keep
+  the on-air address for CONNECT_IND) and a decision on 0x02/0x03 handling.
+  No current example enables resolution, so this is latent.
 - [x] **B7 — HCI state restrictions.** Set Random Address now returns Command
   Disallowed while advertising, scanning or initiating (§7.8.4), and Set Scan
   Parameters while scanning (§7.8.10). Test:

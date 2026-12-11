@@ -28,6 +28,11 @@ const OWN_ADDR: [u8; 6] = [0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x73];
 const ADV_INTERVAL_SLOTS: u16 = 0x20; // 20 ms
 const LOG_EVERY: u32 = 50;
 
+#[cfg(feature = "directed")]
+const DIRECT_TARGET: [u8; 6] = [0x21, 0x00, 0x00, 0xEE, 0xFF, 0xC1];
+#[cfg(feature = "directed-miss")]
+const DIRECT_TARGET: [u8; 6] = [0x21, 0x00, 0x00, 0xEE, 0xFF, 0xC2];
+
 /// TX power from `CH573_ADV_TX_POWER` at build time (default 0 dBm).
 fn tx_power() -> (TxPower, &'static str) {
     match option_env!("CH573_ADV_TX_POWER") {
@@ -149,21 +154,43 @@ fn main() -> ! {
     adv.interval_slots = ADV_INTERVAL_SLOTS;
     adv.channel_map = 0x07;
     adv.chsel = false;
-    let ad = [
-        0x02, 0x01, 0x06, // Flags: LE General Discoverable
-        0x07, 0x09, b'w', b'c', b'h', b'5', b'7', b'3',
-    ];
-    if !adv.set_adv_data(ad.len() as u8, &ad) {
-        info!("adv data too long");
-        loop {}
+    #[cfg(not(any(feature = "directed", feature = "directed-miss")))]
+    {
+        let ad = [
+            0x02, 0x01, 0x06, // Flags: LE General Discoverable
+            0x07, 0x09, b'w', b'c', b'h', b'5', b'7', b'3',
+        ];
+        if !adv.set_adv_data(ad.len() as u8, &ad) {
+            info!("adv data too long");
+            loop {}
+        }
     }
 
     // SAFETY: single-threaded; the TX buffer is reused each event.
     let frame = unsafe { &mut *TX_FRAME.0.get() };
-    let Some(n) = adv.build_adv_ind(&mut frame[..]) else {
-        info!("ADV_IND build failed");
-        loop {}
+    #[cfg(any(feature = "directed", feature = "directed-miss"))]
+    let n = {
+        frame[0] = 0x01 | 0x40 | 0x80; // ADV_DIRECT_IND, TxAdd=1, RxAdd=1
+        frame[1] = 12;
+        frame[2..8].copy_from_slice(&OWN_ADDR);
+        frame[8..14].copy_from_slice(&DIRECT_TARGET);
+        14
     };
+    #[cfg(not(any(feature = "directed", feature = "directed-miss")))]
+    let n = {
+        let Some(n) = adv.build_adv_ind(&mut frame[..]) else {
+            info!("ADV_IND build failed");
+            loop {}
+        };
+        n
+    };
+    #[cfg(any(feature = "directed", feature = "directed-miss"))]
+    info!(
+        "ADV_DIRECT_IND len={=usize} interval_us={=u32}",
+        n,
+        adv.interval_us()
+    );
+    #[cfg(not(any(feature = "directed", feature = "directed-miss")))]
     info!(
         "ADV_IND len={=usize} interval_us={=u32} channels={=usize}",
         n,
