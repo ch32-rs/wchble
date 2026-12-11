@@ -7,6 +7,9 @@
 /// Maximum payload of a legacy advertising-channel PDU (Core Vol 6 Part B).
 pub const MAX_LEGACY_ADV_PAYLOAD: usize = 37;
 
+/// Maximum payload of an extended advertising PDU (Length is one octet).
+pub const MAX_EXT_ADV_PAYLOAD: usize = 255;
+
 /// Legacy advertising-channel PDU types (`header[3:0]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -87,13 +90,19 @@ impl<'a> Pdu<'a> {
     /// Parse the DMA buffer after a completed RX.
     ///
     /// `dma` is `[header, length, payload..]`. Returns `None` on CRC failure,
-    /// a length above the legacy maximum, or a truncated buffer.
+    /// a length above the PDU maximum, or a truncated buffer. Extended PDUs
+    /// (type `0b0111`) may carry up to 255 payload octets.
     pub fn parse(dma: &'a [u8], crc_ok: bool) -> Option<Self> {
         if !crc_ok || dma.len() < 2 {
             return None;
         }
         let len = usize::from(dma[1]);
-        if len > MAX_LEGACY_ADV_PAYLOAD || len + 2 > dma.len() {
+        let max = if dma[0] & 0x0f == 0x07 {
+            MAX_EXT_ADV_PAYLOAD
+        } else {
+            MAX_LEGACY_ADV_PAYLOAD
+        };
+        if len > max || len + 2 > dma.len() {
             return None;
         }
         Some(Self {
@@ -176,6 +185,208 @@ impl<'a> Pdu<'a> {
             .find(|ad| ad.ad_type == 0xff)
             .map(|ad| ad.data)
     }
+
+    /// Decode the extended header of an `ADV_EXT_IND`/AUX PDU.
+    ///
+    /// Returns `None` for a legacy type or a truncated/inconsistent extended
+    /// header. The helper is channel-agnostic: primary `ADV_EXT_IND` and
+    /// secondary `AUX_ADV_IND`/`AUX_CHAIN_IND` share PDU type `0b0111`.
+    pub fn ext_header(&self) -> Option<ExtHeader<'a>> {
+        if self.pdu_type() != PduType::AdvExtInd {
+            return None;
+        }
+        let payload = self.payload;
+        let first = *payload.first()?;
+        let ext_len = usize::from(first & 0x3f);
+        if payload.len() < 1 + ext_len {
+            return None;
+        }
+        let mut rest = &payload[1..1 + ext_len];
+        let data = &payload[1 + ext_len..];
+        let flags = *split(&mut rest, 1)?.first()?;
+
+        let adv_a = if flags & 0x01 != 0 {
+            Some(array6(split(&mut rest, 6)?)?)
+        } else {
+            None
+        };
+        let target_a = if flags & 0x02 != 0 {
+            Some(array6(split(&mut rest, 6)?)?)
+        } else {
+            None
+        };
+        if flags & 0x04 != 0 {
+            // CTEInfo is one octet and not decoded here.
+            split(&mut rest, 1)?;
+        }
+        let adi = if flags & 0x08 != 0 {
+            let field = split(&mut rest, 2)?;
+            Some(u16::from_le_bytes([field[0], field[1]]))
+        } else {
+            None
+        };
+        let aux_ptr = if flags & 0x10 != 0 {
+            let field = split(&mut rest, 3)?;
+            Some(AuxPtr::parse([field[0], field[1], field[2]]))
+        } else {
+            None
+        };
+        let sync_info = if flags & 0x20 != 0 {
+            Some(split(&mut rest, 18)?.try_into().ok()?)
+        } else {
+            None
+        };
+        let tx_power = if flags & 0x40 != 0 {
+            Some(*split(&mut rest, 1)?.first()? as i8)
+        } else {
+            None
+        };
+        // ACAD runs to the end of the extended header; without the flag no
+        // trailing octets are defined.
+        let acad = if flags & 0x80 != 0 {
+            let field = rest;
+            rest = &[];
+            field
+        } else {
+            &[][..]
+        };
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(ExtHeader {
+            adv_mode: first >> 6,
+            tx_add: self.tx_add(),
+            rx_add: self.rx_add(),
+            adv_a,
+            target_a,
+            adi,
+            aux_ptr,
+            sync_info,
+            tx_power,
+            acad,
+            data,
+        })
+    }
+}
+
+/// Split `n` octets off the front of `rest`, advancing it.
+fn split<'b>(rest: &mut &'b [u8], n: usize) -> Option<&'b [u8]> {
+    if rest.len() < n {
+        return None;
+    }
+    let (head, tail) = rest.split_at(n);
+    *rest = tail;
+    Some(head)
+}
+
+fn array6(bytes: &[u8]) -> Option<[u8; 6]> {
+    bytes.try_into().ok()
+}
+
+/// AuxPtr field (Core Vol 6 Part B §2.3.4.5): 24-bit little-endian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AuxPtr {
+    /// Auxiliary channel index (0–36).
+    pub channel: u8,
+    /// CA: 0 = 51–500 ppm, 1 = 0–50 ppm.
+    pub clock_accuracy: bool,
+    /// Offset unit: `false` = 30 µs, `true` = 300 µs.
+    pub offset_units_300us: bool,
+    /// Unit count to the auxiliary packet start.
+    pub offset: u16,
+    /// Aux PHY per Table 2.16: 0 = 1M, 1 = 2M, 2 = Coded.
+    pub phy: u8,
+}
+
+impl AuxPtr {
+    pub const fn parse(bytes: [u8; 3]) -> Self {
+        let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+        Self {
+            channel: (raw & 0x3f) as u8,
+            clock_accuracy: (raw >> 6) & 1 != 0,
+            offset_units_300us: (raw >> 7) & 1 != 0,
+            offset: ((raw >> 8) & 0x1fff) as u16,
+            phy: ((raw >> 21) & 0x07) as u8,
+        }
+    }
+
+    pub const fn unit_us(&self) -> u32 {
+        if self.offset_units_300us {
+            300
+        } else {
+            30
+        }
+    }
+
+    pub const fn offset_us(&self) -> u32 {
+        self.offset as u32 * self.unit_us()
+    }
+}
+
+/// Decoded extended header fields of an extended advertising PDU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtHeader<'a> {
+    /// 0 = non-connectable/non-scannable, 1 = connectable, 2 = scannable.
+    pub adv_mode: u8,
+    pub tx_add: bool,
+    pub rx_add: bool,
+    pub adv_a: Option<[u8; 6]>,
+    pub target_a: Option<[u8; 6]>,
+    /// Advertising Data Info: SID in the high nibble, DID in the low 12 bits.
+    pub adi: Option<u16>,
+    pub aux_ptr: Option<AuxPtr>,
+    pub sync_info: Option<&'a [u8; 18]>,
+    pub tx_power: Option<i8>,
+    pub acad: &'a [u8],
+    /// AdvData after the extended header.
+    pub data: &'a [u8],
+}
+
+impl<'a> ExtHeader<'a> {
+    pub fn adv_sid(&self) -> Option<u8> {
+        self.adi.map(|adi| (adi >> 12) as u8)
+    }
+
+    pub fn did(&self) -> Option<u16> {
+        self.adi.map(|adi| adi & 0x0fff)
+    }
+
+    pub fn ad_structures(&self) -> AdStructures<'a> {
+        AdStructures {
+            remaining: self.data,
+        }
+    }
+
+    pub fn local_name(&self) -> Option<&'a [u8]> {
+        self.ad_structures()
+            .find(|ad| ad.ad_type == 0x08 || ad.ad_type == 0x09)
+            .map(|ad| ad.data)
+    }
+
+    pub fn manufacturer_data(&self) -> Option<&'a [u8]> {
+        self.ad_structures()
+            .find(|ad| ad.ad_type == 0xff)
+            .map(|ad| ad.data)
+    }
+}
+
+/// One assembled extended advertising report for the HCI encoder.
+///
+/// The RF owner follows AuxPtr and concatenates any AUX_CHAIN_IND data into
+/// `data`; the HCI layer only validates identity and encodes the event.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtReport<'a> {
+    pub primary: ExtHeader<'a>,
+    pub secondary: Option<ExtHeader<'a>>,
+    pub data: &'a [u8],
+    /// HCI PhyKind of the primary packet (1 = LE 1M).
+    pub primary_phy: u8,
+    /// HCI PhyKind of the AUX packet (0 = no auxiliary packet).
+    pub secondary_phy: u8,
+    /// 0 = complete, 1 = more data to come, 2 = truncated.
+    pub data_status: u8,
+    pub rssi: i8,
 }
 
 /// Build a legacy `SCAN_REQ` addressed to one advertiser.
@@ -491,5 +702,153 @@ mod tests {
         assert_eq!(pdu.target_a(), Some(&[2, 2, 2, 2, 2, 2]));
         assert_eq!(pdu.ad_structures().count(), 0);
         assert_eq!(pdu.local_name(), None);
+    }
+
+    fn ext_pdu(header: u8, payload: &[u8]) -> [u8; 260] {
+        let mut dma = [0u8; 260];
+        dma[0] = header;
+        dma[1] = payload.len() as u8;
+        dma[2..2 + payload.len()].copy_from_slice(payload);
+        dma
+    }
+
+    #[test]
+    fn adv_ext_ind_decodes_adi_and_aux_ptr() {
+        // X2a primary: AdvMode 00b, ExtHdrLen 6, ADI|AuxPtr, no AdvA.
+        let payload = [0x06, 0x18, 0x23, 0x11, 0x19, 0x14, 0x00];
+        let dma = ext_pdu(0x47, &payload);
+        let pdu = Pdu::parse(&dma, true).unwrap();
+        assert_eq!(pdu.pdu_type(), PduType::AdvExtInd);
+        assert!(pdu.tx_add());
+        assert_eq!(pdu.adv_a(), None, "extended AdvA lives in the ext header");
+        assert_eq!(pdu.ad_structures().count(), 0);
+        let header = pdu.ext_header().unwrap();
+        assert_eq!(header.adv_mode, 0);
+        assert_eq!(header.adv_a, None);
+        assert_eq!(header.target_a, None);
+        assert_eq!(header.adi, Some(0x1123));
+        assert_eq!(header.adv_sid(), Some(1));
+        assert_eq!(header.did(), Some(0x123));
+        assert_eq!(header.data, &[]);
+        let aux = header.aux_ptr.unwrap();
+        assert_eq!(aux.channel, 25);
+        assert!(!aux.clock_accuracy);
+        assert!(!aux.offset_units_300us);
+        assert_eq!(aux.offset, 20);
+        assert_eq!(aux.unit_us(), 30);
+        assert_eq!(aux.offset_us(), 600);
+        assert_eq!(aux.phy, 0);
+    }
+
+    #[test]
+    fn aux_adv_ind_carries_adv_a_adi_and_data() {
+        let mut payload = [0u8; 2 + 9 + 12];
+        payload[0] = 0x09; // ExtHdrLen 9
+        payload[1] = 0x09; // AdvA | ADI
+        payload[2..8].copy_from_slice(&[0xC1, 0xFF, 0xEE, 0, 0, 0x2A]);
+        payload[8..10].copy_from_slice(&[0x23, 0x11]);
+        payload[10] = 0x0b;
+        payload[11] = 0x09;
+        payload[12..22].copy_from_slice(b"wch585-ext");
+        let dma = ext_pdu(0x47, &payload[..22]);
+        let pdu = Pdu::parse(&dma, true).unwrap();
+        let header = pdu.ext_header().unwrap();
+        assert_eq!(header.adv_a, Some([0xC1, 0xFF, 0xEE, 0, 0, 0x2A]));
+        assert_eq!(header.adi, Some(0x1123));
+        assert_eq!(header.local_name(), Some(&b"wch585-ext"[..]));
+        assert_eq!(header.aux_ptr, None);
+        assert_eq!(header.data.len(), 12);
+    }
+
+    #[test]
+    fn extended_payloads_may_exceed_the_legacy_limit() {
+        // Length 200 is legal for type 0x07 and still rejected for legacy
+        // types, which keeps a corrupt legacy header from parsing as data.
+        let mut dma = [0u8; 260];
+        dma[0] = 0x07;
+        dma[1] = 200;
+        dma[2] = 0x00; // ExtHdrLen 0 leaves the flags octet missing
+        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
+        dma[2] = 0x01;
+        dma[3] = 0x00; // flags only
+        assert!(Pdu::parse(&dma, true).is_some());
+        dma[0] = 0x00;
+        assert!(Pdu::parse(&dma, true).is_none());
+    }
+
+    #[test]
+    fn ext_header_rejects_truncated_and_trailing_bytes() {
+        let mut dma = ext_pdu(0x07, &[0x06, 0x18, 0x23, 0x11, 0x19, 0x14, 0x00]);
+        // ExtHdrLen larger than the payload.
+        dma[2] = 0x07;
+        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
+        // Flags promise fields the header does not contain.
+        dma[2] = 0x01;
+        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
+        // A completed header with an undeclared trailing octet.
+        dma[2] = 0x02;
+        dma[3] = 0x00;
+        dma[4] = 0xaa;
+        dma[1] = 6;
+        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
+        // ACAD consumes the trailing octets when declared.
+        dma[3] = 0x80;
+        let header = Pdu::parse(&dma, true).unwrap().ext_header().unwrap();
+        assert_eq!(header.acad, &[0xaa]);
+    }
+
+    #[test]
+    fn ext_header_field_order_and_optional_fields() {
+        let mut payload = [0u8; 2 + 33 + 2];
+        payload[0] = 33; // ExtHdrLen
+        payload[1] = 0xf9; // AdvA|ADI|AuxPtr|SyncInfo|TxPower|ACAD
+        payload[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        payload[8..10].copy_from_slice(&[0xff, 0x1f]); // SID 1, DID 0xfff
+        payload[10..13].copy_from_slice(&[0x24, 0x14, 0x20]); // ch 36, 20*30, 2M
+        payload[13..31].copy_from_slice(&[0x55; 18]);
+        payload[31] = 0xf4; // -12 dBm
+        payload[32..34].copy_from_slice(&[0x4d, 0x01]); // ACAD
+        payload[34] = 0x02;
+        payload[35] = 0x01;
+        let dma = ext_pdu(0x07, &payload[..36]);
+        let header = Pdu::parse(&dma, true).unwrap().ext_header().unwrap();
+        assert_eq!(header.adv_a, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(header.adv_sid(), Some(1));
+        assert_eq!(header.did(), Some(0xfff));
+        let aux = header.aux_ptr.unwrap();
+        assert_eq!(aux.channel, 36);
+        assert_eq!(aux.offset, 20);
+        assert_eq!(aux.phy, 1);
+        assert_eq!(header.sync_info, Some(&[0x55; 18]));
+        assert_eq!(header.tx_power, Some(-12));
+        assert_eq!(header.acad, &[0x4d, 0x01]);
+        assert_eq!(header.data, &[0x02, 0x01]);
+    }
+
+    #[test]
+    fn aux_ptr_decodes_units_channel_and_phy() {
+        for (bytes, channel, units, offset, phy) in [
+            ([0x00, 0x00, 0x00], 0, false, 0, 0),
+            ([0x24, 0x14, 0x20], 36, false, 20, 1),
+            ([0xA4, 0x14, 0x40], 36, true, 20, 2),
+            ([0xA4, 0xFF, 0x40], 36, true, 255, 2),
+        ] {
+            let aux = AuxPtr::parse(bytes);
+            assert_eq!(aux.channel, channel);
+            assert_eq!(aux.offset_units_300us, units);
+            assert_eq!(aux.offset, offset);
+            assert_eq!(aux.phy, phy);
+            assert_eq!(aux.unit_us(), if units { 300 } else { 30 });
+            assert_eq!(
+                aux.offset_us(),
+                u32::from(offset) * if units { 300 } else { 30 }
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_types_do_not_expose_an_extended_header() {
+        let dma = with_header(0x00, &[1, 2, 3, 4, 5, 6]);
+        assert!(Pdu::parse(&dma, true).unwrap().ext_header().is_none());
     }
 }
