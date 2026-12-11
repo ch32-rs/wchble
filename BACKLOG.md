@@ -779,6 +779,14 @@ periodic/PAwR/ISO and the other optional features.
   `scan_filter_policies_zero_and_one_are_accepted`,
   `create_connection_rejects_invalid_parameters`,
   `initiator_policy_one_uses_the_accept_list`.
+- [ ] **B6b — initiator with resolved identity addresses.** With address
+  resolution enabled, advertising reports use Address_Type 0x02/0x03
+  (§7.7.65.2), but LE Create Connection accepts only Peer_Address_Type 0x00/0x01
+  and the examples' initiator matches AdvA raw. A Host that resolves a peer and
+  then connects cannot use the reported identity address; the path needs
+  initiator-side identity matching (resolve AdvA, compare the identity, keep
+  the on-air address for CONNECT_IND) and a decision on 0x02/0x03 handling.
+  No current example enables resolution, so this is latent.
 - [x] **B7 — HCI state restrictions.** Set Random Address now returns Command
   Disallowed while advertising, scanning or initiating (§7.8.4), and Set Scan
   Parameters while scanning (§7.8.10). Test:

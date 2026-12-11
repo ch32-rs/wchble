@@ -16,9 +16,8 @@ bogus-peer = []
 # Bring-up diagnostic: at boot, transmit a small ADV_IND and the 36-byte
 # CONNECT_IND repeatedly so a sniffer can prove what reaches the air.
 tx-probe = []
-# A1 diagnostic: scan one fixed CH573 advertiser through the Filter Accept
-# List for 10 s, then park. `scan-dedup` enables Filter_Duplicates;
-# `scan-a1-reject` lists only an absent address.
+# A1 diagnostic: scan the CH573 broadcaster through the accept list for 10 s,
+# then park. `scan-dedup` and `scan-a1-reject` change the filter setup.
 scan-a1 = []
 scan-dedup = []
 scan-a1-reject = []

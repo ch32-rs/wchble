@@ -76,10 +76,8 @@ pub struct ScanState {
     pub filter_duplicates: bool,
 }
 
-/// `LE Set Scan Enable` Filter_Duplicates window: a legacy report repeats when
-/// its device address matches one already reported (Core 5.4 Vol 6 Part B
-/// §4.4.3.5; payload and scan-response data are not significant). The window
-/// lasts while the Link Layer stays in the Scanning state.
+/// `LE Set Scan Enable` duplicate window: a legacy report repeats when its
+/// device address matches one already reported (§4.4.3.5; payload ignored).
 const DEDUP_SLOTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1145,7 +1143,8 @@ impl SoftRunner {
         if pdu.rx_add() == own_random && *target == own {
             return true;
         }
-        self.privacy.enabled() && self.privacy.resolve_local(*target)
+        // Only a random TargetA can be an RPA (Core Vol 6 Part B §4.3.3).
+        pdu.rx_add() && self.privacy.enabled() && self.privacy.resolve_local(*target)
     }
 
     /// Resolve AdvA to the identity used for filtering and duplicate checks.
@@ -1159,8 +1158,7 @@ impl SoftRunner {
     }
 
     /// Queue one HCI Advertising Report for a CRC-valid legacy PDU.
-    /// Returns false when scan is disabled, the type is not reportable, the
-    /// scanner filter policy rejects it, or the event queue is full.
+    /// Returns false when scanning, filtering or the event queue rejects it.
     pub fn push_adv_report(&mut self, pdu: &scan::Pdu<'_>, rssi: i8) -> bool {
         if !self.scan.enabled || !self.bridge.le_event_enabled(2) {
             return false;
@@ -1891,15 +1889,17 @@ impl SoftRunner {
                     let changed = filter_duplicates != self.scan.filter_duplicates;
                     self.scan.enabled = enable;
                     self.scan.filter_duplicates = filter_duplicates;
-                    // The window spans one continuous Scanning state
-                    // (§4.4.3.5); a redundant enable must not reset it, but a
-                    // mode change starts a fresh window.
+                    // The window spans one Scanning state (§4.4.3.5); a
+                    // redundant enable must not reset it.
                     if !enable || !was_enabled || changed {
                         self.dedup.clear();
                     }
                     Ok(&[][..])
                 }
             }
+            // A known opcode with a reserved value or bad length is an
+            // invalid parameter, not an unknown command.
+            0x200c => Err(HCI_INVALID_PARAMETERS),
             // LE Create Connection Cancel — no pending initiation is a
             // synchronous Command Complete with Command Disallowed
             // (Core 5.4 Vol 4 Part E §7.8.13), not Command Status.
@@ -3901,6 +3901,11 @@ mod tests {
         });
         assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
 
+        // A public TargetA is never resolved, even with RPA-like bits.
+        dma[0] = 0x01;
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        dma[0] = 0x01 | 0x80;
+
         // Resolution off: an RPA TargetA is not this public scanner address.
         drain_controller(&mut runner);
         pollster::block_on(async {
@@ -4766,6 +4771,20 @@ mod tests {
             runner.serve_one().await;
             expect_command_complete(0x200e, HCI_COMMAND_DISALLOWED, &[]);
         });
+    }
+
+    #[test]
+    fn scan_enable_rejects_reserved_filter_duplicates() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_INVALID_PARAMETERS, &[]);
+        });
+        assert!(!runner.scan_state().enabled);
     }
 
     #[test]
