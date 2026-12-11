@@ -319,6 +319,26 @@ local-only under `local-docs/results/ch32v208-gatt-20261206/`.
 `update_data_length(251, 2120)` on accept; `--features 2m` reports
 `LE 2M PHY` and requests `set_phy(Le2M)`. Both are off by default.
 
+## Test fixture: X2a extended beacon (2026-12-12)
+
+`--features x2-ext-adv-beacon` (or `x2-ext-adv-beacon-2m`) replaces the Host
+and link path with the X2a extended advertising beacon: `ADV_EXT_IND` on
+37/38/39 and an `AUX_ADV_IND` 600 µs later on a rotating data channel, every
+160 ms, carrying the 128-byte marker used by
+[`ch585-ext-scan`](../ch585-ext-scan/README.md). It builds the PDUs through
+the shared `wchble::ll::adv::ExtAdvState` and schedules both packets with
+`tx_basic`, so the AUX gap is the AuxPtr offset the scanner expects.
+
+This exists only to give the CH585 scanner a second radio; it is not a
+CH32V208 Host/role claim and has no HCI surface. `X2STATS` (`llvm-nm` on the
+ELF) holds: 0 stage (1 = running), 1 rounds, 2 primary TX ok, 3 AUX TX ok,
+4 primary errors, 5 AUX errors, 6 last AUX channel, 7 last AUX PHY. Do not
+`wlink dump` the running board: WCH-Link activity disturbs this radio.
+
+The 2026-12-12 round flashed image `b6d2d30c…` (1M) and `0f5b92cb…` (2M);
+the scanner reported the marker byte-for-byte. The default image
+(`1614f208…`) was restored afterwards.
+
 ## DLE milestone (2026-12-07)
 
 Image SHA256 `325a911a299fdb6818a00b43deb155a9bd6e5fb407074f420604cdb1a56a2406`

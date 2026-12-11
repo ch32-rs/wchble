@@ -16,6 +16,11 @@ dle = []
 cp-trigger = []
 # Diagnostic: keep the 128 raw ADC/SysTick entropy samples in ENTROPY_RAW.
 entropy-raw = ["secure"]
+# Test fixture for capability-parity Phase 2: transmit the X2a extended
+# advertising beacon (ADV_EXT_IND + AUX_ADV_IND with the 128-byte marker) so
+# the CH585 scanner has an on-air source. Not a BLE role claim.
+x2-ext-adv-beacon = []
+x2-ext-adv-beacon-2m = ["x2-ext-adv-beacon"]
 # P0: LE Security Connections Just Works, bonding and the persisted bond list.
 # RustCrypto supplies the SMP AES-128 CMAC and P-256 ECDH; the RNG driver in
 # this example is seeded from measured ADC noise.
