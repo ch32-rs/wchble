@@ -8,9 +8,8 @@
 use core::cell::Cell;
 use core::convert::Infallible;
 
-use bt_hci::transport::{
-    PacketKind, PacketToController, PacketToHost, Transport as TransportTrait,
-};
+pub use bt_hci::transport::PacketKind;
+use bt_hci::transport::{PacketToController, PacketToHost, Transport as TransportTrait};
 use bt_hci::{FromHciBytesError, ReadHciError};
 use critical_section::Mutex as CsMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -411,6 +410,18 @@ pub async fn receive_host_packet() -> HostPacket {
 /// Non-blocking Host→Controller poll (tests / cooperative pump).
 pub fn try_receive_host_packet() -> Option<HostPacket> {
     HOST_TO_CONTROLLER.try_receive().ok()
+}
+
+/// Build a raw HCI command packet for a cooperative pump or example.
+pub fn command_packet(opcode: u16, params: &[u8]) -> Packet {
+    let mut packet = Packet::empty(PacketKind::Cmd);
+    let [lo, hi] = opcode.to_le_bytes();
+    packet.bytes[0] = lo;
+    packet.bytes[1] = hi;
+    packet.bytes[2] = params.len() as u8;
+    packet.bytes[3..3 + params.len()].copy_from_slice(params);
+    packet.len = 3 + params.len();
+    packet
 }
 
 /// Push a Host→Controller packet without going through `Transport::write`.
