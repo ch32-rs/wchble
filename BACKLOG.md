@@ -1345,6 +1345,30 @@ remain open and must not be read as verified:
   fresh-bond rounds.
 - [ ] **CC (two DUT centrals) and MultiCentPeri.** Outside the verified scope.
 
+## Multi-link 1P+3C — capability-parity Phase 1 (2026-12-11)
+
+`ble-capability-parity` adds a four-slot link table behind the `multi-link`
+Cargo feature (default stays two, `small-ram` stays one; `multi-link` and
+`small-ram` now fail to compile together). The controller command queue rises
+to eight slots under the feature, and `examples/ch585-trouble-gatt` gains
+`--features multi-link` with three outbound macOS fixtures plus one inbound
+macOS central. Host tests cover four-slot insertion, arbitration and a full
+link set; `cargo test --features ch585,controller,multi-link` passes 552.
+
+- [ ] **CH585 1P+3C board round.** Run `tools/multi_link_run.py` and record the
+  probe, image hash, four handles, per-link GATT read/write/notify, missed
+  events/overruns, `TX_LATE=0`, RAM and stack high-water. Until then the
+  capability is `code`/`host-tested`, not board-verified.
+- [ ] **ACL credits with four links.** The Host still sees the two-link global
+  report (`set_acl_credits_report(2)`); measure whether three concurrent client
+  cycles stall on credits and record the safe value. Do not silently raise it
+  to five per link.
+- [ ] **Concurrent Create Connection.** The pump still has one pending initiator
+  and connects the three Centrals sequentially. Parallel creates are out of
+  scope for this phase.
+- [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
+  keep the default two/one slots unchanged.
+
 ## X2a extended advertising open items (2026-11-20)
 
 The advertiser subset is closed in `local-docs/results/x2a-ext-adv-20261120.md`.
