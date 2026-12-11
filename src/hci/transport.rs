@@ -27,11 +27,13 @@ const CONTROLLER_TO_HOST_CAPACITY: usize = 2;
 #[cfg(not(feature = "small-ram"))]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 4;
 
-/// Link slots the transport can attribute packets to. X3 first ships two;
-/// `small-ram` builds one, because each slot owns a full bridge of HCI rings.
+/// Link slots the transport can attribute packets to. `small-ram` builds one,
+/// the default builds two, and `multi-link` builds four for 1P+3C.
 #[cfg(feature = "small-ram")]
 pub const MAX_LINKS: usize = 1;
-#[cfg(not(feature = "small-ram"))]
+#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
+pub const MAX_LINKS: usize = 4;
+#[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]
 pub const MAX_LINKS: usize = 2;
 
 /// Identity of a link slot. The HCI handle is a protocol label, not identity:

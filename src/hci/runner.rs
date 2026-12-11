@@ -1,4 +1,4 @@
-//! Soft HCI command/ACL pump and its fixed two-slot connection bridges.
+//! Soft HCI command/ACL pump and its fixed connection-bridge slots.
 //!
 //! A cooperative RF owner calls [`SoftRunner::pump_once`] only while idle and
 //! synchronizes connection lifecycle through [`SoftRunner::bridge`] (slot 0)
@@ -180,11 +180,10 @@ pub enum LtkReply {
 #[derive(Debug)]
 pub struct SoftRunner {
     pub ll: LinkLayer,
-    /// Slot 0. Kept as a named field so N=1 callers keep their wiring.
+    /// Slot 0. Kept as a named field so existing N=1 callers keep their wiring.
     pub bridge: ConnectionBridge,
-    /// Slot 1, used by the second link. Idle until a session publishes into it.
-    #[cfg(not(feature = "small-ram"))]
-    slot1: ConnectionBridge,
+    /// Slots 1..MAX_LINKS. Empty on `small-ram`; two or four entries otherwise.
+    bridges: [ConnectionBridge; MAX_LINKS - 1],
     /// Next slot to poll for output, so neither link starves the other.
     flush_slot: u8,
     scan: ScanState,
@@ -269,8 +268,12 @@ impl SoftRunner {
         unsafe {
             core::ptr::addr_of_mut!((*dst).ll).write(LinkLayer::new());
             core::ptr::addr_of_mut!((*dst).bridge).write(ConnectionBridge::new());
-            #[cfg(not(feature = "small-ram"))]
-            core::ptr::addr_of_mut!((*dst).slot1).write(ConnectionBridge::for_slot(1));
+            let bridges = core::ptr::addr_of_mut!((*dst).bridges).cast::<ConnectionBridge>();
+            for slot in 1..MAX_LINKS {
+                bridges
+                    .add(slot - 1)
+                    .write(ConnectionBridge::for_slot(slot as u8));
+            }
             core::ptr::addr_of_mut!((*dst).flush_slot).write(0);
             core::ptr::addr_of_mut!((*dst).scan).write(ScanState::default());
             core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
@@ -327,9 +330,7 @@ impl SoftRunner {
     pub fn link_bridge(&self, slot: u8) -> Option<&ConnectionBridge> {
         match slot {
             0 => Some(&self.bridge),
-            #[cfg(not(feature = "small-ram"))]
-            1 => Some(&self.slot1),
-            _ => None,
+            slot => self.bridges.get(usize::from(slot) - 1),
         }
     }
 
@@ -345,50 +346,43 @@ impl SoftRunner {
     pub fn link_bridge_mut(&mut self, slot: u8) -> Option<&mut ConnectionBridge> {
         match slot {
             0 => Some(&mut self.bridge),
-            #[cfg(not(feature = "small-ram"))]
-            1 => Some(&mut self.slot1),
-            _ => None,
+            slot => self.bridges.get_mut(usize::from(slot) - 1),
         }
     }
 
     /// Internal accessors: callers only pass slots from a `LinkKey`.
     pub(crate) fn bridge_slot(&self, slot: u8) -> &ConnectionBridge {
-        match slot {
-            #[cfg(not(feature = "small-ram"))]
-            1 => &self.slot1,
-            _ => &self.bridge,
-        }
+        self.link_bridge(slot).unwrap_or(&self.bridge)
     }
 
     pub(crate) fn bridge_slot_mut(&mut self, slot: u8) -> &mut ConnectionBridge {
-        match slot {
-            #[cfg(not(feature = "small-ram"))]
-            1 => &mut self.slot1,
-            _ => &mut self.bridge,
+        if slot == 0 {
+            &mut self.bridge
+        } else {
+            &mut self.bridges[usize::from(slot) - 1]
         }
     }
 
-    #[cfg(not(feature = "small-ram"))]
     fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
-        [&self.bridge, &self.slot1]
+        core::array::from_fn(|i| {
+            if i == 0 {
+                &self.bridge
+            } else {
+                &self.bridges[i - 1]
+            }
+        })
     }
 
-    #[cfg(feature = "small-ram")]
-    fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
-        [&self.bridge]
+    /// Apply `f` to every slot without borrowing the whole runner for the
+    /// lifetime of an array of `&mut` references.
+    fn for_each_link_mut(&mut self, mut f: impl FnMut(&mut ConnectionBridge)) {
+        f(&mut self.bridge);
+        for bridge in &mut self.bridges {
+            f(bridge);
+        }
     }
 
-    #[cfg(not(feature = "small-ram"))]
-    fn links_mut(&mut self) -> [&mut ConnectionBridge; MAX_LINKS] {
-        [&mut self.bridge, &mut self.slot1]
-    }
-
-    #[cfg(feature = "small-ram")]
-    fn links_mut(&mut self) -> [&mut ConnectionBridge; MAX_LINKS] {
-        [&mut self.bridge]
-    }
-
-    /// Live link for `handle`, if any. Handles are shared by both slots.
+    /// Live link for `handle`, if any. Handles are shared by all slots.
     pub(crate) fn live_key(&self, handle: u16) -> Option<LinkKey> {
         self.links()
             .into_iter()
@@ -404,8 +398,11 @@ impl SoftRunner {
     }
 
     fn link_key_mut(&mut self, key: LinkKey) -> Option<&mut ConnectionBridge> {
-        self.links_mut()
-            .into_iter()
+        if self.bridge.is_connected() && self.bridge.link_key() == key {
+            return Some(&mut self.bridge);
+        }
+        self.bridges
+            .iter_mut()
             .find(|bridge| bridge.is_connected() && bridge.link_key() == key)
     }
 
@@ -430,10 +427,10 @@ impl SoftRunner {
         }
         let mut done = false;
         let mut pending = false;
-        for bridge in self.links_mut() {
+        self.for_each_link_mut(|bridge| {
             done |= bridge.take_reset_done();
             pending |= bridge.is_resetting();
-        }
+        });
         done && !pending
     }
 
@@ -1373,16 +1370,12 @@ impl SoftRunner {
         }
     }
 
-    /// Host ACL packets accepted across both links and not yet completed.
+    /// Host ACL packets accepted across all links and not yet completed.
     fn acl_outstanding(&self) -> usize {
-        #[cfg(not(feature = "small-ram"))]
-        {
-            self.bridge.tx_outstanding() + self.slot1.tx_outstanding()
-        }
-        #[cfg(feature = "small-ram")]
-        {
-            self.bridge.tx_outstanding()
-        }
+        self.links()
+            .into_iter()
+            .map(ConnectionBridge::tx_outstanding)
+            .sum()
     }
 
     /// True while `scope` still names the live connection. A global command
@@ -1454,9 +1447,7 @@ impl SoftRunner {
         self.event_mask = u64::MAX;
         self.le_event_mask = 0x1f;
         let (event_mask, le_event_mask) = (self.event_mask, self.le_event_mask);
-        for bridge in self.links_mut() {
-            bridge.set_masks(event_mask, le_event_mask);
-        }
+        self.for_each_link_mut(|bridge| bridge.set_masks(event_mask, le_event_mask));
         // ChSel is a controller capability configured by the RF owner, not
         // HCI state. The Host sends Reset before advertising; losing it here
         // silently downgrades every link to CSA #1.
@@ -1621,30 +1612,30 @@ impl SoftRunner {
                     self.reset_pending = true;
                     // Idle slots retire now; only the active link waits for
                     // the RF owner to stop using its buffers.
-                    for bridge in self.links_mut() {
+                    self.for_each_link_mut(|bridge| {
                         bridge.request_reset();
                         if !bridge.is_connected() {
                             bridge.reset_finished();
                         }
-                    }
+                    });
                 } else if self.roles_active() {
                     // Advertising/scanning has no link to ack the stop, so the
                     // RF owner must confirm it before Reset completes. Slot 0
-                    // keeps the request visible; the other slot retires now.
+                    // keeps the request visible; the other slots retire now.
                     self.reset_pending = true;
                     self.reset_radio_ack = false;
                     self.bridge.request_reset();
-                    #[cfg(not(feature = "small-ram"))]
-                    {
-                        self.slot1.request_reset();
-                        self.slot1.reset_finished();
+                    for slot in 1..MAX_LINKS {
+                        let bridge = self.bridge_slot_mut(slot as u8);
+                        bridge.request_reset();
+                        bridge.reset_finished();
                     }
                 } else {
-                    for bridge in self.links_mut() {
+                    self.for_each_link_mut(|bridge| {
                         bridge.request_reset();
                         bridge.reset_finished();
                         bridge.take_reset_done();
-                    }
+                    });
                     self.finish_reset();
                 }
                 return;
@@ -1665,9 +1656,7 @@ impl SoftRunner {
                     self.le_event_mask = mask;
                 }
                 let (event_mask, le_event_mask) = (self.event_mask, self.le_event_mask);
-                for bridge in self.links_mut() {
-                    bridge.set_masks(event_mask, le_event_mask);
-                }
+                self.for_each_link_mut(|bridge| bridge.set_masks(event_mask, le_event_mask));
                 Ok(&[][..])
             }
             // Set Event Mask Page 2
@@ -5064,7 +5053,7 @@ mod tests {
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
         runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
-        connect_two(&mut runner);
+        connect_all(&mut runner);
 
         pollster::block_on(async {
             inject_cmd(0x200c, &[1, 0]);
@@ -5737,6 +5726,17 @@ mod tests {
         drain_controller(runner);
     }
 
+    #[cfg(not(feature = "small-ram"))]
+    fn connect_all(runner: &mut SoftRunner) {
+        for slot in 0..MAX_LINKS {
+            runner
+                .bridge_slot_mut(slot as u8)
+                .connected(info_h(slot as u16 + 1))
+                .unwrap();
+        }
+        drain_controller(runner);
+    }
+
     #[test]
     #[cfg(not(feature = "small-ram"))]
     fn two_slots_share_the_handle_namespace_but_keep_separate_tags() {
@@ -6361,5 +6361,16 @@ mod tests {
                 ],
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod size_probe {
+    /// Four bridges dominate the runner; keep a ring growth from silently
+    /// eating the CH585 SRAM budget.
+    #[test]
+    #[cfg(all(feature = "multi-link", not(feature = "small-ram")))]
+    fn connection_bridge_stays_within_the_per_link_budget() {
+        assert!(core::mem::size_of::<super::ConnectionBridge>() <= 8 * 1024);
     }
 }
