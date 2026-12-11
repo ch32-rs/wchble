@@ -1355,14 +1355,22 @@ to eight slots under the feature, and `examples/ch585-trouble-gatt` gains
 macOS central. Host tests cover four-slot insertion, arbitration and a full
 link set; `cargo test --features ch585,controller,multi-link` passes 552.
 
-- [ ] **CH585 1P+3C board round.** Run `tools/multi_link_run.py` and record the
-  probe, image hash, four handles, per-link GATT read/write/notify, missed
-  events/overruns, `TX_LATE=0`, RAM and stack high-water. Until then the
-  capability is `code`/`host-tested`, not board-verified.
+- [ ] **CH585 1P+3C board round — blocked on peer hardware.** The 2026-12-11
+  attempts reached 1 inbound + 1 outbound link and one complete GATT cycle
+  with `TX_LATE=0`; three `mac_peripheral` processes on one Mac share a single
+  controller address, so the second outbound connect lands on the first
+  advertiser. `tools/multi_link_run.py` now reports that as peer-limited. A
+  pass needs one advertiser controller per outbound link (e.g. Mac + Android
+  + a third device). Evidence: `local-docs/results/ch585-multi-link-20261211.md`.
+  Until then the capability is `code`/`host-tested`, not board-verified.
 - [ ] **ACL credits with four links.** The Host still sees the two-link global
   report (`set_acl_credits_report(2)`); measure whether three concurrent client
   cycles stall on credits and record the safe value. Do not silently raise it
   to five per link.
+- [ ] **CP regression after the scan-window change.** The CP pump now honors
+  the Host's scan window/interval instead of a fixed 6 ms window. Re-run the
+  1P+1C CP acceptance (Mac + phone) before treating this as a shared-code
+  improvement; this round only ran `multi-link` images.
 - [ ] **Concurrent Create Connection.** The pump still has one pending initiator
   and connects the three Centrals sequentially. Parallel creates are out of
   scope for this phase.

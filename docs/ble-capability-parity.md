@@ -48,8 +48,8 @@ Rules:
 | Peripheral | `EXAM/BLE/Peripheral/APP/peripheral.c` | `GAPRole_PeripheralInit`; `ADV_IND` + scan response; 2M request after connect | `board-verified` single-link peripheral (`src/ll/link.rs`, `examples/ch585-peripheral`, `examples/ch32v208-ble`) | 2M only on CH585/CH592/V208; no Coded |
 | Central | `EXAM/BLE/Central/APP/central.c` | `GAPRole_CentralInit`; GATT client discovery/read/write; 2M request | `board-verified` single-link central + GATT client (`src/ll/link/central.rs`, `examples/ch585-central`) | No multi-central yet |
 | Combined peripheral + central | `EXAM/BLE/CentPeri/APP/centPeri_main.c` | Calls both `GAPRole_PeripheralInit` and `GAPRole_CentralInit` | `board-verified` 1P+1C pilot (`src/ll/link/cp.rs`, `examples/ch585-trouble-gatt --features cp`) | 1P+3C absent |
-| Multiple central links | `EXAM/BLE/MultiCentral/APP/multiCentral.c`; `CONFIG.h` `CENTRAL_MAX_CONNECTION=3` | Up to 3 central links | `code`/`host-tested` 4-slot table behind `multi-link` (`src/ll/sched.rs`, `src/hci/transport.rs`) | CH585 1P+3C board round pending |
-| Multiple peripheral + central | `EXAM/BLE/MultiCentPeri/APP/multiCentPeri_main.c`; `CONFIG.h` `PERIPHERAL_MAX_CONNECTION=1`, `CENTRAL_MAX_CONNECTION=3` | 1 peripheral + 3 central by default | `code`/`host-tested` 1P+3C (`examples/ch585-trouble-gatt --features multi-link`) | CH585 board round pending |
+| Multiple central links | `EXAM/BLE/MultiCentral/APP/multiCentral.c`; `CONFIG.h` `CENTRAL_MAX_CONNECTION=3` | Up to 3 central links | `code`/`host-tested` 4-slot table behind `multi-link` (`src/ll/sched.rs`, `src/hci/transport.rs`) | CH585 round peer-limited at 1 outbound link |
+| Multiple peripheral + central | `EXAM/BLE/MultiCentPeri/APP/multiCentPeri_main.c`; `CONFIG.h` `PERIPHERAL_MAX_CONNECTION=1`, `CENTRAL_MAX_CONNECTION=3` | 1 peripheral + 3 central by default | `code`/`host-tested` 1P+3C (`examples/ch585-trouble-gatt --features multi-link`) | CH585 round peer-limited (needs one advertiser controller per link) |
 
 Official `CONFIG.h` defaults are the same 1 peripheral + 3 central on
 CH583/CH592/CH595/CH572/CH573. This is the default link-count target, not a
@@ -133,7 +133,7 @@ connection. Coexistence must be tested separately.
 
 | Area | Disposition |
 | --- | --- |
-| Multi-link 1P+3C | Phase 1: `code`/`host-tested` (four-slot table behind `multi-link`, example builds); CH585 board round pending. V208/CH592/CH573 not enabled by default |
+| Multi-link 1P+3C | Phase 1: `code`/`host-tested` (four-slot table behind `multi-link`, example builds). CH585 board round is `peer-limited`: 1 inbound + 1 outbound reached, but three local macOS advertisers share one controller address, so a 1P+3C pass needs one advertiser controller per outbound link. V208/CH592/CH573 not enabled by default |
 | Extended scanning | Phase 2 (not started); CH585 first, CH592/V208 code-level |
 | Periodic advertising + SYNC | Phase 3 (not started); CH585 first, V208 code-level |
 | DTM | Phase 4 (not started); CH585 + V208 first, CH573 1M only |
@@ -182,8 +182,13 @@ connection. Coexistence must be tested separately.
 - Phase 1 (2026-12-11): `multi-link` raises `MAX_LINKS` to four and the
   CH585 example builds for 1P+3C. Host tests pass (`cargo test`, 77;
   `--features ch585,controller`, 550; `--features ch585,controller,multi-link`,
-  552; `--features ch32v208,controller,multi-link`, 552). No CH585 board round
-  yet, so multi-link stays `code`/`host-tested` above.
+  552; `--features ch32v208,controller,multi-link`, 552).
+- CH585 board attempt (2026-12-11, probe `1a86:8010:F93D8F067E10`): reached
+  1 inbound + 1 outbound link with a complete GATT cycle and `TX_LATE=0`;
+  the second outbound connect landed on the first advertiser because three
+  macOS `CBPeripheralManager` processes share one controller address. The
+  round is peer-limited, not a firmware result; see
+  `local-docs/results/ch585-multi-link-20261211.md`.
 
 ## Maintenance
 
