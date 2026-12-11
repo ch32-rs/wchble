@@ -23,6 +23,8 @@ scan-dedup = []
 scan-a1-reject = []
 # Control row: empty accept list (policy 0), same advertiser.
 scan-a1-open = []
+# Policy-0 window row: two 5 s scans with a stop between them.
+scan-a1-window = ["scan-a1"]
 
 [dependencies]
 bt-hci = { version = "0.11", features = ["uuid"] }

@@ -1480,6 +1480,8 @@ fn main() -> ! {
             u32::from(soft.filter_accept_contains(1, member))
                 | (u32::from(soft.filter_accept_contains(0, member)) << 8),
         );
+        put(61, app_stats.word(host::STAT_DIRECTED));
+        put(62, app_stats.word(host::STAT_SECOND_MATCHES));
     }
     put(3, clock.now_us().wrapping_sub(started));
     put(56, reg(LLE_BASE, lle::CMD));

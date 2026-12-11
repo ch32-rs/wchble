@@ -5,6 +5,16 @@ advertising interval and the 0–10 ms `advDelay` from the spec. The AD payload
 is LE General Discoverable plus the complete local name `wch573`; the address
 is the random `C1:FF:EE:00:00:73`.
 
+`--features directed` / `directed-miss` replace `ADV_IND` with a hand-built
+`ADV_DIRECT_IND` (PDU header `0xC1`, TxAdd=1, RxAdd=1, length 12). TargetA is
+`21:00:00:EE:FF:C1` for `directed` and `21:00:00:EE:FF:C2` for `directed-miss`;
+the two exist to test a scanner's TargetA filter. Build from this directory so
+its `.cargo/config.toml` selects `riscv32imac`:
+
+```sh
+cargo build --release --features directed
+```
+
 ## Scope
 
 This is advertising only. After each PDU the radio goes back to the TX

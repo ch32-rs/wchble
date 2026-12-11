@@ -635,12 +635,16 @@ engineering-grade real-device bring-up, not a certification claim.
   Status 2026-12-11: host tests cover the applied rows, duplicate retention
   across a Filter_Duplicates change, the same-record TargetA rule and
   network-mode identity admission, but not every policy/role combination;
-  suppression is bounded by the four-entry cache. On CH585
-  hardware policy 1 with/without accept-list membership and Filter_Duplicates
-  on/off were observed
-  (`local-docs/results/ch585-scan-filter-20261210/`), but directed ADV, the
-  policy-0 two-device/window-reset row and policy 2–3 rejection have no board
-  evidence yet, so A1 is not PASS.
+  suppression is bounded by the four-entry cache. On CH585 hardware policy 1
+  with/without accept-list membership and Filter_Duplicates on/off were
+  observed (`local-docs/results/ch585-scan-filter-20261210/`). A follow-up
+  round (`local-docs/results/ch585-scan-filter-20261211/`) observed directed
+  ADV delivered only with a matching TargetA (335 vs 0 reports), one report
+  per 5 s window after stop/re-enable under policy 1, and the current-head
+  dedup result (1 delivered, 1747 filtered). Policy 0 repeated suppression
+  is still not clean on the bench: the four-slot cache is evicted by the
+  office RF environment, so only second-device admission and filter counts
+  were observed. Policy 2–3 rejection remains host-only, so A1 is not PASS.
 - **A2 — ACL credit conservation.** With a central and a peripheral link
   active concurrently, move at least 10,000 LL fragments both ways (Host ACL
   packets fragmented to the negotiated air length). For each handle, the sum
@@ -779,9 +783,16 @@ periodic/PAwR/ISO and the other optional features.
   filtered by policy or duplicates); the same policy with an accept list
   without that address delivered 0 reports (1282 pushes filtered). Filters
   ran in the controller report path; `HOST_STATS[3]/[4]` and `STATS[58]/[60]`
-  read back as expected. Remaining: directed ADV delivered with event type
-  `0x01` was not observed because no peer in the bench can emit
-  ADV_DIRECT_IND. Tests: `filter_duplicates_suppresses_by_device_address`,
+  read back as expected. The 2026-12-11 round
+  (`local-docs/results/ch585-scan-filter-20261211/`) added a CH573
+  `ADV_DIRECT_IND` emitter: matching TargetA delivered 335 directed reports
+  with event type `0x01`, a wrong TargetA delivered 0; a policy-1 two-window
+  run delivered exactly one report per window after stop/re-enable, and the
+  current-head dedup run reproduced 1 delivered / 1747 filtered. Policy 0
+  repeated suppression remains unproven on the bench: the four-slot cache is
+  evicted by the office RF environment (140 CH573 reports in 10 s), so only
+  second-device admission (`HOST_STATS[14]=47`) and filter counts were
+  observed. Tests: `filter_duplicates_suppresses_by_device_address`,
   `filter_duplicates_retains_the_window_across_a_mode_change`,
   `network_mode_identity_advertisement_is_not_reported`,
   `directed_target_uses_the_record_paired_with_the_advertiser`,

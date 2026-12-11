@@ -6,6 +6,13 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+default = []
+# ADV_DIRECT_IND addressed to the CH585 scanner's random address.
+directed = []
+# Same, with a wrong TargetA for the negative row.
+directed-miss = []
+
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = [
     "ch573",
