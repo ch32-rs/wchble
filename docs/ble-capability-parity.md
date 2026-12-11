@@ -1,6 +1,6 @@
 # BLE capability parity: WCH EVT examples vs wchble
 
-Status: 2026-12-11. Baseline: `main` @ `dfdbd82`. Work branch:
+Status: 2026-12-12. Baseline: `main` @ `dfdbd82`. Work branch:
 `ble-capability-parity`.
 
 This document maps the BLE capability surface of the WCH official EVT
@@ -71,7 +71,7 @@ claim that every chip has the RAM to hold it in wchble.
 | Capability | Official source | What the source actually does | wchble status | Gap / disposition |
 | --- | --- | --- | --- | --- |
 | Extended advertising (primary + AUX) | CH585 has no dedicated folder; `SYNC_ADV` uses periodic; vendor library supports extended sets | `ADV_EXT_IND` + `AUX_ADV_IND`; secondary PHY selectable | `board-verified` one set, non-connectable, non-scannable, 1M/2M AUX (`src/ll/adv.rs` `ExtAdvState`, `examples/ch585-trouble-gatt --features x2-ext-adv`) | No connectable/scannable ext set; no AUX chain |
-| Extended scanning | `SYNC_SCAN/APP/observer.c`; vendor `GAPRole_ObserverStartDiscovery` with extended info | Scans extended advertising, reads `periodicAdvInterval`, creates sync | `absent`; 0x2042 returns Command Disallowed (`src/hci/runner.rs`); `scan.rs` recognizes `AdvExtInd` only | Phase 2 |
+| Extended scanning | `SYNC_SCAN/APP/observer.c`; vendor `GAPRole_ObserverStartDiscovery` with extended info | Scans extended advertising, reads `periodicAdvInterval`, creates sync | `board-verified` on CH585 (2026-12-12): 0x2041/0x2042, extended-header/AuxPtr parsing and 0x0d reports (`src/ll/scan.rs`, `src/hci/runner.rs`, `examples/ch585-ext-scan`) reported the 128-byte X2a marker byte-for-byte on 1M and 2M AUX. Source was the CH32V208 beacon fixture (`examples/ch32v208-ble --features x2-ext-adv-beacon[-2m]`). Other chips are `code` through the shared controller | Passive 1M primary only; no active scan/`AUX_SCAN_REQ`; chain assembly has no on-air source yet |
 | Periodic advertising | `SYNC_ADV/APP/broadcaster.c` | Periodic advertising enabled; `DEFAULT_PERIODIC_INTERVAL=80` (100 ms); ADI and TX power included | `absent` | Phase 3 |
 | Periodic sync | `SYNC_SCAN/APP/observer.c` | `GAPRole_CreateSync`, periodic interval, sync timeout, periodic reports | `absent` | Phase 3 |
 | PAwR advertiser | `PAwR_ADV/APP/adv_periodic.c` | 4 subevents, 16 response slots, 32-byte subevent data; `GAPPawr_SetSubeventData` | `absent` | Phase 6 (stretch) |
@@ -122,7 +122,7 @@ connection. Coexistence must be tested separately.
 | Chip | BLE version (datasheet) | PHY | Backend | Host/examples | Board evidence | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | CH585 | 5.4 | 2M/1M | Full `LinkRadio` | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
-| CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded bits unverified | Peripheral/NUS, secure, DLE, 2M | `board-verified` | Secondary target; 64 KiB SRAM; Coded needs evidence |
+| CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded bits unverified | Peripheral/NUS, secure, DLE, 2M | `board-verified` | Secondary target; 64 KiB SRAM; Coded needs evidence. The extended-adv beacon is a test fixture, not a role |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable | `board-verified` | P5 paused; 18 KiB SRAM; 16 KiB DMA window |
 | CH592 | 5.4 | 2M/1M | Full `LinkRadio` | RF smoke only | Historical 2026-11-08 run on `F93D…`; probe serial now maps to CH585 | Code-only; 26 KiB SRAM; no Host example |
 | CH583 | 5.0 | 2M/1M/500K/125K | `Radio` only, no `LinkRadio`; 1M-only `check_mode` | RF smoke only | No current board | Code-only; Coded/2M driver gap |
@@ -134,7 +134,7 @@ connection. Coexistence must be tested separately.
 | Area | Disposition |
 | --- | --- |
 | Multi-link 1P+3C | Phase 1: `code`/`host-tested` (four-slot table behind `multi-link`, example builds). CH585 board round is `peer-limited`: 1 inbound + 1 outbound reached, but three local macOS advertisers share one controller address, so a 1P+3C pass needs one advertiser controller per outbound link. V208/CH592/CH573 not enabled by default |
-| Extended scanning | Phase 2 (not started); CH585 first, CH592/V208 code-level |
+| Extended scanning | Phase 2: `board-verified` on CH585 (1M and 2M AUX) with a CH32V208 beacon fixture as the source. Passive 1M primary, 1M/2M AUX; no active `AUX_SCAN_REQ`, no chain source in the marker image. CH32V208 fixture is a test signal source, not a Host/role claim |
 | Periodic advertising + SYNC | Phase 3 (not started); CH585 first, V208 code-level |
 | DTM | Phase 4 (not started); CH585 + V208 first, CH573 1M only |
 | Profiles | Phase 5, CH585; ANCS `peer-limited` without iPhone; BLE_USB/NFC/IoCHub out |
@@ -189,6 +189,24 @@ connection. Coexistence must be tested separately.
   macOS `CBPeripheralManager` processes share one controller address. The
   round is peer-limited, not a firmware result; see
   `local-docs/results/ch585-multi-link-20261211.md`.
+- Phase 2 (2026-12-12): `scan.rs` parses extended headers (ExtHdrLen, AdvMode,
+  AdvA/TargetA, ADI, AuxPtr, SyncInfo, TxPower, ACAD) and AUX data;
+  `SoftRunner` implements 0x2041/0x2042, extended duplicate filtering by
+  address+SID, duration/period and `LE Scan Timeout`, and encodes
+  `LE Extended Advertising Report` (0x0d). `examples/ch585-ext-scan` drives
+  the controller through raw HCI and follows AuxPtr on 1M/2M. Tests:
+  `cargo test` 77; `--features ch585,controller` 565;
+  `--features ch32v208,controller` 565; `--features ch585,controller,multi-link`
+  567.
+- Phase 2 board round (2026-12-12, CH585 probe `1a86:8010:F93D8F067E10`):
+  scanner image `1de04cc4…`; source was the CH32V208 beacon fixture on probe
+  `1a86:8010:7E238F0602BE`, image `b6d2d30c…` (1M) and `0f5b92cb…` (2M).
+  1M: 47 `ADV_EXT_IND` seen, 46 followed (1 timing miss), 46 reports,
+  0 dropped, secondary PHY 1; 2M: 46 seen, 46/46 followed, 46 reports,
+  0 dropped, secondary PHY 2. Both runs reported the 128-byte marker
+  byte-for-byte, `stage=3`, no command or arm errors. No nRF sniffer was
+  attached for a cross-check. The V208 default image `1614f208…` was restored
+  afterwards.
 
 ## Maintenance
 

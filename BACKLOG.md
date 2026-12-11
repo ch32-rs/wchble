@@ -1377,6 +1377,41 @@ link set; `cargo test --features ch585,controller,multi-link` passes 552.
 - [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
   keep the default two/one slots unchanged.
 
+## Extended scanning — capability-parity Phase 2 (2026-12-12)
+
+`ble-capability-parity` adds extended scanning: `src/ll/scan.rs` parses the
+extended header (ExtHdrLen, AdvMode, AdvA/TargetA, ADI, AuxPtr, SyncInfo,
+TxPower, ACAD) and AUX data; `SoftRunner` implements 0x2041/0x2042 with
+duplicate filtering by address+SID, duration/period and `LE Scan Timeout`, and
+encodes `LE Extended Advertising Report` (subevent 0x0d).
+`examples/ch585-ext-scan` drives the controller through raw HCI and follows
+AuxPtr on 1M/2M. Extended and legacy scanning are mutually exclusive. Host
+tests pass: `cargo test` 77; `--features ch585,controller` 565;
+`--features ch32v208,controller` 565; `--features ch585,controller,multi-link`
+567. The capability is `board-verified` on CH585 (2026-12-12).
+
+- [x] **CH585 board round.** Scanner image `1de04cc4…` on probe
+  `1a86:8010:F93D8F067E10`; source was the CH32V208 beacon fixture in
+  `examples/ch32v208-ble --features x2-ext-adv-beacon[-2m]` on probe
+  `1a86:8010:7E238F0602BE` (images `b6d2d30c…`/`0f5b92cb…`). Both runs
+  reported the 128-byte X2a marker byte-for-byte, with no arm or drop errors:
+  1M 46/47 AUX followed (one timing miss), 2M 46/46. Evidence:
+  `local-docs/results/ch585-ext-scan-20261212.md`. No nRF sniffer was attached
+  for a cross-check; the CH32V208 image was a signal source, not a role claim.
+- [x] **2M AUX on air.** The 2M run reported `secondary_phy=2` and the same
+  byte-exact marker.
+- [ ] **AUX chain follow is code-only.** The example concatenates up to three
+  `AUX_CHAIN_IND` packets, but the X2a advertiser emits a single AUX packet,
+  so chain assembly has no on-air source. Either add a chained X2a mode or
+  accept that this path stays host-tested.
+- [ ] **No active extended scan.** `AUX_SCAN_REQ` / scannable extended sets are
+  not implemented; `Scan_Type` is passive only. Needed before scanning
+  scannable extended sets, not needed for X2a.
+- [ ] **Other chips are code-only.** CH32V208/CH592/CH573 share the controller
+  code but have no extended-scan example or board run; do not infer capability
+  from the shared path. The V208 `x2-ext-adv-beacon` image only transmits a
+  fixture, it does not scan.
+
 ## X2a extended advertising open items (2026-11-20)
 
 The advertiser subset is closed in `local-docs/results/x2a-ext-adv-20261120.md`.
