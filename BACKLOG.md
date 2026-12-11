@@ -766,8 +766,9 @@ periodic/PAwR/ISO and the other optional features.
   implementation limit, not a window reset. Policy 1 applies the Filter Accept List and locks the list while
   scanning; scan policies 2–3 return `0x12` because Extended Scanner Filter
   Policies (feature bit 7) is not advertised. With resolution enabled,
-  network-mode identity advertisements are rejected (§4.7) and TargetA is
-  resolved with the record paired with AdvA. Initiator policy 1 already
+  network-mode identity advertisements are rejected (§4.7); TargetA is
+  resolved with the record paired with a listed AdvA, and an unlisted
+  public/identity AdvA falls back to the global local IRK. Initiator policy 1 already
   matches the accept list and ignores Peer_Address (PR #35; Phase 1 A1
   policy-1 hardware row); initiator policies 2–3 still return `0x12` (S4b).
 

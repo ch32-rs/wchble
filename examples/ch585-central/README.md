@@ -75,8 +75,10 @@ before rebuilding the default image and pass it with `--bogus-elf`.
 `--features scan-a1` replaces the connect loop with a 10 s scan for the CH573
 broadcaster (`wch573`, raw AdvA bytes `C1:FF:EE:00:00:73`), then parks. The non-empty accept
 list selects the basic filtered policy. `scan-dedup` enables Filter_Duplicates;
-`scan-a1-reject` lists only an absent address. Read `HOST_STATS[3]` (reports)
-and `HOST_STATS[4]` (name matches) after `RUN_SECONDS + 5`.
+`scan-a1-reject` lists only an absent address. `scan-a1-open` uses an empty
+accept list (policy-0 control) and takes precedence over `scan-a1-reject`.
+Read `HOST_STATS[3]` (reports) and `HOST_STATS[4]` (name matches) after
+`RUN_SECONDS + 5`.
 
 ## Run
 
