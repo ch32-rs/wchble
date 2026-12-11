@@ -346,6 +346,28 @@ X4b). Code and partial gate evidence are on `main`; the Phase 1 milestone is
 still open until every gate in `BACKLOG.md` PASSes (peer-limited OPEN rows
 remain).
 
+## Multi-link 1P+3C (feature `multi-link`)
+
+`--features multi-link` (implies `cp`) raises the connection table to four
+slots and runs the official default mix: one inbound Peripheral link (a macOS
+central) plus three outbound Central links. The controller side is the
+`wchble/multi-link` HCI ring; `small-ram` cannot be combined with it.
+
+Peers: three macOS `tools/mac_peripheral.swift` processes advertise
+`wch585-c1`, `wch585-c2`, `wch585-c3` with `plain` permissions (no encryption),
+and `tools/central.swift` drives the inbound `wch585-p4` GATT cycle. Each
+outbound link runs one discovery/read/write/notify cycle; the links are then
+held while the counters are read.
+
+```sh
+cargo build --release --features multi-link,long-run
+python3 tools/multi_link_run.py --out /tmp/ch585-multi-link --run-seconds 360
+```
+
+Status: the four-slot table and this example build are `code`/`host-tested`;
+the CH585 1P+3C board round is pending. Do not read a successful build as
+evidence that four links stay up, or that the `small-ram` images changed.
+
 ## S2: LE Secure Connections (feature `secure`)
 
 `--features secure` enables `trouble-host/security` (RustCrypto AES-128,

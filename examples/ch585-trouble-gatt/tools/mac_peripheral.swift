@@ -2,12 +2,17 @@
 // served by macOS CoreBluetooth. It exists only to answer one question with a
 // known-good controller underneath: does this phone's controller send
 // LL_START_ENC_REQ at all? Every state change is a JSON line on stdout.
+//
+// Usage: mac_peripheral [name] [plain]
+//   name   advertised local name (default wch585-p4)
+//   plain  drop the encryption requirement, for controller-only rounds
 import CoreBluetooth
 import Foundation
 
 let serviceUUID = CBUUID(string: "00001000-b0cd-11ec-871f-d45ddf138840")
 let valueUUID = CBUUID(string: "00001001-b0cd-11ec-871f-d45ddf138840")
-let localName = "wch585-p4"
+let localName = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "wch585-p4"
+let plain = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "plain"
 
 func log(_ line: String) {
     FileHandle.standardOutput.write((line + "\n").data(using: .utf8)!)
@@ -17,6 +22,7 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
     var manager: CBPeripheralManager!
     var value: [UInt8] = [0x2a, 0x00, 0x00, 0x00]
     var advertising = false
+    var characteristic: CBMutableCharacteristic?
 
     func start() {
         manager = CBPeripheralManager(delegate: self, queue: nil)
@@ -25,11 +31,15 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         log("{\"event\":\"state\",\"state\":\(peripheral.state.rawValue)}")
         guard peripheral.state == .poweredOn else { return }
+        let permissions: CBAttributePermissions = plain
+            ? [.readable, .writeable]
+            : [.readEncryptionRequired, .writeEncryptionRequired]
         let characteristic = CBMutableCharacteristic(
             type: valueUUID,
             properties: [.read, .write, .notify],
             value: nil,
-            permissions: [.readEncryptionRequired, .writeEncryptionRequired])
+            permissions: permissions)
+        self.characteristic = characteristic
         let service = CBMutableService(type: serviceUUID, primary: true)
         service.characteristics = [characteristic]
         manager.add(service)
@@ -65,6 +75,10 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
         }
         guard let first = requests.first else { return }
         manager.respond(to: first, withResult: .success)
+        // The DUT's GATT client waits for the written value as a notification.
+        if let characteristic {
+            manager.updateValue(Data(value), for: characteristic, onSubscribedCentrals: nil)
+        }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager,
