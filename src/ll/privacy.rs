@@ -549,6 +549,25 @@ impl Privacy {
         ah_with(table, prand) == hash
     }
 
+    /// Resolve TargetA with the local IRK of the record paired with AdvA
+    /// (§4.7: peer and local RPAs use the same Resolving List Record).
+    pub fn resolve_local_for(&self, peer_kind: u8, peer_address: [u8; 6], target: [u8; 6]) -> bool {
+        if !is_resolvable(target) {
+            return false;
+        }
+        let Some(slot) = self.find(peer_kind, peer_address) else {
+            // Unlisted advertiser: no record to pair, keep the global key.
+            return self.resolve_local(target);
+        };
+        let irk = self.entries[slot].local_irk;
+        if irk == [0; 16] {
+            return false;
+        }
+        let prand = [target[3], target[4], target[5]];
+        let hash = [target[0], target[1], target[2]];
+        ah(&irk, prand) == hash
+    }
+
     /// Network-mode peers may only connect or scan with an RPA from their IRK.
     pub fn blocks_identity(&self, kind: u8, address: [u8; 6]) -> bool {
         self.find(kind, address).is_some_and(|slot| {

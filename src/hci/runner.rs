@@ -1144,7 +1144,20 @@ impl SoftRunner {
             return true;
         }
         // Only a random TargetA can be an RPA (Core Vol 6 Part B §4.3.3).
-        pdu.rx_add() && self.privacy.enabled() && self.privacy.resolve_local(*target)
+        if !pdu.rx_add() || !self.privacy.enabled() {
+            return false;
+        }
+        let Some(adv_a) = pdu.adv_a() else {
+            return false;
+        };
+        // §4.7: resolve TargetA with the record used for AdvA.
+        let (peer_kind, peer_identity) = if pdu.tx_add() {
+            self.privacy.resolve(*adv_a).unwrap_or((1, *adv_a))
+        } else {
+            (0, *adv_a)
+        };
+        self.privacy
+            .resolve_local_for(peer_kind, peer_identity, *target)
     }
 
     /// Resolve AdvA to the identity used for filtering and duplicate checks.
@@ -1187,6 +1200,10 @@ impl SoftRunner {
             return false;
         }
         let (kind, addr, resolved) = self.scan_device(pdu.tx_add(), adv_a);
+        // Network-mode peers with a peer IRK are accepted only via an RPA.
+        if !resolved && self.privacy.blocks_identity(kind, addr) {
+            return false;
+        }
         if self.scan.filter_policy == 1 && !self.privacy.fal_contains(kind, addr) {
             return false;
         }
@@ -1211,11 +1228,9 @@ impl SoftRunner {
             self.adv_reports_dropped = self.adv_reports_dropped.wrapping_add(1);
             return false;
         }
-        if self.scan.filter_duplicates {
-            // Only delivered reports open the duplicate window; a report lost
-            // to a full queue must still be reportable next time.
-            self.dedup.remember(kind, addr);
-        }
+        // Only delivered reports open the duplicate window; a report lost to a
+        // full queue must still be reportable next time.
+        self.dedup.remember(kind, addr);
         true
     }
 
@@ -1885,13 +1900,14 @@ impl SoftRunner {
                     if enable {
                         self.sync_adv_addr(false);
                     }
-                    let filter_duplicates = params[1] != 0;
-                    let changed = filter_duplicates != self.scan.filter_duplicates;
                     self.scan.enabled = enable;
-                    self.scan.filter_duplicates = filter_duplicates;
-                    // The window spans one Scanning state (§4.4.3.5); a
-                    // redundant enable must not reset it.
-                    if !enable || !was_enabled || changed {
+                    if enable {
+                        // §7.8.11: Filter_Duplicates is ignored on disable.
+                        self.scan.filter_duplicates = params[1] != 0;
+                    }
+                    // The window spans one Scanning state (§4.4.3.5); only
+                    // entering or leaving it resets.
+                    if !enable || !was_enabled {
                         self.dedup.clear();
                     }
                     Ok(&[][..])
@@ -4626,6 +4642,167 @@ mod tests {
         });
         assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
         assert!(runner.scan_state().filter_duplicates);
+    }
+
+    #[test]
+    #[cfg(not(feature = "small-ram"))]
+    fn filter_duplicates_retains_the_window_across_a_mode_change() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+
+        pollster::block_on(async {
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 19];
+        dma[0] = 0x00;
+        dma[1] = 17;
+        dma[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        dma[8] = 10;
+        dma[9] = 0x09;
+        dma[10..19].copy_from_slice(b"wch585-c1");
+        // Filtering off: the report is delivered and still opens the window.
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+        drain_controller(&mut runner);
+
+        pollster::block_on(async {
+            // §7.8.11: a redundant enable applies the new setting.
+            inject_cmd(0x200c, &[1, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.scan_state().filter_duplicates);
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        // Disable ignores Filter_Duplicates and leaves the Scanning state.
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.scan_state().filter_duplicates);
+        pollster::block_on(async {
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
+    fn network_mode_identity_advertisement_is_not_reported() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        let identity = [1, 2, 3, 4, 5, 6];
+        let mut add = [0u8; 39];
+        add[1..7].copy_from_slice(&identity);
+        add[7..23].fill(0x11); // non-zero peer IRK, network mode by default
+
+        pollster::block_on(async {
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 19];
+        dma[0] = 0x00;
+        dma[1] = 17;
+        dma[2..8].copy_from_slice(&identity);
+        dma[8] = 10;
+        dma[9] = 0x09;
+        dma[10..19].copy_from_slice(b"wch585-c1");
+        // §4.7: network mode accepts only an RPA from this peer.
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        let mut mode = [0u8; 8];
+        mode[1..7].copy_from_slice(&identity);
+        mode[7] = 1; // device privacy mode
+        pollster::block_on(async {
+            inject_cmd(0x204e, &mode);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+    }
+
+    #[test]
+    fn directed_target_uses_the_record_paired_with_the_advertiser() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+        let peer_a = [1, 2, 3, 4, 5, 6];
+        let peer_b = [7, 8, 9, 10, 11, 12];
+        let mut add_a = [0u8; 39];
+        add_a[1..7].copy_from_slice(&peer_a);
+        add_a[7..23].fill(0x11);
+        let mut add_b = [0u8; 39];
+        add_b[1..7].copy_from_slice(&peer_b);
+        add_b[7..23].fill(0x33);
+        add_b[23..39].fill(0x22);
+        let prand = crate::ll::privacy::prand_from([0x12, 0x34, 0x56]).unwrap();
+        let target = crate::ll::privacy::rpa_from(&[0x22; 16], prand);
+        let mut mode_a = [0u8; 8];
+        mode_a[1..7].copy_from_slice(&peer_a);
+        mode_a[7] = 1;
+        let mut mode_b = [0u8; 8];
+        mode_b[1..7].copy_from_slice(&peer_b);
+        mode_b[7] = 1;
+
+        pollster::block_on(async {
+            inject_cmd(0x2027, &add_a);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            inject_cmd(0x2027, &add_b);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            // Device mode so the identity advertisements reach the target check.
+            inject_cmd(0x204e, &mode_a);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+            inject_cmd(0x204e, &mode_b);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x200b, &scan_params());
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        let mut dma = [0u8; 14];
+        dma[0] = 0x01 | 0x80;
+        dma[1] = 12;
+        dma[2..8].copy_from_slice(&peer_a);
+        dma[8..14].copy_from_slice(&target);
+        // A's record has a zero local IRK: B's key must not resolve it.
+        assert!(!runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
+
+        dma[2..8].copy_from_slice(&peer_b);
+        // B's record pairs this local IRK with the TargetA.
+        assert!(runner.push_adv_report(&scan::Pdu::parse(&dma, true).unwrap(), -40));
     }
 
     #[test]

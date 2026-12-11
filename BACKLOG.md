@@ -632,11 +632,14 @@ engineering-grade real-device bring-up, not a certification claim.
   Directed advertising is delivered with event type `0x01` only when TargetA
   matches this scanner, under every policy (§4.3.3).
   PASS = 100% of matrix rows, with the applied rows also observed on hardware.
-  Status 2026-12-10: every row has host coverage; on CH585 hardware policy 1
-  with/without accept-list membership and Filter_Duplicates on/off were
-  observed (`local-docs/results/ch585-scan-filter-20261210/`), but directed
-  ADV, the policy-0 two-device/window-reset row and policy 2–3 rejection have
-  no board evidence yet, so A1 is not PASS.
+  Status 2026-12-11: every matrix row has host coverage, including duplicate
+  retention across a Filter_Duplicates change and network-mode identity
+  admission; suppression is bounded by the four-entry cache. On CH585
+  hardware policy 1 with/without accept-list membership and Filter_Duplicates
+  on/off were observed
+  (`local-docs/results/ch585-scan-filter-20261210/`), but directed ADV, the
+  policy-0 two-device/window-reset row and policy 2–3 rejection have no board
+  evidence yet, so A1 is not PASS.
 - **A2 — ACL credit conservation.** With a central and a peripheral link
   active concurrently, move at least 10,000 LL fragments both ways (Host ACL
   packets fragmented to the negotiated air length). For each handle, the sum
@@ -756,23 +759,30 @@ periodic/PAwR/ISO and the other optional features.
 - [ ] **B6 — scan/filter policy application.** Policy 0 now applies
   Filter_Duplicates by device address (§4.4.3.5: a changed payload from the
   same address is still a duplicate) and ignores directed advertising not
-  addressed to this scanner (§4.3.3). Policy 1 applies the Filter Accept List
-  and locks the list while scanning; scan policies 2–3 return `0x12` because
-  Extended Scanner Filter Policies (feature bit 7) is not advertised.
-  Initiator policy 1 already matches the accept list and ignores Peer_Address
-  (PR #35; Phase 1 A1 policy-1 hardware row); initiator policies 2–3 still
-  return `0x12` (S4b).
+  addressed to this scanner (§4.3.3). The duplicate window spans the Scanning
+  state and survives a Filter_Duplicates change; it is held in a four-entry
+  round-robin cache, so eviction is an implementation limit, not a window
+  reset. Policy 1 applies the Filter Accept List and locks the list while
+  scanning; scan policies 2–3 return `0x12` because Extended Scanner Filter
+  Policies (feature bit 7) is not advertised. With resolution enabled,
+  network-mode identity advertisements are rejected (§4.7) and TargetA is
+  resolved with the record paired with AdvA. Initiator policy 1 already
+  matches the accept list and ignores Peer_Address (PR #35; Phase 1 A1
+  policy-1 hardware row); initiator policies 2–3 still return `0x12` (S4b).
 
   Hardware evidence (2026-12-10, CH585 `ch585-central` scan-a1 images with a
   CH573 `ch573-adv` source, `local-docs/results/ch585-scan-filter-20261210/`):
   policy 1 with the CH573 address in the Filter Accept List delivered 372
   reports with Filter_Duplicates off and 1 report with it on (1417 pushes
-  filtered); the same policy with an accept list without that address
-  delivered 0 reports (1282 pushes filtered). Filters ran in the controller
-  report path; `HOST_STATS[3]/[4]` and `STATS[58]/[60]` read back as expected.
-  Remaining: directed ADV delivered with event type `0x01` was not observed
-  because no peer in the bench can emit ADV_DIRECT_IND. Tests:
-  `filter_duplicates_suppresses_by_device_address`,
+  filtered by policy or duplicates); the same policy with an accept list
+  without that address delivered 0 reports (1282 pushes filtered). Filters
+  ran in the controller report path; `HOST_STATS[3]/[4]` and `STATS[58]/[60]`
+  read back as expected. Remaining: directed ADV delivered with event type
+  `0x01` was not observed because no peer in the bench can emit
+  ADV_DIRECT_IND. Tests: `filter_duplicates_suppresses_by_device_address`,
+  `filter_duplicates_retains_the_window_across_a_mode_change`,
+  `network_mode_identity_advertisement_is_not_reported`,
+  `directed_target_uses_the_record_paired_with_the_advertiser`,
   `scan_filter_policy_one_uses_the_accept_list`,
   `directed_adv_is_reported_only_when_targeted`,
   `directed_adv_rpa_target_needs_local_resolution`,
