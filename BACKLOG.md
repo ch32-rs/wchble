@@ -531,7 +531,9 @@ this is the entry point. Items marked “code landed” still need gate evidence
      policies 2–3 still return `0x12`. Filter_Duplicates and policy-1
      accept-list filtering were observed on CH585 hardware on 2026-12-10
      (`local-docs/results/ch585-scan-filter-20261210/`); a directed ADV with
-     event type `0x01` is still unobserved, so this row stays open.
+     event type `0x01` was observed on 2026-12-11 (335 matching / 0 wrong
+     TargetA, no sniffer capture). The row stays open for the full policy-0
+     row and common gate evidence.
      (**Issue #9** A2/B1 were fixed in PR #10 — not Phase 1 A2/B1.)
    - X3.3 / Phase 1 A2 acceptance gap: the controller-level ACL credit ledger
      landed in PR #35 and is covered offline; end-to-end hardware streaming
@@ -578,7 +580,7 @@ milestone **open**. Merge ≠ gate closure.
 - **PASS** (archived evidence): B1, B2, C2, C3, A3; A1 initiator policy 1 on
   hardware; A2 offline ledger fixture.
 - **OPEN:** C1; D1 parameter-request clause; C4 hardware; A1 Filter_Duplicates
-  hardware row and directed ADV observation; A2 hardware streaming.
+  hardware row; A2 hardware streaming.
 - Local scoreboard (not in git):
   `local-docs/results/phase1-status-20261125.md`.
 
@@ -638,13 +640,20 @@ engineering-grade real-device bring-up, not a certification claim.
   suppression is bounded by the four-entry cache. On CH585 hardware policy 1
   with/without accept-list membership and Filter_Duplicates on/off were
   observed (`local-docs/results/ch585-scan-filter-20261210/`). A follow-up
-  round (`local-docs/results/ch585-scan-filter-20261211/`) observed directed
-  ADV delivered only with a matching TargetA (335 vs 0 reports), one report
-  per 5 s window after stop/re-enable under policy 1, and the current-head
-  dedup result (1 delivered, 1747 filtered). Policy 0 repeated suppression
-  is still not clean on the bench: the four-slot cache is evicted by the
-  office RF environment, so only second-device admission and filter counts
-  were observed. Policy 2–3 rejection remains host-only, so A1 is not PASS.
+  round (`local-docs/results/ch585-scan-filter-20261211/`) recorded 335
+  Host-decoded directed reports with a matching TargetA and 0 with a wrong
+  one, one report in each of two 5 s windows separated by stop/re-enable
+  under policy 1, and 1 delivered / 1747 rejected pushes on the current
+  library. FAL modification rejection while scanning and directed behavior
+  under policy 1 remain host-only. Policy 0 repeated suppression is still
+  not clean on the bench:
+  repeated reports are consistent with four-slot cache eviction in the
+  office RF environment, but eviction was not directly traced; only
+  second-device name matches and generic reject counts were observed. Policy
+  2–3 rejection has host evidence only; the gate requires board observation
+  for applied rows, not rejected ones. A1 is not PASS because the full
+  policy-0 applied row and the common recorded-image evidence are incomplete,
+  not because of the rejection rows.
 - **A2 — ACL credit conservation.** With a central and a peripheral link
   active concurrently, move at least 10,000 LL fragments both ways (Host ACL
   packets fragmented to the negotiated air length). For each handle, the sum
@@ -785,14 +794,17 @@ periodic/PAwR/ISO and the other optional features.
   ran in the controller report path; `HOST_STATS[3]/[4]` and `STATS[58]/[60]`
   read back as expected. The 2026-12-11 round
   (`local-docs/results/ch585-scan-filter-20261211/`) added a CH573
-  `ADV_DIRECT_IND` emitter: matching TargetA delivered 335 directed reports
-  with event type `0x01`, a wrong TargetA delivered 0; a policy-1 two-window
-  run delivered exactly one report per window after stop/re-enable, and the
-  current-head dedup run reproduced 1 delivered / 1747 filtered. Policy 0
-  repeated suppression remains unproven on the bench: the four-slot cache is
-  evicted by the office RF environment (140 CH573 reports in 10 s), so only
-  second-device admission (`HOST_STATS[14]=47`) and filter counts were
-  observed. Tests: `filter_duplicates_suppresses_by_device_address`,
+  `ADV_DIRECT_IND` emitter: the Host decoded 335 directed reports with a
+  matching TargetA and 0 with a wrong one (event type `0x01`; no sniffer
+  capture). A policy-1 two-window run recorded one report in each 5 s window
+  after stop/re-enable, and the current-library dedup run recorded 1
+  delivered / 1747 rejected pushes (generic count). Policy 0 repeated
+  suppression remains unproven on the bench: repeated reports are consistent
+  with four-slot cache eviction in the office RF environment (140 `wch573`
+  name matches in 10 s), but eviction was not directly traced; only
+  second-device name matches (`HOST_STATS[14]=47`, saved tail read) and
+  generic reject counts were observed. Name matches are not unique device
+  counts. Tests: `filter_duplicates_suppresses_by_device_address`,
   `filter_duplicates_retains_the_window_across_a_mode_change`,
   `network_mode_identity_advertisement_is_not_reported`,
   `directed_target_uses_the_record_paired_with_the_advertiser`,
