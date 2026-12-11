@@ -1009,6 +1009,8 @@ mod tests {
 
     #[test]
     fn phy_request_is_owned_until_the_link_reports_the_outcome() {
+        // `connected`/`disconnected` publish into the global link table.
+        let _guard = serial();
         let mut bridge = ConnectionBridge::new();
         bridge.set_masks(u64::MAX, 0x1f | (1 << 11));
         bridge.connected(info()).unwrap();
