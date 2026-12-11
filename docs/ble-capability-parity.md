@@ -1,0 +1,189 @@
+# BLE capability parity: WCH EVT examples vs wchble
+
+Status: 2026-12-11. Baseline: `main` @ `dfdbd82`. Work branch:
+`ble-capability-parity`.
+
+This document maps the BLE capability surface of the WCH official EVT
+examples to what this repository actually implements. It is deliberately
+conservative: an official example folder is not evidence that the chip, the
+vendor library, or wchble supports the capability; a wchble module is not
+evidence that the capability works on air. Each row states the source that was
+read and the current evidence grade.
+
+## Evidence grades
+
+| Grade | Meaning |
+| --- | --- |
+| `board-verified` | A recorded run on a named board and probe, with image hash, peer and result. |
+| `host-tested` | Unit/integration tests or a host-side fixture pass; no board claim. |
+| `code` | Code exists and builds; no host or board claim. |
+| `unverified` | Code or documentation exists but the claimed behaviour was not exercised. |
+| `absent` | No implementation in this repository. |
+| `external-evidence` | The official example exists only in an external repository; its behaviour was read there, not run locally. |
+
+Rules:
+
+- Official EVT rows were checked by reading `*_main.c`, the role/profile
+  sources, `CONFIG.h`, and the library headers. Folder names alone were not
+  used.
+- `local-docs/` is an optional, separately managed local repository. A
+  `board-verified` row may cite a local result path; when `local-docs` is not
+  present, the row keeps the date/board/probe summary and says the raw record
+  is local-only.
+- CH32V208 BLE examples are not in the local `CH32V20xEVT` extraction (only
+  `EVT/EXAM/SRC` is present). Rows sourced from
+  `openwch/ch32v20x` are marked `external-evidence` with the commit.
+- Board identity must be re-checked for every hardware session. Recorded
+  probes: CH573 `1a86:8010:5CED8F06E1D2`, CH32V208
+  `1a86:8010:7E238F0602BE`, CH585 `1a86:8010:F93D8F067E10`.
+
+## Official inventory
+
+### GAP roles and connection scale
+
+| Capability | Official source (CH585 EVT unless noted) | What the source actually does | wchble status | Gap / disposition |
+| --- | --- | --- | --- | --- |
+| Broadcaster | `EXAM/BLE/Broadcaster/APP/broadcaster.c` | `GAPRole_BroadcasterInit`; `GAP_ADTYPE_ADV_NONCONN_IND`; 100 ms interval | `board-verified` legacy `ADV_NONCONN_IND` on CH573/CH585 (`src/ll/adv.rs`, `examples/ch585-rf-smoke`, `examples/ch573-adv`) | None for legacy broadcaster |
+| Observer | `EXAM/BLE/Observer/APP/observer.c` | `GAPRole_ObserverInit`; active scan `TRUE`; 4.8 s scan duration | `board-verified` passive legacy observer (`src/ll/scan.rs`, `examples/ch573-observer`, `examples/ch585-observer`); active scan exists separately (`ch573-scanner`, `ch585-active-scanner`) | Active scan default differs; no legacy gap |
+| Peripheral | `EXAM/BLE/Peripheral/APP/peripheral.c` | `GAPRole_PeripheralInit`; `ADV_IND` + scan response; 2M request after connect | `board-verified` single-link peripheral (`src/ll/link.rs`, `examples/ch585-peripheral`, `examples/ch32v208-ble`) | 2M only on CH585/CH592/V208; no Coded |
+| Central | `EXAM/BLE/Central/APP/central.c` | `GAPRole_CentralInit`; GATT client discovery/read/write; 2M request | `board-verified` single-link central + GATT client (`src/ll/link/central.rs`, `examples/ch585-central`) | No multi-central yet |
+| Combined peripheral + central | `EXAM/BLE/CentPeri/APP/centPeri_main.c` | Calls both `GAPRole_PeripheralInit` and `GAPRole_CentralInit` | `board-verified` 1P+1C pilot (`src/ll/link/cp.rs`, `examples/ch585-trouble-gatt --features cp`) | 1P+3C absent |
+| Multiple central links | `EXAM/BLE/MultiCentral/APP/multiCentral.c`; `CONFIG.h` `CENTRAL_MAX_CONNECTION=3` | Up to 3 central links | `code` 2-link table (`src/ll/sched.rs`, `src/hci/transport.rs`) | Phase 1: raise to 1P+3C |
+| Multiple peripheral + central | `EXAM/BLE/MultiCentPeri/APP/multiCentPeri_main.c`; `CONFIG.h` `PERIPHERAL_MAX_CONNECTION=1`, `CENTRAL_MAX_CONNECTION=3` | 1 peripheral + 3 central by default | `code` 1P+1C pilot | Phase 1 target |
+
+Official `CONFIG.h` defaults are the same 1 peripheral + 3 central on
+CH583/CH592/CH595/CH572/CH573. This is the default link-count target, not a
+claim that every chip has the RAM to hold it in wchble.
+
+### PHY, DLE and connection features
+
+| Capability | Official source | What the source actually does | wchble status | Gap / disposition |
+| --- | --- | --- | --- | --- |
+| LE 2M | `Peripheral`, `Central`, `HID_*`, `SpeedTest_*`, `MultiCentPeri` call `GAPRole_UpdatePHY(..., GAP_PHY_BIT_LE_2M, ...)` | Requests 2M after connect; datasheets list 2M for CH585/CH583/CH592/CH595/CH572/V208 | `board-verified` CH585 single link (`x1b-2m`); `code` CH592/V208 | Multi-link 2M and ext-adv coexistence still open |
+| LE Coded (500K/125K) | `CH583EVT/EXAM/BLE/LIB/CH58xBLE_LIB.h` exposes Coded; `CH583DS1` lists 500K/125K. No CH585/CH592/V208 example enables it; one CH585 PAwR line is commented out | Vendor library can expose Coded on CH583; official examples do not demonstrate it | CH32V208 driver has Coded S2/S8 bits (`src/rf/family/ch32v208.rs`), unverified; CH585/CH592 silently map Coded to 1M (`ch585.rs`, `ch592.rs`); CH583 rejects non-1M (`ch583.rs`) | Phase 7: either implement with board evidence or reject explicitly; never advertise Coded without evidence |
+| DLE | `CONFIG.h` `BLE_BUFF_MAX_LEN=251` on CH585/CH583/CH592/CH595; `27` on CH573/CH572 | Vendor buffer can hold 251-byte ACL; examples negotiate MTU | `board-verified` DLE path (`src/ll/dle.rs`, `examples/ch32v208-ble --features dle`) | No gap for DLE itself; throughput still unverified |
+| CSA #2 | Vendor library uses channel selection algorithm #2; `CONFIG.h` has no explicit switch | Official stack uses CSA #2 by default | `board-verified` CSA #2 (`src/ll/conn.rs`) | No gap |
+| Privacy / RPA / FAL | Vendor `GAPBondMgr` + privacy examples; `CONFIG.h` `BLE_SNV` | Bond storage, RPA, filter accept list | `board-verified` (`src/ll/privacy.rs`, `src/storage`, `examples/ch585-trouble-gatt --features privacy`) | No gap for implemented paths |
+| LE Secure Connections / bonding | Vendor `GAPBondMgr`; HID/ANCS examples pair | LESC, bonding, key storage | `board-verified` (`src/ll/enc.rs`, `examples/ch585-trouble-gatt --features secure`) | Platform-specific pairing UI still peer-limited |
+
+### Extended, periodic and PAwR advertising
+
+| Capability | Official source | What the source actually does | wchble status | Gap / disposition |
+| --- | --- | --- | --- | --- |
+| Extended advertising (primary + AUX) | CH585 has no dedicated folder; `SYNC_ADV` uses periodic; vendor library supports extended sets | `ADV_EXT_IND` + `AUX_ADV_IND`; secondary PHY selectable | `board-verified` one set, non-connectable, non-scannable, 1M/2M AUX (`src/ll/adv.rs` `ExtAdvState`, `examples/ch585-trouble-gatt --features x2-ext-adv`) | No connectable/scannable ext set; no AUX chain |
+| Extended scanning | `SYNC_SCAN/APP/observer.c`; vendor `GAPRole_ObserverStartDiscovery` with extended info | Scans extended advertising, reads `periodicAdvInterval`, creates sync | `absent`; 0x2042 returns Command Disallowed (`src/hci/runner.rs`); `scan.rs` recognizes `AdvExtInd` only | Phase 2 |
+| Periodic advertising | `SYNC_ADV/APP/broadcaster.c` | Periodic advertising enabled; `DEFAULT_PERIODIC_INTERVAL=80` (100 ms); ADI and TX power included | `absent` | Phase 3 |
+| Periodic sync | `SYNC_SCAN/APP/observer.c` | `GAPRole_CreateSync`, periodic interval, sync timeout, periodic reports | `absent` | Phase 3 |
+| PAwR advertiser | `PAwR_ADV/APP/adv_periodic.c` | 4 subevents, 16 response slots, 32-byte subevent data; `GAPPawr_SetSubeventData` | `absent` | Phase 6 (stretch) |
+| PAwR responder | `PAwR_RSP/APP/rsp_sync.c`, `rsp_peripheral.c` | Syncs to periodic train, responds in its slot | `absent` | Phase 6 (stretch) |
+
+`SYNC_ADV` is a broadcaster example: it demonstrates periodic advertising, not
+periodic advertising coexisting with a connection. `SYNC_SCAN` is an observer
+example: it demonstrates sync establishment and periodic reports, not a
+connection. Coexistence must be tested separately.
+
+### Profiles and applications
+
+| Capability | Official source | What the source actually does | wchble status | Gap / disposition |
+| --- | --- | --- | --- | --- |
+| Heart Rate | `HeartRate/APP/heartrate.c` | HRS measurements every 2 s; Battery and DIS | `absent` as a profile; GATT/DIS/Battery primitives exist | Phase 5 |
+| Cycling Speed and Cadence | `CyclingSensor/APP/cyclingsensor.c` | CSC measurements; Battery and DIS | `absent` as a profile | Phase 5 |
+| Running Speed and Cadence | `RunningSensor/APP/runningsensor.c` | RSC measurements; Battery and DIS | `absent` as a profile | Phase 5 |
+| HID keyboard | `HID_Keyboard/APP/hidkbd.c` | HID over GATT; report map; 2M request | `board-verified` encrypted keyboard (`examples/ch585-hid-keyboard`) | Report map coverage only |
+| HID mouse | `HID_Mouse/APP/hidmouse.c` | 4-byte mouse report; 2M request | `absent` as an example; HOGP host parses mouse reports (`src/hogp.rs`) | Phase 5 |
+| HID consumer control | `HID_Consumer/APP/hidconsumer.c` | Consumer report; 2M request | `absent` | Phase 5 |
+| HID touch | `HID_Touch/APP/hidtouch.c` | 6-byte touch report; 2M request | `absent` | Phase 5 |
+| ANCS client | `Peripheral_ancs_client/` | GATT client for Apple Notification Center Service; requires iOS peer | `absent` | Phase 5, `peer-limited` without an iPhone |
+| UART over GATT | `BLE_UART/APP/peripheral.c` | UART FIFO bridged to a GATT write/notify pipe | `board-verified` NUS-style pipe (`examples/ch585-trouble-gatt`) | WCH-compatible service mapping still open |
+| Throughput test | `SpeedTest_Peripheral`, `SpeedTest_Central` | ATT throughput test; 2M request; 7.5 ms connection interval | `absent` as an example; DLE/2M primitives exist | Phase 5 |
+| BLE USB dongle | `BLE_USB/APP/peripheral.c`, `app_usb.c` | USB HID dongle bridging a BLE HID device to a host | `absent`; requires a USB device stack | Out of scope |
+| BR/EDR SSP + NFC OOB | `HID_BTSSP_NFC/` | BR/EDR SSP and NFC out-of-band pairing, not a BLE-only profile | `absent`; no NFC or BR/EDR stack | Out of scope |
+| Remote controller | `CH592EVT/EXAM/BLE/RemoteController*` | Vendor remote-control application | `absent` | Out of scope |
+| IoCHub / network | `IoCHub_NET/` | Proprietary WCH network application | `absent` | Out of scope |
+| Mesh | `MESH/` + `libMESH.a` | Closed vendor mesh library | `absent`; closed library cannot run on our controller | Out of scope |
+| LWNS | `LWNS/` + `LIBWCHLWNS.a` | Closed vendor network stack | `absent` | Out of scope |
+| RF Basic / RF PHY | `RF_Basic_Tx/Rx`, `RF_PHY_Tx/Rx/Hop` | Private 2.4 GHz modes (arbitrary frequency, AA, 251-byte payload, hopping), not BLE advertising/connection | `absent` by design; our `tx_basic`/`rx_basic` are BLE-path primitives | Out of scope |
+
+### OTA, test mode and chip enablement
+
+| Capability | Official source | What the source actually does | wchble status | Gap / disposition |
+| --- | --- | --- | --- | --- |
+| OTA / IAP | `BackupUpgrade_IAP`, `BackupUpgrade_JumpIAP`, `BackupUpgrade_OTA`, `OnlyUpdateApp_*`; OTA PDF | Vendor boot layout with fixed LIB and swappable APP; OTA transport is vendor-specific | `code` image header/boot selection (`src/ota/mod.rs`); boot-manager and slot examples (`examples/ch585-boot-manager`, `ch585-ota-layout`); no BLE DFU transport | Blocked: secure image 345,384 B > 216 KiB slot; user decision 2026-11-24 rejects CRC-only/lab DFU |
+| Direct Test Mode | `Direct_Test_Mode/APP/RF_dtm.c`, `RF_main.c` | HCI DTM over UART1 at 115200: 1M/2M RX/TX, Test End, enhanced 0x2033/0x2034, power/PA/LNA/single-carrier | `absent`; CH32V208 has only a demod `set_dtm` hook | Phase 4 |
+| CH585 BLE Host | CH585 EVT examples | Full vendor Host/GATT roles | `board-verified` Host/GATT/central/HOGP (`examples/ch585-trouble-gatt`, `ch585-central`) | Primary target |
+| CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`) | Secondary target; Coded/PAwR not verified |
+| CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 paused | Do not resume P5 in this branch |
+| CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController | `code` RF smoke only (`examples/ch592-rf-smoke`); no Host example | Code-only until a board is confirmed |
+| CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus PAwR | `code` RF smoke only (`examples/ch582-rf-smoke`); backend lacks `LinkRadio` | Code-only; no current board |
+| CH572 / CH595 | CH572/CH595 EVT examples | CH572: peripheral/HID/SpeedTest/RF_PHY; CH595: broad family | `absent`; both are `stub_radio!` backends | Out of scope until MMIO is ported and a board is available |
+
+## Per-chip support
+
+| Chip | BLE version (datasheet) | PHY | Backend | Host/examples | Board evidence | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| CH585 | 5.4 | 2M/1M | Full `LinkRadio` | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
+| CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded bits unverified | Peripheral/NUS, secure, DLE, 2M | `board-verified` | Secondary target; 64 KiB SRAM; Coded needs evidence |
+| CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable | `board-verified` | P5 paused; 18 KiB SRAM; 16 KiB DMA window |
+| CH592 | 5.4 | 2M/1M | Full `LinkRadio` | RF smoke only | Historical 2026-11-08 run on `F93D…`; probe serial now maps to CH585 | Code-only; 26 KiB SRAM; no Host example |
+| CH583 | 5.0 | 2M/1M/500K/125K | `Radio` only, no `LinkRadio`; 1M-only `check_mode` | RF smoke only | No current board | Code-only; Coded/2M driver gap |
+| CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
+| CH595 | 5.4 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
+
+## Disposition
+
+| Area | Disposition |
+| --- | --- |
+| Multi-link 1P+3C | Phase 1, CH585 board-verified; V208/CH592/CH573 not enabled by default |
+| Extended scanning | Phase 2, CH585 board-verified; CH592/V208 code-level |
+| Periodic advertising + SYNC | Phase 3, CH585 board-verified; V208 code-level |
+| DTM | Phase 4, CH585 + V208 board-verified; CH573 1M only |
+| Profiles | Phase 5, CH585; ANCS `peer-limited` without iPhone; BLE_USB/NFC/IoCHub out |
+| PAwR | Phase 6 stretch, CH585; no claim if timing fails |
+| PHY honesty | Phase 7; reject Coded on CH585/CH592; verify V208; CH583 code-only |
+| OTA | Blocked; document size/layout conditions, do not build CRC-only DFU |
+| Mesh/LWNS/RF_Basic/RF_PHY | Out of scope |
+| CH572/CH595 | Out of scope until MMIO ported and board available |
+
+## Known evidence conflicts and traps
+
+1. **CH592 probe serial.** `examples/ch592-rf-smoke/README.md` records a
+   2026-11-08 run on `1a86:8010:F93D8F067E10`, while the 2026-12-08 probe map
+   records that serial as CH585. The historical run is retained, but CH592
+   board identity must be re-confirmed before any current CH592 claim.
+2. **CH32V208 probe serial.** Older records use `2FC48F06B4A8`; the current
+   map uses `7E238F0602BE`. Both are historical; re-check per session.
+3. **CH585/CH592 Coded.** `set_phy_tx_mode`/`set_phy_rx_mode` currently fall
+   through to 1M for Coded requests. The datasheets list only 2M/1M. This is a
+   protocol mismatch until Phase 7 makes the rejection explicit.
+4. **CH583 hardware vs driver.** The datasheet and vendor library expose
+   2M/500K/125K, but `src/rf/family/ch583.rs` rejects every non-1M mode and
+   does not implement `LinkRadio`. Do not infer CH583 capability from the
+   datasheet alone.
+5. **Official folder names.** `SYNC_ADV` demonstrates periodic advertising,
+   not periodic advertising plus a connection. `Broadcaster` is
+   `ADV_NONCONN_IND`, not scannable. `PAwR_ADV` includes a central connection
+   path for its test flow; that does not make PAwR a GATT profile.
+6. **V208 external examples.** The local `CH32V20xEVT` extraction lacks the
+   BLE examples. Rows from `openwch/ch32v20x` are `external-evidence`; running
+   them on the board requires fetching that repository at the recorded commit.
+
+## Verification log for this document
+
+- Read CH585 `CONFIG.h` and the GAP role/profile mains listed above.
+- Read CH585 `SYNC_ADV`, `SYNC_SCAN`, `PAwR_ADV`, `PAwR_RSP`,
+  `Direct_Test_Mode`, and the HID/HeartRate/Cycling/Running/ANCS/UART/
+  SpeedTest sources.
+- Read CH583/CH592/CH595/CH572/CH573 example inventories and `CONFIG.h`.
+- Listed `openwch/ch32v20x` at commit
+  `b375bbbc7dfe8642d6fb7c17e6d3207ee1c3c9c1` (2026-10-19) and read its BLE
+  example inventory.
+- Read the wchble sources named in the status column; no board run was made
+  for this document.
+
+## Maintenance
+
+Update this document when a capability moves between `absent`/`code`/
+`host-tested`/`board-verified`, when a board/probe identity changes, or when an
+official EVT example changes behaviour. Keep `BACKLOG.md` as the authority for
+open work and acceptance gates; this document is the capability map, not a
+second task list.
