@@ -38,6 +38,11 @@ pub const TARGET_NAME: &[u8] = b"wch585-c1";
 const TARGET_NAMES: [&[u8]; 3] = [b"wch585-c1", b"wch585-c2", b"wch585-c3"];
 #[cfg(not(feature = "multi-link"))]
 const TARGET_NAMES: [&[u8]; 1] = [TARGET_NAME];
+/// macOS may put the local name in the scan response, which a passive scanner
+/// never requests. The fixtures also advertise a unique 16-bit UUID in the
+/// advertising packet, so match on that for the outbound Central links.
+#[cfg(feature = "multi-link")]
+const TARGET_UUIDS: [u16; 3] = [0xfff1, 0xfff2, 0xfff3];
 pub const READ_INITIAL: u32 = 0x2a;
 pub const WRITE_VALUE: u32 = 0x2b;
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -166,6 +171,23 @@ impl EventHandler for TargetScan<'_> {
                     Ok(AdStructure::CompleteLocalName(name)) if name == target
                 )
             });
+            #[cfg(feature = "multi-link")]
+            let mut matched_uuid = 0u32;
+            #[cfg(feature = "multi-link")]
+            if !matched {
+                if let Some(uuid) = TARGET_UUIDS.get(self.target_index.get()).copied() {
+                    matched = AdStructure::decode(report.data).any(|ad| match ad {
+                        Ok(AdStructure::CompleteServiceUuids16(uuids))
+                        | Ok(AdStructure::IncompleteServiceUuids16(uuids)) => {
+                            uuids.iter().any(|u| u16::from_le_bytes(*u) == uuid)
+                        }
+                        _ => false,
+                    });
+                    if matched {
+                        matched_uuid = u32::from(uuid);
+                    }
+                }
+            }
             #[cfg(feature = "secure")]
             if !matched && report.addr_kind == AddrKind::RANDOM {
                 matched = self
@@ -174,9 +196,26 @@ impl EventHandler for TargetScan<'_> {
                     .flatten()
                     .any(|irk| irk.resolve_address(&report.addr));
             }
-            if matched && self.found.get().is_none() {
-                self.found
-                    .set(Some(Address::new(report.addr_kind, report.addr)));
+            if matched {
+                #[cfg(feature = "multi-link")]
+                {
+                    let index = self.target_index.get().min(3);
+                    let bytes = report.addr.into_inner();
+                    let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let hi = u32::from(bytes[4]) | u32::from(bytes[5]) << 8;
+                    // SAFETY: single-threaded example; the Host task is the
+                    // only writer of this observation buffer.
+                    unsafe {
+                        let diag = core::ptr::addr_of_mut!(crate::SCAN_MATCH).cast::<u32>();
+                        diag.add(index * 3).write_volatile(lo);
+                        diag.add(index * 3 + 1).write_volatile(hi);
+                        diag.add(index * 3 + 2).write_volatile(matched_uuid);
+                    }
+                }
+                if self.found.get().is_none() {
+                    self.found
+                        .set(Some(Address::new(report.addr_kind, report.addr)));
+                }
             }
         }
     }
@@ -832,8 +871,12 @@ async fn client_round(
             }
             gatt_cycle(&client, stats).await.is_ok()
         };
-        let (_, ok) = join(client.task(), operations).await;
-        ok
+        // `client.task()` runs until the link closes; `select` stops it as
+        // soon as the one-shot GATT round finishes, because the link is held.
+        match select(operations, client.task()).await {
+            Either::First(ok) => ok,
+            Either::Second(_) => false,
+        }
     };
     match select(connection_events(connection, stack, stats), session).await {
         Either::First(()) => false,

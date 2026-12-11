@@ -105,6 +105,10 @@ static mut TRACE: [u32; 128 * 8] = [0; 128 * 8];
 /// existing runner remain untouched.
 #[no_mangle]
 static mut SECURE_STATS: [u32; 16] = [0; 16];
+/// Multi-link scan evidence: per target index, peer address and matched UUID.
+#[cfg(feature = "multi-link")]
+#[no_mangle]
+static mut SCAN_MATCH: [u32; 12] = [0; 12];
 
 // X2a beacon evidence, written by the RF owner. `rounds` counts completed
 // primary+AUX pairs and `events` the whole extended advertising events (one
@@ -2130,6 +2134,7 @@ fn cp_scan_fragment<F: Future>(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     conn_buf: &mut CpConnInd,
     scan_channel: u8,
+    window_us: u32,
     used: &[u32],
     initiator: &mut Option<CpInitiator>,
     mut app: Pin<&mut F>,
@@ -2171,7 +2176,7 @@ fn cp_scan_fragment<F: Future>(
     }
     radio.set_channel(scan_channel).unwrap();
     let now = clock.now_us();
-    let until = now.wrapping_add(CP_SCAN_WINDOW_US);
+    let until = now.wrapping_add(window_us);
     let expires = earlier(finish, until.wrapping_add(CP_SCAN_CAPTURE_US));
     let mut out = CpScan::Idle;
     if let Some(packet) = cp_receive_scan(
@@ -2265,7 +2270,6 @@ fn cp_loop<F: Future>(
     // gap admitted after a switch.
     const ADV_SPAN_US: u32 = 900;
     const ADV_EXIT_US: u32 = 160;
-    const SCAN_SPAN_US: u32 = CP_SCAN_WINDOW_US + CP_SCAN_CAPTURE_US + 100;
     const SCAN_EXIT_US: u32 = 160;
     const SWITCH_GUARD_US: u32 = 300;
 
@@ -2284,7 +2288,8 @@ fn cp_loop<F: Future>(
     while !reached(clock.now_us(), finish) {
         if bg_work.is_none() {
             let now = clock.now_us();
-            let want_scan = soft.scan_state().enabled
+            let scan_state = soft.scan_state();
+            let want_scan = scan_state.enabled
                 || soft.pending_connect().is_some()
                 || initiator.is_some();
             let want_adv = soft.ll.adv.enabled && links.len() < MAX_LINKS;
@@ -2301,10 +2306,16 @@ fn cp_loop<F: Future>(
             if scan_due || adv_due {
                 let start_us = now;
                 let window = if scan {
+                    // Honor the Host's scan window/interval: one 6 ms window
+                    // per pass leaves too little air time to find a peer.
+                    let span = u32::from(scan_state.window_slots)
+                        .saturating_mul(625)
+                        .max(CP_SCAN_WINDOW_US)
+                        .saturating_add(CP_SCAN_CAPTURE_US + 100);
                     BackgroundWindow {
                         kind: BackgroundKind::Scanning,
                         start_us,
-                        end_us: start_us.wrapping_add(SCAN_SPAN_US),
+                        end_us: start_us.wrapping_add(span),
                         exit_us: SCAN_EXIT_US,
                         priority: 0,
                     }
@@ -2410,6 +2421,9 @@ fn cp_loop<F: Future>(
                 let mut connected = None;
                 if bg_is_scan {
                     let channel = cp_scan_channel(&mut scan_channel);
+                    let scan_window_us = u32::from(soft.scan_state().window_slots)
+                        .saturating_mul(625)
+                        .max(CP_SCAN_WINDOW_US);
                     if let CpScan::Connect(params, end) = cp_scan_fragment(
                         radio,
                         clock,
@@ -2417,6 +2431,7 @@ fn cp_loop<F: Future>(
                         rx,
                         conn_buf,
                         channel,
+                        scan_window_us,
                         &core::array::from_fn::<u32, MAX_LINKS, _>(|i| {
                             live[i].map_or(0, |(_, aa)| aa)
                         }),
@@ -2470,7 +2485,10 @@ fn cp_loop<F: Future>(
                 }
                 inc(46);
                 if bg_is_scan {
-                    next_scan = clock.now_us().wrapping_add(1_000);
+                    let interval = u32::from(soft.scan_state().interval_slots)
+                        .saturating_mul(625)
+                        .max(1_000);
+                    next_scan = clock.now_us().wrapping_add(interval);
                 } else {
                     let interval_us = soft.adv_interval_us();
                     next_adv = clock.now_us().wrapping_add(interval_us);

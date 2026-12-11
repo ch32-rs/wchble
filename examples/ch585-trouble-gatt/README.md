@@ -353,20 +353,30 @@ slots and runs the official default mix: one inbound Peripheral link (a macOS
 central) plus three outbound Central links. The controller side is the
 `wchble/multi-link` HCI ring; `small-ram` cannot be combined with it.
 
-Peers: three macOS `tools/mac_peripheral.swift` processes advertise
-`wch585-c1`, `wch585-c2`, `wch585-c3` with `plain` permissions (no encryption),
-and `tools/central.swift` drives the inbound `wch585-p4` GATT cycle. Each
-outbound link runs one discovery/read/write/notify cycle; the links are then
-held while the counters are read.
+Peers: `tools/mac_peripheral.swift` advertises a unique 16-bit service UUID
+(`FFF1`/`FFF2`/`FFF3`) with `plain` permissions, and `tools/central.swift`
+drives the inbound `wch585-p4` GATT cycle. Each outbound link runs one
+discovery/read/write/notify cycle; the links are then held while the counters
+are read.
+
+**Peer requirement:** each outbound link needs its own advertiser on a separate
+Bluetooth controller. Three `mac_peripheral` processes on one Mac share the
+controller's address: in the 2026-12-11 round the `FFF1` and `FFF2` scans both
+matched `f3b045b5c889`, and the second connect landed on the first advertiser.
+`multi_link_run.py` detects that collapse and reports it. Use one Mac, one
+Android GATT server and one more controller, or run the outbound-only subset:
 
 ```sh
 cargo build --release --features multi-link,long-run
 python3 tools/multi_link_run.py --out /tmp/ch585-multi-link --run-seconds 360
+python3 tools/multi_link_run.py --out /tmp/ch585-multi-out --run-seconds 25 --no-inbound
 ```
 
-Status: the four-slot table and this example build are `code`/`host-tested`;
-the CH585 1P+3C board round is pending. Do not read a successful build as
-evidence that four links stay up, or that the `small-ram` images changed.
+Status: the four-slot table, this example and the scan fixes are
+`code`/`host-tested`. The CH585 1P+3C board gate is **peer-limited**: the
+2026-12-11 rounds reached 1 inbound + 1 outbound link and a complete GATT
+cycle with `TX_LATE=0`, but the three-Mac-peer set cannot present three
+addresses. Do not read a successful build as evidence that four links stay up.
 
 ## S2: LE Secure Connections (feature `secure`)
 

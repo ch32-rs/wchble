@@ -13,6 +13,9 @@ let serviceUUID = CBUUID(string: "00001000-b0cd-11ec-871f-d45ddf138840")
 let valueUUID = CBUUID(string: "00001001-b0cd-11ec-871f-d45ddf138840")
 let localName = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "wch585-p4"
 let plain = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "plain"
+// A passive scanner cannot request the scan response where macOS may place
+// the local name, so an optional 16-bit UUID goes in the advertising packet.
+let uuid16 = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : nil
 
 func log(_ line: String) {
     FileHandle.standardOutput.write((line + "\n").data(using: .utf8)!)
@@ -53,10 +56,16 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
 
     func advertise() {
         advertising = true
-        // Only the name fits: flags + 128-bit UUID + name exceeds the 31-byte
-        // legacy advertising data, and macOS drops the name when it does not.
-        manager.startAdvertising([CBAdvertisementDataLocalNameKey: localName])
-        log("{\"event\":\"advertising\",\"name\":\"\(localName)\"}")
+        let data: [String: Any]
+        if let uuid16 {
+            data = [CBAdvertisementDataServiceUUIDsKey: [CBUUID(string: uuid16)]]
+        } else {
+            // Only the name fits: flags + 128-bit UUID + name exceeds the
+            // 31-byte legacy advertising data, and macOS drops the name.
+            data = [CBAdvertisementDataLocalNameKey: localName]
+        }
+        manager.startAdvertising(data)
+        log("{\"event\":\"advertising\",\"name\":\"\(localName)\",\"uuid\":\"\(uuid16 ?? "")\"}")
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
