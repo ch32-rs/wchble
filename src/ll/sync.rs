@@ -105,13 +105,17 @@ pub struct SyncReceiver {
 
 impl SyncReceiver {
     /// `anchor_us` is the capture time of the packet carrying SyncInfo.
-    /// Events already in the past are skipped so `next_us > now_us`.
+    ///
+    /// `grace_us` is how late after the nominal start the first event may still
+    /// be attempted (same meaning as [`Self::catch_up`]). Pass the RX window so
+    /// a just-due first event is not skipped at construction.
     pub fn new(
         info: SyncInfo,
         sync_handle: u16,
         anchor_us: u32,
         timeout_10ms: u16,
         now_us: u32,
+        grace_us: u32,
     ) -> Option<Self> {
         if info.interval_slots < 0x0006 || info.channel(0).is_none() {
             return None;
@@ -123,8 +127,7 @@ impl SyncReceiver {
             next_us: anchor_us.wrapping_add(info.offset_us()),
             next_counter: info.event_counter,
         };
-        // Construction uses no grace: past events are already unrecoverable.
-        receiver.catch_up(now_us, 0);
+        receiver.catch_up(now_us, grace_us);
         Some(receiver)
     }
 
@@ -226,13 +229,17 @@ mod tests {
     #[test]
     fn receiver_skips_past_events_and_advances() {
         let info = info(); // offset 6 ms, interval 100 ms
-        let mut rx = SyncReceiver::new(info, 0x0041, 1_000, 30, 1_000).unwrap();
+        // Construction with grace keeps a just-due first event.
+        let mut rx = SyncReceiver::new(info, 0x0041, 1_000, 30, 7_200, 500).unwrap();
         assert_eq!(rx.next_event(), Some((7_000, 25, 0)));
         // Exactly at the due time stays receivable when grace covers it.
         rx.catch_up(7_000, 500);
         assert_eq!(rx.next_event(), Some((7_000, 25, 0)));
         rx.catch_up(7_501, 500);
         assert_eq!(rx.next_event(), Some((107_000, 20, 1)));
+        // Without grace the same late construction would already have skipped.
+        let skipped = SyncReceiver::new(info, 0x0042, 1_000, 30, 7_200, 0).unwrap();
+        assert_eq!(skipped.next_event(), Some((107_000, 20, 1)));
         rx.advance();
         assert_eq!(rx.next_event(), Some((207_000, 6, 2)));
         rx.resync(207_150);

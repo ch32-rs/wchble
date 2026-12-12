@@ -1389,8 +1389,8 @@ sync, async Command Status on 0x2044, cancel emits 0x0e with 0x44),
 0x2047-0x204a (periodic advertiser list, locked during list-based create sync),
 0x2059 (receive enable), and 0x0e/0x0f/0x10 events (decoded with `bt-hci` in
 host tests). Host tests pass: `cargo test` 77; `--features ch585,controller`
-581; `--features ch32v208,controller` 581; `--features ch585,controller,multi-link`
-583.
+582; `--features ch32v208,controller` 582; `--features ch585,controller,multi-link`
+584.
 
 - [x] **CH585 periodic sync receive board round (1M and 2M).** Scanner image
   `f231d5c5…` (`examples/ch585-ext-scan --features sync`) on probe
@@ -1405,6 +1405,9 @@ host tests). Host tests pass: `cargo test` 77; `--features ch585,controller`
   fixes, a fresh board round used scanner `2eaa44e853a78fc8` against V208
   `799e93e94b066b5a` (1M: 180 reports / 0 misses) and `b1638fb94c0ac335`
   (2M: 177 / 3); HCI 0x0d `Periodic_Advertising_Interval` is now 128 on both.
+  A second Codex pass (`phase3-rereview.md`) still failed F3/F5/F7; after the
+  residual fixes, scanner `f52bd48400e39b46` retested 165/0 (1M) and 175/4 (2M)
+  with the same fixtures and interval 128.
 - [ ] **HCI-driven periodic advertiser on air.** `PeriodicAdvState` and HCI
   0x203e-0x2040 are host-tested, and `PeriodicAdvState` built the on-air PDUs
   in the V208 fixture, but there is no standalone HCI-driven CH585 periodic
@@ -1428,8 +1431,8 @@ advertisers), duration/period and `LE Scan Timeout`, and encodes
 when `SyncInfo` is present). `examples/ch585-ext-scan` drives the controller
 through raw HCI and follows AuxPtr on 1M/2M. Extended and legacy scanning are
 mutually exclusive. Host tests pass: `cargo test` 77;
-`--features ch585,controller` 581; `--features ch32v208,controller` 581;
-`--features ch585,controller,multi-link` 583. The capability is `board-verified`
+`--features ch585,controller` 582; `--features ch32v208,controller` 582;
+`--features ch585,controller,multi-link` 584. The capability is `board-verified`
 on CH585 (2026-12-12) for the fixture's fixed 600 µs single-AUX case.
 
 - [x] **CH585 board round.** Post-re-review round (2026-12-12): scanner image

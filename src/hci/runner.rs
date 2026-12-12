@@ -283,8 +283,9 @@ pub struct SoftRunner {
     sync: Option<SyncHandleState>,
     /// Report delivery for the established train (0x2059), default enabled.
     sync_receive_enabled: bool,
-    /// Sync Established (0x0e) or Sync Lost (0x10) waiting for queue space.
-    pending_sync_meta: Option<([u8; 16], u8)>,
+    /// Sync Established (0x0e) / Sync Lost (0x10) waiting for queue space.
+    /// Two slots keep Established→Lost ordered under backpressure.
+    pending_sync_meta: [Option<([u8; 16], u8)>; 2],
     /// Filter_Duplicates window; cleared with every scan-enable transition.
     dedup: DedupCache,
     pending_connect: Option<CreateConnRequest>,
@@ -381,7 +382,7 @@ impl SoftRunner {
             core::ptr::addr_of_mut!((*dst).create_sync).write(None);
             core::ptr::addr_of_mut!((*dst).sync).write(None);
             core::ptr::addr_of_mut!((*dst).sync_receive_enabled).write(true);
-            core::ptr::addr_of_mut!((*dst).pending_sync_meta).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_sync_meta).write([None; 2]);
             core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
             core::ptr::addr_of_mut!((*dst).pending_connect).write(None);
             core::ptr::addr_of_mut!((*dst).adv_reports_dropped).write(0);
@@ -1354,6 +1355,9 @@ impl SoftRunner {
     }
 
     /// Push an LE meta sync lifecycle event, or hold it until the queue drains.
+    ///
+    /// Events never bypass an older pending entry: with a full bridge they wait
+    /// in FIFO order so Established cannot be overwritten by a later Lost.
     fn queue_sync_meta(&mut self, payload: &[u8]) -> bool {
         let subevent = payload[0];
         let mask_bit = match subevent {
@@ -1364,28 +1368,39 @@ impl SoftRunner {
         if !self.bridge.le_event_enabled(mask_bit) {
             return true;
         }
-        if self.bridge.try_push_event(event_packet(0x3e, payload)) {
-            return true;
-        }
         let mut buf = [0u8; 16];
         let len = payload.len().min(16);
         buf[..len].copy_from_slice(&payload[..len]);
-        self.pending_sync_meta = Some((buf, len as u8));
+        // Drain older pending first so a free bridge slot keeps event order.
+        self.flush_pending_sync_meta();
+        if self.pending_sync_meta.iter().all(|slot| slot.is_none())
+            && self.bridge.try_push_event(event_packet(0x3e, &buf[..len]))
+        {
+            return true;
+        }
+        for slot in self.pending_sync_meta.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((buf, len as u8));
+                return false;
+            }
+        }
+        // Both slots occupied under sustained backpressure: drop this event.
         false
     }
 
     fn flush_pending_sync_meta(&mut self) -> bool {
-        let Some((buf, len)) = self.pending_sync_meta else {
-            return false;
-        };
-        if self
-            .bridge
-            .try_push_event(event_packet(0x3e, &buf[..usize::from(len)]))
-        {
-            self.pending_sync_meta = None;
-            return true;
+        let mut flushed = false;
+        while let Some((buf, len)) = self.pending_sync_meta[0] {
+            if !self
+                .bridge
+                .try_push_event(event_packet(0x3e, &buf[..usize::from(len)]))
+            {
+                break;
+            }
+            self.pending_sync_meta[0] = self.pending_sync_meta[1].take();
+            flushed = true;
         }
-        false
+        flushed
     }
 
     pub fn pending_connect(&self) -> Option<CreateConnRequest> {
@@ -1954,7 +1969,7 @@ impl SoftRunner {
         self.create_sync = None;
         self.sync = None;
         self.sync_receive_enabled = true;
-        self.pending_sync_meta = None;
+        self.pending_sync_meta = [None; 2];
         self.privacy = Privacy::new();
         // `LinkLayer::new` resets AdvA to a zero random address; restore the
         // selected own address even when only a public BD_ADDR is known.
@@ -3188,6 +3203,11 @@ impl SoftRunner {
             return HCI_UNSUPPORTED_FEATURE;
         }
         if self.sync.is_some() || self.create_sync.is_some() {
+            return HCI_COMMAND_DISALLOWED;
+        }
+        // A still-pending Established/Lost must reach the Host before a new
+        // Create Sync can start, otherwise event order collapses under load.
+        if self.pending_sync_meta.iter().any(|slot| slot.is_some()) {
             return HCI_COMMAND_DISALLOWED;
         }
         let mut addr = [0u8; 6];
@@ -8102,6 +8122,96 @@ mod tests {
             expect_command_complete(0x2049, HCI_SUCCESS, &[]);
         });
         assert_eq!(runner.periodic_advertiser_list().count(), 0);
+    }
+
+    #[test]
+    fn sync_lifecycle_events_queue_in_order_under_backpressure() {
+        use bt_hci::FromHciBytes as _;
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let addr = [0xc1, 0xff, 0xee, 0, 0, 0x2a];
+        let mut params = [0u8; 14];
+        params[0] = 0x00;
+        params[1] = 5;
+        params[2] = 1;
+        params[3..9].copy_from_slice(&addr);
+        params[11..13].copy_from_slice(&0x0064u16.to_le_bytes());
+        let scan_params = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+        pollster::block_on(async {
+            // Extended report (13) + Sync Established (14) + Sync Lost (16).
+            inject_cmd(0x2001, &[0, 0xb0, 0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &scan_params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+            inject_cmd(0x2044, &params);
+            runner.serve_one().await;
+            expect_command_status(0x2044, HCI_SUCCESS);
+        });
+        let request = runner.pending_create_sync().unwrap();
+
+        // Fill the bridge so lifecycle events must park in pending_sync_meta.
+        let data = [0x02, 0x01, 0x06];
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x1123, [1; 6], &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        let report = ext_report(&primary, &aux, &data);
+        let mut queued = 0;
+        while runner.push_ext_adv_report(&report) {
+            queued += 1;
+            assert!(queued < 32);
+        }
+
+        assert!(!runner.sync_established(0, 0x0041, &request, 2, 80, 3, None));
+        assert!(runner.sync_state().is_some());
+        assert!(!runner.sync_lost(0x0041));
+        assert!(runner.sync_state().is_none());
+        // Do not call serve_one while the bridge is full: has_output would wait
+        // forever. Drive pump_once + Host drains instead (same as scan timeout).
+        assert_eq!(
+            runner.create_sync(&params),
+            HCI_COMMAND_DISALLOWED,
+            "Create Sync must wait until pending lifecycle events drain"
+        );
+
+        let mut saw_established = false;
+        let mut saw_lost = false;
+        let mut lost_before_established = false;
+        for _ in 0..64 {
+            while let Some(packet) = transport::try_receive_controller_packet() {
+                let p = packet.payload();
+                if p.len() >= 3 && p[0] == 0x3e {
+                    if p[2] == 0x0e {
+                        saw_established = true;
+                        let _ = bt_hci::event::le::LePeriodicAdvertisingSyncEstablished::from_hci_bytes_complete(
+                            &p[3..],
+                        )
+                        .expect("bt-hci decode pending 0x0e");
+                    } else if p[2] == 0x10 {
+                        if !saw_established {
+                            lost_before_established = true;
+                        }
+                        saw_lost = true;
+                    }
+                }
+            }
+            runner.pump_once();
+            if saw_established && saw_lost {
+                break;
+            }
+        }
+        assert!(saw_established, "Sync Established never drained");
+        assert!(saw_lost, "Sync Lost never drained");
+        assert!(
+            !lost_before_established,
+            "Sync Lost must not overtake a pending Established"
+        );
     }
 
     #[cfg(feature = "small-ram")]

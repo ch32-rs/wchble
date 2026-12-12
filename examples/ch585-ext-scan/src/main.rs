@@ -32,6 +32,11 @@ const CHANNELS: [u8; 3] = [37, 38, 39];
 /// LLE WINDOW count above 0x7FFF is not established on this part.
 const MAX_WINDOW_HALF_US: u32 = 30_000;
 const AUX_WINDOW_HALF_US: u32 = 4_000;
+/// How late after a periodic due time `SyncReceiver::catch_up` may still try
+/// the event (real µs, not LLE half-µs). Sized above the on-time post-due LLE
+/// window so a deferred poll does not skip a still-receivable packet.
+#[cfg(feature = "sync")]
+const PERIODIC_CATCH_UP_GRACE_US: u32 = 4_000;
 /// Arm this long before the AuxPtr instant to cover the arm path.
 const AUX_ARM_LEAD_US: u32 = 400;
 /// Extra search time after the expected packet start.
@@ -853,9 +858,15 @@ fn run_sync_loop(
                     continue;
                 }
                 if let Some((info, anchor, _, _, _, phy)) = sync_info_snapshot() {
-                    if let Some(rx) =
-                        SyncReceiver::new(info, HANDLE, anchor, req.timeout_10ms, clock.now_us())
-                    {
+                    // Same grace as the steady-state catch-up below.
+                    if let Some(rx) = SyncReceiver::new(
+                        info,
+                        HANDLE,
+                        anchor,
+                        req.timeout_10ms,
+                        clock.now_us(),
+                        PERIODIC_CATCH_UP_GRACE_US,
+                    ) {
                         sync_phy = phy;
                         receiver = Some(rx);
                     }
@@ -867,17 +878,20 @@ fn run_sync_loop(
             }
         }
         if let Some(rx) = receiver.as_mut() {
-            // Keep a just-due event receivable across the fixed RX window.
-            const CATCH_UP_GRACE_US: u32 = AUX_WINDOW_HALF_US;
-            rx.catch_up(clock.now_us(), CATCH_UP_GRACE_US);
+            // Keep a just-due event receivable: receive_periodic arms up to LEAD_US
+            // early with a ~2 ms LLE window, so a poll a few ms after due can still
+            // hear the packet. This value is real microseconds, not LLE half-µs.
+            rx.catch_up(clock.now_us(), PERIODIC_CATCH_UP_GRACE_US);
             let Some((due, channel, _counter)) = rx.next_event() else {
                 break;
             };
-            // Bail before a long wait if Create Sync already timed out.
+            // Absolute Create Sync deadline: compare wall time, never due-vs-request
+            // (that wrap-sub fired early when due was slightly behind requested_at).
             if !established {
                 if let Some(req) = request {
                     let timeout = u32::from(req.timeout_10ms) * 10_000;
-                    if timeout != 0 && due.wrapping_sub(requested_at) >= timeout {
+                    let now = clock.now_us();
+                    if timeout != 0 && now.wrapping_sub(requested_at) >= timeout {
                         let _ = soft.sync_established(0x3e, 0, &req, 0, 0, 0, None);
                         receiver = None;
                         request = None;
@@ -887,6 +901,24 @@ fn run_sync_loop(
                         }
                         drain_events(soft);
                         continue;
+                    }
+                    // Cap the wait so a far-future due cannot overrun Create Sync.
+                    if timeout != 0 {
+                        let deadline = requested_at.wrapping_add(timeout);
+                        let until_due = due.wrapping_sub(now) as i32;
+                        let until_deadline = deadline.wrapping_sub(now) as i32;
+                        if until_due > until_deadline && until_deadline > 0 {
+                            clock.delay_us(until_deadline as u32);
+                            let _ = soft.sync_established(0x3e, 0, &req, 0, 0, 0, None);
+                            receiver = None;
+                            request = None;
+                            requested = false;
+                            unsafe {
+                                SYNC_INFO_VALID = false;
+                            }
+                            drain_events(soft);
+                            continue;
+                        }
                     }
                 }
             }
