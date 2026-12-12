@@ -35,15 +35,17 @@ use trouble_host::prelude::*;
 use wchble::crypto::Aes128;
 use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
+#[cfg(feature = "x2-ext-adv-beacon")]
+use wchble::ll::adv::{ExtAdvState, PeriodicAdvState};
 use wchble::ll::conn::ConnectParams;
-use wchble::ll::ctrl::FEATURE_LE_CSA2;
-use wchble::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ;
-#[cfg(feature = "secure")]
-use wchble::ll::ctrl::FEATURE_LE_ENCRYPTION;
 #[cfg(feature = "2m")]
 use wchble::ll::ctrl::FEATURE_LE_2M_PHY;
+use wchble::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ;
+use wchble::ll::ctrl::FEATURE_LE_CSA2;
 #[cfg(feature = "dle")]
 use wchble::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION;
+#[cfg(feature = "secure")]
+use wchble::ll::ctrl::FEATURE_LE_ENCRYPTION;
 use wchble::ll::link::{self, Control, RxResult, Session, X1Snapshot};
 use wchble::rf::family::ch32v208::Ch32v208Radio;
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
@@ -116,8 +118,7 @@ type BleStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
 /// One connection, ATT + LE signaling channels, and a bond table sized to the
 /// persisted list. Without `secure` the bond storage is not compiled in.
 #[cfg(feature = "secure")]
-type Resources =
-    HostResources<DefaultPacketPool, 1, 2, 1, { wchble::storage::bond::MAX_BONDS }>;
+type Resources = HostResources<DefaultPacketPool, 1, 2, 1, { wchble::storage::bond::MAX_BONDS }>;
 #[cfg(not(feature = "secure"))]
 type Resources = HostResources<DefaultPacketPool, 1, 1>;
 
@@ -126,6 +127,10 @@ static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 // TX storage is static: a stop that cannot confirm idle must not free a frame
 // the LLE may still be reading (see `Radio::tx_basic`).
 static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
+#[cfg(feature = "x2-ext-adv-beacon")]
+static AUX_BUF: StaticCell<DmaBuf<257>> = StaticCell::new();
+#[cfg(feature = "x2-ext-adv-beacon")]
+static SYNC_BUF: StaticCell<DmaBuf<257>> = StaticCell::new();
 static RSP_BUF: StaticCell<[u8; 16]> = StaticCell::new();
 static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Ch32v208Radio> = StaticCell::new();
@@ -151,6 +156,14 @@ static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 #[used]
 pub static GATTSTATS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// Phase 2 test fixture counters (built with `x2-ext-adv-beacon`):
+/// 0 stage (1 = running), 1 rounds, 2 primary TX ok, 3 AUX TX ok,
+/// 4 primary errors, 5 AUX errors, 6 last AUX channel, 7 last AUX PHY.
+#[cfg(feature = "x2-ext-adv-beacon")]
+#[no_mangle]
+#[used]
+pub static X2STATS: [AtomicU32; 12] = [const { AtomicU32::new(0) }; 12];
 
 #[cfg(feature = "secure")]
 use embassy_crypto_rustcrypto as _;
@@ -459,6 +472,262 @@ fn adv_delay_us() -> u32 {
     x ^= x << 5;
     ADV_RAND.store(x, Ordering::Relaxed);
     (x >> 8) % 10_001
+}
+
+/// Phase 2 fixture: the X2a marker, one 128-byte manufacturer AD structure.
+#[cfg(feature = "x2-ext-adv-beacon")]
+fn x2_marker() -> [u8; 128] {
+    let mut data = [0u8; 128];
+    data[0] = 127;
+    data[1] = 0xff;
+    data[2] = b'W';
+    data[3] = b'C';
+    for (i, slot) in data.iter_mut().enumerate().take(124).skip(4) {
+        *slot = (i * 7 + 5) as u8;
+    }
+    let mut crc = !0u32;
+    for &byte in &data[..124] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = u32::from(crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    data[124..128].copy_from_slice(&(!crc).to_le_bytes());
+    data
+}
+
+#[cfg(feature = "x2-ext-adv-beacon")]
+fn x2_stat(slot: usize, value: u32) {
+    X2STATS[slot].store(value, Ordering::Relaxed);
+}
+
+#[cfg(feature = "x2-ext-adv-beacon")]
+fn x2_add(slot: usize) {
+    X2STATS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// One extended advertising round: ADV_EXT_IND on each primary channel with
+/// its AUX_ADV_IND 600 µs later. Kept in `.highcode` so the AUX programming
+/// fits before the scheduled start.
+#[cfg(feature = "x2-ext-adv-beacon")]
+#[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+#[inline(never)]
+fn x2_adv_round(
+    radio: &mut Ch32v208Radio,
+    clock: &FastClock,
+    ext: &ExtAdvState,
+    #[cfg(feature = "x2-periodic-beacon")] periodic: &mut PeriodicAdvState,
+    round: &mut u32,
+    adv_buf: &mut [u8],
+    aux_buf: &mut [u8],
+    #[cfg(feature = "x2-periodic-beacon")] sync_buf: &mut [u8],
+) {
+    const PRIMARY_PREP_US: u32 = 300;
+    const AUX_OFFSET_US: u32 = 600;
+    // The primary advertising channel is always LE 1M; do not inherit the
+    // AUX PHY from the previous round.
+    radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+    radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+    let aux_phy = if ext.aux_phy & 0x02 != 0 {
+        PhyMode::Rate2m
+    } else {
+        PhyMode::Rate1m
+    };
+    // The periodic train is announced by the AUX of the last primary channel
+    // only: one AUX_SYNC_IND per 160 ms round keeps SyncInfo timing consistent.
+    let last_channel = [39u8, 38, 37]
+        .into_iter()
+        .find(|channel| ext.channel_map & (1 << (channel - 37)) != 0);
+    let mut periodic_anchor: Option<u32> = None;
+    for channel in [37u8, 38, 39] {
+        if ext.channel_map & (1 << (channel - 37)) == 0 {
+            continue;
+        }
+        let aux_channel = ExtAdvState::aux_channel(*round);
+        let Some(adv_len) = ext.build_adv_ext_ind(adv_buf, aux_channel) else {
+            return;
+        };
+        // The previous iteration's AUX left the radio on the secondary PHY;
+        // every primary advertising PDU is LE 1M.
+        radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+        if radio.set_channel(channel).is_err() {
+            continue;
+        }
+        let primary_start = clock.now_us().wrapping_add(PRIMARY_PREP_US);
+        // SAFETY: both buffers are static and are not touched until the DMA
+        // reports completion; on error `stop` confirms idle before reuse.
+        if unsafe { radio.tx_basic(clock, &adv_buf[..adv_len], 0, Some(primary_start)) }.is_err() {
+            x2_add(4);
+            let _ = radio.stop(clock);
+            continue;
+        }
+        x2_add(2);
+        let aux_start = primary_start.wrapping_add(AUX_OFFSET_US);
+        #[cfg(feature = "x2-periodic-beacon")]
+        let sync_info = if Some(channel) == last_channel {
+            periodic.sync_info()
+        } else {
+            None
+        };
+        #[cfg(not(feature = "x2-periodic-beacon"))]
+        let sync_info: Option<[u8; 18]> = None;
+        let Some(aux_len) = ext.build_aux_adv_ind_with_sync(aux_buf, sync_info.as_ref()) else {
+            return;
+        };
+        if radio.set_channel(aux_channel).is_err() {
+            continue;
+        }
+        radio.set_phy(aux_phy, aux_phy);
+        match unsafe { radio.tx_basic(clock, &aux_buf[..aux_len], 0, Some(aux_start)) } {
+            Ok(()) => x2_add(3),
+            Err(_) => {
+                x2_add(5);
+                let _ = radio.stop(clock);
+            }
+        }
+        #[cfg(feature = "x2-periodic-beacon")]
+        if Some(channel) == last_channel {
+            periodic_anchor = Some(aux_start);
+        }
+        x2_stat(6, u32::from(aux_channel));
+        x2_stat(
+            7,
+            if matches!(aux_phy, PhyMode::Rate2m) {
+                2
+            } else {
+                1
+            },
+        );
+    }
+    #[cfg(feature = "x2-periodic-beacon")]
+    {
+        if let Some(anchor) = periodic_anchor {
+            // SyncInfo Offset counts from the AUX_ADV_IND start (anchor).
+            let offset_us = periodic
+                .sync_info()
+                .map(|bytes| wchble::ll::sync::SyncInfo::parse(&bytes).offset_us())
+                .unwrap_or(0);
+            let counter = periodic.event_counter;
+            if let Some(sync_len) = periodic.build_aux_sync_ind(sync_buf) {
+                if let Some(sync_channel) = periodic.channel(counter) {
+                    if radio.set_channel(sync_channel).is_ok() {
+                        radio.set_aa_crc(periodic.access_addr, periodic.crc_init);
+                        match unsafe {
+                            radio.tx_basic(
+                                clock,
+                                &sync_buf[..sync_len],
+                                0,
+                                Some(anchor.wrapping_add(offset_us)),
+                            )
+                        } {
+                            Ok(()) => {
+                                x2_add(8);
+                                x2_stat(9, u32::from(sync_channel));
+                                x2_stat(10, u32::from(counter));
+                            }
+                            Err(error) => {
+                                x2_stat(
+                                    11,
+                                    match error {
+                                        wchble::Error::Busy => 1,
+                                        wchble::Error::Late => 2,
+                                        wchble::Error::Timeout => 3,
+                                        wchble::Error::InvalidState => 4,
+                                        wchble::Error::Unsupported => 5,
+                                    },
+                                );
+                                let _ = radio.stop(clock);
+                            }
+                        }
+                        radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
+                    }
+                }
+            }
+        }
+        // Always advance once per 160 ms round so a missed primary/SYNC TX does
+        // not desynchronise the scanner's CSA #2 event counter.
+        periodic.packet_sent();
+    }
+    radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+    *round = round.wrapping_add(1);
+}
+
+/// Test fixture entry: park in the beacon loop so the scanner has a peer.
+#[cfg(feature = "x2-ext-adv-beacon")]
+async fn run_x2_beacon(radio: &'static mut Ch32v208Radio, clock: &'static FastClock) -> ! {
+    let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
+    let aux_buf = AUX_BUF.init(DmaBuf::zeroed());
+    #[cfg(feature = "x2-periodic-beacon")]
+    let sync_buf = SYNC_BUF.init(DmaBuf::zeroed());
+    let mut ext = ExtAdvState {
+        configured: true,
+        enabled: true,
+        random_addr: true,
+        own_addr: [0xC2, 0x00, 0x00, 0x00, 0x05, 0xC1],
+        adv_sid: 0,
+        did: 0,
+        aux_phy: if cfg!(feature = "x2-ext-adv-beacon-2m") {
+            0x02
+        } else {
+            0x01
+        },
+        ..ExtAdvState::default()
+    };
+    let data = x2_marker();
+    ext.data_len = data.len();
+    ext.data[..data.len()].copy_from_slice(&data);
+    #[cfg(feature = "x2-periodic-beacon")]
+    let mut periodic = PeriodicAdvState {
+        configured: true,
+        enabled: true,
+        // One periodic event per 160 ms round.
+        interval_slots: 128,
+        adv_sid: ext.adv_sid,
+        did: 0,
+        own_addr: ext.own_addr,
+        random_addr: ext.random_addr,
+        data_len: data.len(),
+        ..PeriodicAdvState::default()
+    };
+    #[cfg(feature = "x2-periodic-beacon")]
+    periodic.data[..data.len()].copy_from_slice(&data);
+    let mut round = 0u32;
+    let mut next = clock.now_us();
+    x2_stat(0, 1);
+    loop {
+        x2_adv_round(
+            radio,
+            clock,
+            &ext,
+            #[cfg(feature = "x2-periodic-beacon")]
+            &mut periodic,
+            &mut round,
+            &mut adv_buf.0,
+            &mut aux_buf.0,
+            #[cfg(feature = "x2-periodic-beacon")]
+            &mut sync_buf.0,
+        );
+        x2_add(1);
+        // 160 ms start-to-start, matching the CH585 X2a image.
+        next = next.wrapping_add(160_000);
+        let now = clock.now_us();
+        if (now.wrapping_sub(next) as i32) >= 0 {
+            // Keep the 160 ms phase; count skipped intervals as sent so the
+            // periodic event counter stays aligned with the scanner's view.
+            let skipped = now.wrapping_sub(next) / 160_000 + 1;
+            next = next.wrapping_add(skipped * 160_000);
+            #[cfg(feature = "x2-periodic-beacon")]
+            for _ in 0..skipped {
+                periodic.packet_sent();
+            }
+        }
+        // Always wait for the (possibly adjusted) phase before the next round.
+        let remain = next.wrapping_sub(clock.now_us());
+        if (remain as i32) > 0 {
+            clock.delay_us(remain);
+        }
+    }
 }
 
 /// Park the controller after a stop that did not confirm idle: the session and
@@ -1210,6 +1479,15 @@ async fn main(spawner: Spawner) -> ! {
     println!("rf init ok");
     stat(0, 2);
 
+    // Capability-parity Phase 2 fixture: this image is a signal source for the
+    // CH585 scanner, not a BLE role.
+    #[cfg(feature = "x2-ext-adv-beacon")]
+    {
+        let _ = (&spawner, &p, &rx);
+        run_x2_beacon(radio, &CLOCK).await;
+    }
+
+    #[cfg_attr(feature = "x2-ext-adv-beacon", allow(unreachable_code))]
     let controller = wchble::hci::new();
     let soft = SOFT.init(SoftRunner::new());
     soft.set_le_features(LOCAL_FEATURES);
@@ -1270,10 +1548,7 @@ async fn main(spawner: Spawner) -> ! {
         let mut host_seed = [0u8; 32];
         soft.fill_random(&mut host_seed);
         rng::seed(&host_seed);
-        bond_set(
-            0,
-            u32::from(rng::seeded() && soft.entropy_seeded()),
-        );
+        bond_set(0, u32::from(rng::seeded() && soft.entropy_seeded()));
     }
     #[cfg(not(feature = "secure"))]
     let _ = &p;
@@ -1296,11 +1571,16 @@ async fn main(spawner: Spawner) -> ! {
         bond_set(2, outcome);
         bond_set(3, loaded.len() as u32);
         for record in &loaded {
-            bond_inc(if stack.add_bond_information(bond_store::to_bond(record)).is_ok() {
-                12
-            } else {
-                15
-            });
+            bond_inc(
+                if stack
+                    .add_bond_information(bond_store::to_bond(record))
+                    .is_ok()
+                {
+                    12
+                } else {
+                    15
+                },
+            );
         }
         store
     };

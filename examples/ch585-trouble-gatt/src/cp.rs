@@ -32,6 +32,17 @@ const BOND_CAPACITY: usize = crate::bond::MAX_BONDS;
 pub const TARGET_NAME: &[u8] = b"wch585-h1";
 #[cfg(not(feature = "hogp"))]
 pub const TARGET_NAME: &[u8] = b"wch585-c1";
+
+/// One controlled peripheral fixture per outbound Central link.
+#[cfg(feature = "multi-link")]
+const TARGET_NAMES: [&[u8]; 3] = [b"wch585-c1", b"wch585-c2", b"wch585-c3"];
+#[cfg(not(feature = "multi-link"))]
+const TARGET_NAMES: [&[u8]; 1] = [TARGET_NAME];
+/// macOS may put the local name in the scan response, which a passive scanner
+/// never requests. The fixtures also advertise a unique 16-bit UUID in the
+/// advertising packet, so match on that for the outbound Central links.
+#[cfg(feature = "multi-link")]
+const TARGET_UUIDS: [u16; 3] = [0xfff1, 0xfff2, 0xfff3];
 pub const READ_INITIAL: u32 = 0x2a;
 pub const WRITE_VALUE: u32 = 0x2b;
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -139,6 +150,8 @@ fn record_peer_diag(connection: &Connection<'_, DefaultPacketPool>, target: Opti
 struct TargetScan<'a> {
     stats: &'a HostStats,
     found: Cell<Option<Address>>,
+    /// Which fixture the current scan window is looking for.
+    target_index: Cell<usize>,
     /// Bonded peer IRKs: a rotating RPA still identifies the peer (C3).
     #[cfg(feature = "secure")]
     irks: [Option<IdentityResolvingKey>; BOND_CAPACITY],
@@ -146,14 +159,35 @@ struct TargetScan<'a> {
 
 impl EventHandler for TargetScan<'_> {
     fn on_adv_reports(&self, mut reports: LeAdvReportsIter<'_>) {
+        let target = TARGET_NAMES
+            .get(self.target_index.get())
+            .copied()
+            .unwrap_or(TARGET_NAME);
         while let Some(Ok(report)) = reports.next() {
             self.stats.inc(host::STAT_OTHER);
             let mut matched = AdStructure::decode(report.data).any(|ad| {
                 matches!(
                     ad,
-                    Ok(AdStructure::CompleteLocalName(name)) if name == TARGET_NAME
+                    Ok(AdStructure::CompleteLocalName(name)) if name == target
                 )
             });
+            #[cfg(feature = "multi-link")]
+            let mut matched_uuid = 0u32;
+            #[cfg(feature = "multi-link")]
+            if !matched {
+                if let Some(uuid) = TARGET_UUIDS.get(self.target_index.get()).copied() {
+                    matched = AdStructure::decode(report.data).any(|ad| match ad {
+                        Ok(AdStructure::CompleteServiceUuids16(uuids))
+                        | Ok(AdStructure::IncompleteServiceUuids16(uuids)) => {
+                            uuids.iter().any(|u| u16::from_le_bytes(*u) == uuid)
+                        }
+                        _ => false,
+                    });
+                    if matched {
+                        matched_uuid = u32::from(uuid);
+                    }
+                }
+            }
             #[cfg(feature = "secure")]
             if !matched && report.addr_kind == AddrKind::RANDOM {
                 matched = self
@@ -162,9 +196,26 @@ impl EventHandler for TargetScan<'_> {
                     .flatten()
                     .any(|irk| irk.resolve_address(&report.addr));
             }
-            if matched && self.found.get().is_none() {
-                self.found
-                    .set(Some(Address::new(report.addr_kind, report.addr)));
+            if matched {
+                #[cfg(feature = "multi-link")]
+                {
+                    let index = self.target_index.get().min(3);
+                    let bytes = report.addr.into_inner();
+                    let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let hi = u32::from(bytes[4]) | u32::from(bytes[5]) << 8;
+                    // SAFETY: single-threaded example; the Host task is the
+                    // only writer of this observation buffer.
+                    unsafe {
+                        let diag = core::ptr::addr_of_mut!(crate::SCAN_MATCH).cast::<u32>();
+                        diag.add(index * 3).write_volatile(lo);
+                        diag.add(index * 3 + 1).write_volatile(hi);
+                        diag.add(index * 3 + 2).write_volatile(matched_uuid);
+                    }
+                }
+                if self.found.get().is_none() {
+                    self.found
+                        .set(Some(Address::new(report.addr_kind, report.addr)));
+                }
             }
         }
     }
@@ -172,9 +223,14 @@ impl EventHandler for TargetScan<'_> {
 
 pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> ! {
     stats.phase(host::PHASE_STARTING);
-    // Two connections; ATT plus the LE signaling channel, no dynamic channels.
-    let mut resources: HostResources<DefaultPacketPool, 2, 2, 1, BOND_CAPACITY> =
-        HostResources::new();
+    // One ATT channel per connection; multi-link carries 1P+3C.
+    let mut resources: HostResources<
+        DefaultPacketPool,
+        { wchble::hci::transport::MAX_LINKS },
+        { wchble::hci::transport::MAX_LINKS },
+        1,
+        BOND_CAPACITY,
+    > = HostResources::new();
     let stack = trouble_host::new(controller, &mut resources)
         // The pp identity: macOS caches GATT handles per address.
         .set_random_address(Address::random(host::PP_RANDOM_ADDRESS))
@@ -243,9 +299,24 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
     let scan = TargetScan {
         stats,
         found: Cell::new(None),
+        target_index: Cell::new(0),
         #[cfg(feature = "secure")]
         irks,
     };
+    // Multi-link keeps exactly one Peripheral link; the other three slots are
+    // outbound Centrals. The two-inbound select below stays for the 1P+1C image.
+    #[cfg(feature = "multi-link")]
+    let peripheral_app = async {
+        loop {
+            stats.phase(host::PHASE_ADVERTISING);
+            let connection = accept(&mut peripheral, &server).await;
+            stats.inc(host::STAT_CONNECTIONS);
+            stats.phase(host::PHASE_CONNECTED);
+            serve(&value, &uart_rx, &uart_tx, &connection, None, stats).await;
+            stats.inc(host::STAT_DISCONNECTS);
+        }
+    };
+    #[cfg(not(feature = "multi-link"))]
     let peripheral_app = async {
         loop {
             stats.phase(host::PHASE_ADVERTISING);
@@ -285,6 +356,9 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
         }
     };
     let central_app = async {
+        #[cfg(feature = "multi-link")]
+        multi_central_cycle(&stack, &mut central, &scan, stats).await;
+        #[cfg(not(feature = "multi-link"))]
         central_cycle(&stack, &mut central, &scan, stats).await;
         // One cycle decides the round; keep the link state for the runner.
         match pending::<Infallible>().await {}
@@ -699,6 +773,114 @@ async fn central_cycle(
             stats.inc(host::STAT_ERRORS);
         }
         break;
+    }
+}
+
+/// Connect each controlled fixture in turn, run one GATT round on it, and
+/// keep all links alive for the rest of the run.
+#[cfg(feature = "multi-link")]
+async fn multi_central_cycle(
+    stack: &Stack<'_, wchble::hci::SoftController, DefaultPacketPool>,
+    central: &mut Central<'_, wchble::hci::SoftController, DefaultPacketPool>,
+    scan: &TargetScan<'_>,
+    stats: &HostStats,
+) {
+    let mut held: heapless::Vec<Connection<'_, DefaultPacketPool>, 3> = heapless::Vec::new();
+    for index in 0..TARGET_NAMES.len() {
+        scan.target_index.set(index);
+        let mut attempt = 0;
+        let connection = loop {
+            attempt += 1;
+            match connect_target(central, scan).await {
+                Ok(connection) => break connection,
+                Err(stage) => {
+                    error(stats, stage);
+                    if attempt == CONNECT_ATTEMPTS {
+                        return;
+                    }
+                    Timer::after(RETRY_DELAY).await;
+                }
+            }
+        };
+        stats.inc(host::STAT_CONNECTIONS);
+        #[cfg(feature = "secure")]
+        {
+            PAIRING_WINDOW.store(true, Ordering::Relaxed);
+            if connection.set_bondable(true).is_err() {
+                error(stats, 7);
+            }
+        }
+        let ok = client_round(stack, &connection, stats).await;
+        #[cfg(feature = "secure")]
+        PAIRING_WINDOW.store(false, Ordering::Relaxed);
+        if !ok {
+            connection.disconnect();
+            stats.inc(host::STAT_DISCONNECTS);
+            return;
+        }
+        if held.push(connection).is_err() {
+            return;
+        }
+    }
+    // Dropping a `Connection` closes it; keep all three alive while the RF
+    // pump services them and the acceptance runner reads the counters.
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+/// One GATT client round with the connection's Host events serviced.
+#[cfg(feature = "multi-link")]
+async fn client_round(
+    stack: &Stack<'_, wchble::hci::SoftController, DefaultPacketPool>,
+    connection: &Connection<'_, DefaultPacketPool>,
+    stats: &HostStats,
+) -> bool {
+    let session = async {
+        let client = match GattClient::<_, DefaultPacketPool, 4>::new(stack, connection).await {
+            Ok(client) => client,
+            Err(_) => {
+                error(stats, 5);
+                return false;
+            }
+        };
+        #[cfg(feature = "secure")]
+        if matches!(connection.security_level(), Ok(SecurityLevel::NoEncryption)) {
+            stats.set(host::STAT_SECURITY, host::SECURITY_REQUESTED);
+            match connection.request_security() {
+                Ok(()) | Err(trouble_host::Error::Busy) => {}
+                Err(cause) => {
+                    stats.set(host::STAT_SECURITY, host::SECURITY_FAILED);
+                    let code = match cause {
+                        trouble_host::Error::Security(reason) => {
+                            0x100 | u32::from(u8::from(reason))
+                        }
+                        trouble_host::Error::InvalidState => 0x82,
+                        trouble_host::Error::Disconnected => 0x83,
+                        trouble_host::Error::NotSupported => 0x84,
+                        _ => 0x8f,
+                    };
+                    error(stats, code);
+                }
+            }
+        }
+        let operations = async {
+            #[cfg(feature = "secure")]
+            if !wait_for_security(connection, stats).await {
+                return false;
+            }
+            gatt_cycle(&client, stats).await.is_ok()
+        };
+        // `client.task()` runs until the link closes; `select` stops it as
+        // soon as the one-shot GATT round finishes, because the link is held.
+        match select(operations, client.task()).await {
+            Either::First(ok) => ok,
+            Either::Second(_) => false,
+        }
+    };
+    match select(connection_events(connection, stack, stats), session).await {
+        Either::First(()) => false,
+        Either::Second(ok) => ok,
     }
 }
 

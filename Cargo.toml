@@ -79,6 +79,9 @@ controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:emb
 # SRAM (CH573: 18 KiB). Cuts per-link events 16->4, RX 5->2, ACL 5->2 and
 # controller command slots 4->2. Not for throughput tests.
 small-ram = []
+# Four concurrent links (1 peripheral + 3 central). Requires the larger
+# non-small-ram HCI rings; not available together with `small-ram`.
+multi-link = []
 # PHY scheduler helpers (can be used without full controller).
 phy = []
 # Host-side HID-over-GATT report-map parsing (chip independent).

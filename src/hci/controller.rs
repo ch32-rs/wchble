@@ -13,7 +13,10 @@ use super::transport::HciTransport;
 /// Number of concurrent command slots in the ExternalController state machine.
 #[cfg(feature = "small-ram")]
 const CMD_SLOTS: usize = 2;
-#[cfg(not(feature = "small-ram"))]
+/// Four links can each have a command in flight; keep headroom above that.
+#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
+const CMD_SLOTS: usize = 8;
+#[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]
 const CMD_SLOTS: usize = 4;
 
 /// Soft HCI controller type consumed by `trouble_host::new`.

@@ -1,4 +1,4 @@
-//! Soft HCI command/ACL pump and its fixed two-slot connection bridges.
+//! Soft HCI command/ACL pump and its fixed connection-bridge slots.
 //!
 //! A cooperative RF owner calls [`SoftRunner::pump_once`] only while idle and
 //! synchronizes connection lifecycle through [`SoftRunner::bridge`] (slot 0)
@@ -10,6 +10,7 @@ use bt_hci::transport::PacketKind;
 use crate::crypto::Aes128;
 use crate::ll::adv::DataOp;
 use crate::ll::dle::{LL_LEGACY_PAYLOAD, LL_LEGACY_TIME_US, LL_MAX_PLAINTEXT, LL_MAX_TIME_US};
+use crate::ll::dtm::{self, DtmConfig, DtmMode};
 use crate::ll::privacy::{
     is_resolvable, Poll, Privacy, PrivacyStats, ResolvingEntry, MAX_FILTER_ACCEPT_LIST,
     MAX_RESOLVING_LIST,
@@ -30,6 +31,11 @@ const HCI_INVALID_PARAMETERS: u8 = 0x12;
 const HCI_COMMAND_DISALLOWED: u8 = 0x0c;
 /// Unknown connection identifier.
 const HCI_UNKNOWN_CONNECTION: u8 = 0x02;
+/// `LE Read Periodic Advertiser List Size` return value.
+const PERIODIC_LIST_SIZE: [u8; 1] = [PERIODIC_LIST_MAX as u8];
+/// Periodic report data cap: 255-byte event packet minus the 10-byte header
+/// (event code, length, subevent, handle[2], tx_power, rssi, cte, status, data_len).
+const PERIODIC_REPORT_DATA_MAX: usize = 245;
 /// Memory capacity exceeded (resolving or filter accept list full).
 const HCI_MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 /// Unsupported Feature or Parameter Value.
@@ -40,6 +46,8 @@ const HCI_UNKNOWN_ADV_IDENTIFIER: u8 = 0x42;
 const HCI_ADVERTISING_TIMEOUT: u8 = 0x3c;
 /// Limit reached (`LE Advertising Set Terminated` for the event cap).
 const HCI_LIMIT_REACHED: u8 = 0x43;
+/// Operation cancelled by host (`LE Periodic Advertising Create Sync Cancel`).
+const HCI_OPERATION_CANCELLED_BY_HOST: u8 = 0x44;
 
 /// ACL data packet length reported by `LE Read Buffer Size`: the DLE maximum.
 const ACL_DATA_PACKET_LENGTH: u16 = super::connection::ACL_DATA_PACKET_LENGTH as u16;
@@ -76,14 +84,100 @@ pub struct ScanState {
     pub filter_duplicates: bool,
 }
 
+/// Extended-scan configuration accepted from `LE Set Extended Scan Parameters`
+/// and `LE Set Extended Scan Enable`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtScanState {
+    pub enabled: bool,
+    pub filter_duplicates: bool,
+    pub own_addr_type: u8,
+    pub filter_policy: u8,
+    /// Scanning_PHYs mask: bit0 LE 1M, bit2 LE Coded (only 1M is supported;
+    /// a 2M AUX is chosen by AuxPtr, not by this mask).
+    pub phys: u8,
+    /// Scan_Type of the accepted parameters (0 = passive).
+    pub scan_type: u8,
+    /// HCI units of 0.625 ms.
+    pub interval_slots: u16,
+    pub window_slots: u16,
+    /// Scan duration in 10 ms units; 0 disables the timeout.
+    pub duration_10ms: u16,
+    /// Scan period in 1.28 s units; 0 means a single run.
+    pub period_1280ms: u16,
+    /// Time accumulated between polls since enable. A Period can exceed the
+    /// 71-minute u32 microsecond range, so elapsed time is kept in u64.
+    pub elapsed_us: u64,
+    /// The duration expired but `LE Scan Timeout` could not be queued yet.
+    pub timeout_pending: bool,
+}
+
+/// Periodic advertiser list capacity (HCI 0x2047/0x204a).
+pub const PERIODIC_LIST_MAX: usize = 4;
+
+/// `LE Periodic Advertising Create Sync` request for the RF owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct CreateSyncRequest {
+    /// Options bit0 = use the periodic advertiser list, bit1 = report
+    /// initially disabled, bit2 = duplicate filtering initially enabled.
+    pub options: u8,
+    pub adv_sid: u8,
+    pub addr_kind: u8,
+    pub addr: [u8; 6],
+    pub skip: u16,
+    /// Sync timeout in 10 ms units.
+    pub timeout_10ms: u16,
+}
+
+/// Established periodic advertising train (one Sync_Handle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SyncHandleState {
+    pub handle: u16,
+    pub adv_sid: u8,
+    pub addr_kind: u8,
+    pub addr: [u8; 6],
+    pub phy: u8,
+    /// Periodic interval in 1.25 ms units.
+    pub interval_slots: u16,
+    pub clock_accuracy: u8,
+}
+
+/// SoftRunner-owned Direct Test Mode session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DtmActive {
+    pub config: DtmConfig,
+    /// Packets counted for `LE Test End` (TX finishes or RX CRC-OK).
+    pub count: u16,
+    /// RF owner must stop continuous TX/RX after Test End or Reset.
+    pub stop_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PeriodicListEntry {
+    used: bool,
+    addr_kind: u8,
+    addr: [u8; 6],
+    adv_sid: u8,
+}
+
 /// `LE Set Scan Enable` duplicate window: a legacy report repeats when its
 /// device address matches one already reported (§4.4.3.5; payload ignored).
 const DEDUP_SLOTS: usize = 4;
+
+/// AdvData octets one extended report can carry: the packet holds 255 octets,
+/// the event header takes 2 and the fixed report prefix 26.
+const EXT_REPORT_DATA_MAX: usize = 255 - 2 - 26;
+
+/// Legacy reports use `sid = NO_ADI`; extended reports use the ADI's SID.
+const NO_ADI: u8 = 0xff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DedupEntry {
     used: bool,
     kind: u8,
+    sid: u8,
     addr: [u8; 6],
 }
 
@@ -91,6 +185,7 @@ impl DedupEntry {
     const EMPTY: Self = Self {
         used: false,
         kind: 0,
+        sid: NO_ADI,
         addr: [0; 6],
     };
 }
@@ -114,21 +209,22 @@ impl DedupCache {
         self.next = 0;
     }
 
-    fn contains(&self, kind: u8, addr: [u8; 6]) -> bool {
+    fn contains(&self, kind: u8, sid: u8, addr: [u8; 6]) -> bool {
         self.entries
             .iter()
-            .any(|entry| entry.used && entry.kind == kind && entry.addr == addr)
+            .any(|entry| entry.used && entry.kind == kind && entry.sid == sid && entry.addr == addr)
     }
 
-    fn remember(&mut self, kind: u8, addr: [u8; 6]) {
+    fn remember(&mut self, kind: u8, sid: u8, addr: [u8; 6]) {
         // Keep one slot per distinct device; repeats must not evict others.
-        if self.contains(kind, addr) {
+        if self.contains(kind, sid, addr) {
             return;
         }
         let slot = usize::from(self.next) % DEDUP_SLOTS;
         self.entries[slot] = DedupEntry {
             used: true,
             kind,
+            sid,
             addr,
         };
         self.next = ((slot + 1) % DEDUP_SLOTS) as u8;
@@ -180,15 +276,31 @@ pub enum LtkReply {
 #[derive(Debug)]
 pub struct SoftRunner {
     pub ll: LinkLayer,
-    /// Slot 0. Kept as a named field so N=1 callers keep their wiring.
+    /// Slot 0. Kept as a named field so existing N=1 callers keep their wiring.
     pub bridge: ConnectionBridge,
-    /// Slot 1, used by the second link. Idle until a session publishes into it.
-    #[cfg(not(feature = "small-ram"))]
-    slot1: ConnectionBridge,
+    /// Slots 1..MAX_LINKS. Empty on `small-ram`; two or four entries otherwise.
+    bridges: [ConnectionBridge; MAX_LINKS - 1],
     /// Next slot to poll for output, so neither link starves the other.
     flush_slot: u8,
     scan: ScanState,
-    /// Filter_Duplicates window; cleared with every `LE Set Scan Enable`.
+    /// Extended-scan configuration; mutually exclusive with `scan`.
+    ext_scan: ExtScanState,
+    /// Previous poll instant; the first poll after enable only latches it.
+    ext_scan_last_us: Option<u32>,
+    /// Periodic advertiser list (HCI 0x2047-0x2049).
+    periodic_list: [PeriodicListEntry; PERIODIC_LIST_MAX],
+    /// Create Sync request waiting for the RF owner.
+    create_sync: Option<CreateSyncRequest>,
+    /// Established periodic train, if any.
+    sync: Option<SyncHandleState>,
+    /// Active LE Direct Test Mode, if any. Exclusive of other radio roles.
+    test_mode: Option<DtmActive>,
+    /// Report delivery for the established train (0x2059), default enabled.
+    sync_receive_enabled: bool,
+    /// Sync Established (0x0e) / Sync Lost (0x10) waiting for queue space.
+    /// Two slots keep Established→Lost ordered under backpressure.
+    pending_sync_meta: [Option<([u8; 16], u8)>; 2],
+    /// Filter_Duplicates window; cleared with every scan-enable transition.
     dedup: DedupCache,
     pending_connect: Option<CreateConnRequest>,
     adv_reports_dropped: u32,
@@ -269,10 +381,23 @@ impl SoftRunner {
         unsafe {
             core::ptr::addr_of_mut!((*dst).ll).write(LinkLayer::new());
             core::ptr::addr_of_mut!((*dst).bridge).write(ConnectionBridge::new());
-            #[cfg(not(feature = "small-ram"))]
-            core::ptr::addr_of_mut!((*dst).slot1).write(ConnectionBridge::for_slot(1));
+            let bridges = core::ptr::addr_of_mut!((*dst).bridges).cast::<ConnectionBridge>();
+            for slot in 1..MAX_LINKS {
+                bridges
+                    .add(slot - 1)
+                    .write(ConnectionBridge::for_slot(slot as u8));
+            }
             core::ptr::addr_of_mut!((*dst).flush_slot).write(0);
             core::ptr::addr_of_mut!((*dst).scan).write(ScanState::default());
+            core::ptr::addr_of_mut!((*dst).ext_scan).write(ExtScanState::default());
+            core::ptr::addr_of_mut!((*dst).ext_scan_last_us).write(None);
+            core::ptr::addr_of_mut!((*dst).periodic_list)
+                .write([PeriodicListEntry::default(); PERIODIC_LIST_MAX]);
+            core::ptr::addr_of_mut!((*dst).create_sync).write(None);
+            core::ptr::addr_of_mut!((*dst).sync).write(None);
+            core::ptr::addr_of_mut!((*dst).test_mode).write(None);
+            core::ptr::addr_of_mut!((*dst).sync_receive_enabled).write(true);
+            core::ptr::addr_of_mut!((*dst).pending_sync_meta).write([None; 2]);
             core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
             core::ptr::addr_of_mut!((*dst).pending_connect).write(None);
             core::ptr::addr_of_mut!((*dst).adv_reports_dropped).write(0);
@@ -327,9 +452,7 @@ impl SoftRunner {
     pub fn link_bridge(&self, slot: u8) -> Option<&ConnectionBridge> {
         match slot {
             0 => Some(&self.bridge),
-            #[cfg(not(feature = "small-ram"))]
-            1 => Some(&self.slot1),
-            _ => None,
+            slot => self.bridges.get(usize::from(slot) - 1),
         }
     }
 
@@ -345,50 +468,43 @@ impl SoftRunner {
     pub fn link_bridge_mut(&mut self, slot: u8) -> Option<&mut ConnectionBridge> {
         match slot {
             0 => Some(&mut self.bridge),
-            #[cfg(not(feature = "small-ram"))]
-            1 => Some(&mut self.slot1),
-            _ => None,
+            slot => self.bridges.get_mut(usize::from(slot) - 1),
         }
     }
 
     /// Internal accessors: callers only pass slots from a `LinkKey`.
     pub(crate) fn bridge_slot(&self, slot: u8) -> &ConnectionBridge {
-        match slot {
-            #[cfg(not(feature = "small-ram"))]
-            1 => &self.slot1,
-            _ => &self.bridge,
-        }
+        self.link_bridge(slot).unwrap_or(&self.bridge)
     }
 
     pub(crate) fn bridge_slot_mut(&mut self, slot: u8) -> &mut ConnectionBridge {
-        match slot {
-            #[cfg(not(feature = "small-ram"))]
-            1 => &mut self.slot1,
-            _ => &mut self.bridge,
+        if slot == 0 {
+            &mut self.bridge
+        } else {
+            &mut self.bridges[usize::from(slot) - 1]
         }
     }
 
-    #[cfg(not(feature = "small-ram"))]
     fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
-        [&self.bridge, &self.slot1]
+        core::array::from_fn(|i| {
+            if i == 0 {
+                &self.bridge
+            } else {
+                &self.bridges[i - 1]
+            }
+        })
     }
 
-    #[cfg(feature = "small-ram")]
-    fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
-        [&self.bridge]
+    /// Apply `f` to every slot without borrowing the whole runner for the
+    /// lifetime of an array of `&mut` references.
+    fn for_each_link_mut(&mut self, mut f: impl FnMut(&mut ConnectionBridge)) {
+        f(&mut self.bridge);
+        for bridge in &mut self.bridges {
+            f(bridge);
+        }
     }
 
-    #[cfg(not(feature = "small-ram"))]
-    fn links_mut(&mut self) -> [&mut ConnectionBridge; MAX_LINKS] {
-        [&mut self.bridge, &mut self.slot1]
-    }
-
-    #[cfg(feature = "small-ram")]
-    fn links_mut(&mut self) -> [&mut ConnectionBridge; MAX_LINKS] {
-        [&mut self.bridge]
-    }
-
-    /// Live link for `handle`, if any. Handles are shared by both slots.
+    /// Live link for `handle`, if any. Handles are shared by all slots.
     pub(crate) fn live_key(&self, handle: u16) -> Option<LinkKey> {
         self.links()
             .into_iter()
@@ -404,8 +520,11 @@ impl SoftRunner {
     }
 
     fn link_key_mut(&mut self, key: LinkKey) -> Option<&mut ConnectionBridge> {
-        self.links_mut()
-            .into_iter()
+        if self.bridge.is_connected() && self.bridge.link_key() == key {
+            return Some(&mut self.bridge);
+        }
+        self.bridges
+            .iter_mut()
             .find(|bridge| bridge.is_connected() && bridge.link_key() == key)
     }
 
@@ -430,10 +549,10 @@ impl SoftRunner {
         }
         let mut done = false;
         let mut pending = false;
-        for bridge in self.links_mut() {
+        self.for_each_link_mut(|bridge| {
             done |= bridge.take_reset_done();
             pending |= bridge.is_resetting();
-        }
+        });
         done && !pending
     }
 
@@ -852,6 +971,124 @@ impl SoftRunner {
         self.ll.adv.enabled || self.scan.enabled || self.pending_connect.is_some()
     }
 
+    /// True while Direct Test Mode owns the radio (including a pending stop).
+    pub fn dtm_active(&self) -> bool {
+        self.test_mode.is_some()
+    }
+
+    /// Snapshot for the RF owner. `None` once Test End / Reset cleared the mode.
+    pub fn dtm_config(&self) -> Option<DtmConfig> {
+        self.test_mode.map(|t| t.config)
+    }
+
+    /// Test End or Reset asked the RF owner to leave the air.
+    ///
+    /// After either, `test_mode` stays until [`Self::dtm_ack_stopped`] so other
+    /// radio enables stay refused while the RF owner finishes the last packet.
+    pub fn dtm_stop_requested(&self) -> bool {
+        self.test_mode.map(|t| t.stop_requested).unwrap_or(false)
+    }
+
+    /// Increment the Test End counter after a CRC-OK RX or a finished TX.
+    pub fn dtm_note_packet(&mut self) {
+        if let Some(dtm) = self.test_mode.as_mut() {
+            if !dtm.stop_requested {
+                dtm.count = dtm.count.saturating_add(1);
+            }
+        }
+    }
+
+    /// RF owner finished shutting the radio after Test End or Reset.
+    pub fn dtm_ack_stopped(&mut self) {
+        self.test_mode = None;
+        self.reset_radio_stopped();
+    }
+
+    /// Legacy/ext/periodic/sync/DTM roles that need an RF-owner Reset ack.
+    fn radio_needs_reset_ack(&self) -> bool {
+        self.roles_active()
+            || self.test_mode.is_some()
+            || self.ll.ext_adv.enabled
+            || self.ext_scan.enabled
+            || self.ll.periodic.enabled
+            || self.create_sync.is_some()
+            || self.sync.is_some()
+    }
+
+    /// Any radio role that conflicts with starting DTM.
+    fn radio_busy_for_dtm(&self) -> bool {
+        self.any_connected() || self.radio_needs_reset_ack()
+    }
+
+    fn le_receiver_test(&mut self, rf_channel: u8, phy: u8) -> Result<&'static [u8], u8> {
+        if !dtm::phy_supported(phy) {
+            return Err(HCI_UNSUPPORTED_FEATURE);
+        }
+        let Some(ble_channel) = dtm::rf_channel_to_ble(rf_channel) else {
+            return Err(HCI_INVALID_PARAMETERS);
+        };
+        if self.radio_busy_for_dtm() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        self.test_mode = Some(DtmActive {
+            config: DtmConfig {
+                mode: DtmMode::Rx,
+                rf_channel,
+                ble_channel,
+                length: 0,
+                payload_type: 0,
+                phy,
+            },
+            count: 0,
+            stop_requested: false,
+        });
+        Ok(&[])
+    }
+
+    fn le_transmitter_test(
+        &mut self,
+        rf_channel: u8,
+        length: u8,
+        payload_type: u8,
+        phy: u8,
+    ) -> Result<&'static [u8], u8> {
+        if !dtm::phy_supported(phy) {
+            return Err(HCI_UNSUPPORTED_FEATURE);
+        }
+        if payload_type > 7 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let Some(ble_channel) = dtm::rf_channel_to_ble(rf_channel) else {
+            return Err(HCI_INVALID_PARAMETERS);
+        };
+        if self.radio_busy_for_dtm() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        self.test_mode = Some(DtmActive {
+            config: DtmConfig {
+                mode: DtmMode::Tx,
+                rf_channel,
+                ble_channel,
+                length,
+                payload_type,
+                phy,
+            },
+            count: 0,
+            stop_requested: false,
+        });
+        Ok(&[])
+    }
+
+    fn le_test_end(&mut self) -> [u8; 2] {
+        let count = self.test_mode.map(|t| t.count).unwrap_or(0);
+        // Keep the mode with stop_requested until the RF owner acks, so Enable
+        // Adv/Scan stays Command Disallowed through the last on-air packet.
+        if let Some(dtm) = self.test_mode.as_mut() {
+            dtm.stop_requested = true;
+        }
+        count.to_le_bytes()
+    }
+
     /// RL edits are only blocked while resolution is enabled (HCI §7.8.38–40).
     fn resolving_edits_blocked(&self) -> bool {
         self.privacy.enabled() && self.roles_active()
@@ -1076,6 +1313,229 @@ impl SoftRunner {
         self.scan
     }
 
+    pub fn ext_scan_state(&self) -> ExtScanState {
+        self.ext_scan
+    }
+
+    fn flush_pending_scan_timeout(&mut self) -> bool {
+        if !self.ext_scan.timeout_pending {
+            return false;
+        }
+        if !self.bridge.le_event_enabled(17)
+            || self.bridge.try_push_event(event_packet(0x3e, &[0x11]))
+        {
+            self.ext_scan.timeout_pending = false;
+            return true;
+        }
+        false
+    }
+
+    /// Drive the extended-scan duration/period from the RF owner's loop.
+    ///
+    /// Returns whether a scan window should run now. Expiry of a one-shot
+    /// duration disables scanning immediately and queues `LE Scan Timeout` once
+    /// (retrying on subsequent `pump_once`/`poll_ext_scan` calls if the event
+    /// queue was full).
+    pub fn poll_ext_scan(&mut self, now_us: u32) -> bool {
+        self.flush_pending_scan_timeout();
+        self.flush_pending_sync_meta();
+        if !self.ext_scan.enabled {
+            return false;
+        }
+        // Accumulate wrapping deltas per poll: a poll interval is far below
+        // the u32 range, while a Period can reach 23 h (65535 * 1.28 s).
+        if let Some(last) = self.ext_scan_last_us {
+            self.ext_scan.elapsed_us = self
+                .ext_scan
+                .elapsed_us
+                .wrapping_add(u64::from(now_us.wrapping_sub(last)));
+        }
+        self.ext_scan_last_us = Some(now_us);
+        if self.ext_scan.duration_10ms == 0 {
+            return true;
+        }
+        let duration = u64::from(self.ext_scan.duration_10ms) * 10_000;
+        if self.ext_scan.period_1280ms == 0 {
+            if self.ext_scan.elapsed_us < duration {
+                return true;
+            }
+            // Stop scanning immediately so queue backpressure cannot stretch
+            // the scan past Duration; pump_once/poll_ext_scan delivers the event.
+            self.ext_scan.enabled = false;
+            self.ext_scan_last_us = None;
+            self.dedup.clear();
+            self.ext_scan.timeout_pending = true;
+            self.flush_pending_scan_timeout();
+            return false;
+        }
+        let period = u64::from(self.ext_scan.period_1280ms) * 1_280_000;
+        self.ext_scan.elapsed_us % period < duration
+    }
+
+    /// Create Sync request waiting for the RF owner.
+    pub fn pending_create_sync(&self) -> Option<CreateSyncRequest> {
+        self.create_sync
+    }
+
+    /// The RF owner failed or abandoned the pending Create Sync.
+    pub fn clear_create_sync(&mut self) {
+        self.create_sync = None;
+    }
+
+    pub fn sync_state(&self) -> Option<SyncHandleState> {
+        self.sync
+    }
+
+    /// Periodic advertiser list entries `(addr_kind, addr, sid)`.
+    pub fn periodic_advertiser_list(&self) -> impl Iterator<Item = (u8, [u8; 6], u8)> + '_ {
+        self.periodic_list
+            .iter()
+            .filter(|e| e.used)
+            .map(|e| (e.addr_kind, e.addr, e.adv_sid))
+    }
+
+    /// Queue `LE Periodic Advertising Sync Established` (0x0e) and record the
+    /// handle. A non-zero status leaves no established train.
+    ///
+    /// `matched` overrides the advertiser identity reported to the Host. List-
+    /// based Create Sync (options bit0) must pass the peer that actually matched;
+    /// the command's Address/SID fields are otherwise unused.
+    pub fn sync_established(
+        &mut self,
+        status: u8,
+        handle: u16,
+        request: &CreateSyncRequest,
+        phy: u8,
+        interval_slots: u16,
+        clock_accuracy: u8,
+        matched: Option<(u8, [u8; 6], u8)>,
+    ) -> bool {
+        self.create_sync = None;
+        let (addr_kind, addr, adv_sid) = matched.unwrap_or((request.addr_kind, request.addr, request.adv_sid));
+        if status == HCI_SUCCESS {
+            self.sync = Some(SyncHandleState {
+                handle,
+                adv_sid,
+                addr_kind,
+                addr,
+                phy,
+                interval_slots,
+                clock_accuracy,
+            });
+            // Options bit1 asks for reports to start disabled (0x2059 toggles).
+            self.sync_receive_enabled = request.options & 0x02 == 0;
+        } else {
+            self.sync = None;
+        }
+        let mut p = [0u8; 16];
+        p[0] = 0x0e; // LE Periodic Advertising Sync Established
+        p[1] = status;
+        p[2..4].copy_from_slice(&handle.to_le_bytes());
+        // Core says non-success fields are ignored, but bt-hci still decodes
+        // PhyKind (1..=4). Keep a valid LE 1M value so Host parsers accept the
+        // cancel/timeout event.
+        p[4] = adv_sid;
+        p[5] = addr_kind;
+        p[6..12].copy_from_slice(&addr);
+        p[12] = if status == HCI_SUCCESS { phy } else { 1 };
+        p[13..15].copy_from_slice(&interval_slots.to_le_bytes());
+        p[15] = clock_accuracy;
+        self.queue_sync_meta(&p)
+    }
+
+    /// Queue `LE Periodic Advertising Report` (0x0f) for the established train.
+    pub fn push_periodic_report(
+        &mut self,
+        tx_power: i8,
+        rssi: i8,
+        cte_type: u8,
+        data_status: u8,
+        data: &[u8],
+    ) -> bool {
+        let Some(sync) = self.sync else {
+            return false;
+        };
+        if !self.sync_receive_enabled || !self.bridge.le_event_enabled(15) {
+            return false;
+        }
+        let mut data = data;
+        let mut status = data_status & 0x03;
+        if data.len() > PERIODIC_REPORT_DATA_MAX {
+            data = &data[..PERIODIC_REPORT_DATA_MAX];
+            status = 0x02; // truncated to fit one event packet
+        }
+        let mut p = [0u8; 8 + PERIODIC_REPORT_DATA_MAX];
+        p[0] = 0x0f;
+        p[1..3].copy_from_slice(&sync.handle.to_le_bytes());
+        p[3] = tx_power as u8;
+        p[4] = rssi as u8;
+        p[5] = cte_type;
+        p[6] = status;
+        p[7] = data.len() as u8;
+        p[8..8 + data.len()].copy_from_slice(data);
+        self.bridge
+            .try_push_event(event_packet(0x3e, &p[..8 + data.len()]))
+    }
+
+    /// Queue `LE Periodic Advertising Sync Lost` (0x10) and drop the train.
+    pub fn sync_lost(&mut self, handle: u16) -> bool {
+        match self.sync {
+            Some(sync) if sync.handle == handle => self.sync = None,
+            _ => return false,
+        }
+        let [lo, hi] = handle.to_le_bytes();
+        self.queue_sync_meta(&[0x10, lo, hi])
+    }
+
+    /// Push an LE meta sync lifecycle event, or hold it until the queue drains.
+    ///
+    /// Events never bypass an older pending entry: with a full bridge they wait
+    /// in FIFO order so Established cannot be overwritten by a later Lost.
+    fn queue_sync_meta(&mut self, payload: &[u8]) -> bool {
+        let subevent = payload[0];
+        let mask_bit = match subevent {
+            0x0e => 14,
+            0x10 => 16,
+            _ => return false,
+        };
+        if !self.bridge.le_event_enabled(mask_bit) {
+            return true;
+        }
+        let mut buf = [0u8; 16];
+        let len = payload.len().min(16);
+        buf[..len].copy_from_slice(&payload[..len]);
+        // Drain older pending first so a free bridge slot keeps event order.
+        self.flush_pending_sync_meta();
+        if self.pending_sync_meta.iter().all(|slot| slot.is_none())
+            && self.bridge.try_push_event(event_packet(0x3e, &buf[..len]))
+        {
+            return true;
+        }
+        for slot in self.pending_sync_meta.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((buf, len as u8));
+                return false;
+            }
+        }
+        // Both slots occupied under sustained backpressure: drop this event.
+        false
+    }
+
+    fn flush_pending_sync_meta(&mut self) -> bool {
+        let mut flushed = false;
+        while let Some((buf, len)) = self.pending_sync_meta[0] {
+            if !self
+                .bridge
+                .try_push_event(event_packet(0x3e, &buf[..usize::from(len)]))
+            {
+                break;
+            }
+            self.pending_sync_meta[0] = self.pending_sync_meta[1].take();
+            flushed = true;
+        }
+        flushed
+    }
+
     pub fn pending_connect(&self) -> Option<CreateConnRequest> {
         self.pending_connect
     }
@@ -1140,33 +1600,50 @@ impl SoftRunner {
         let Some(target) = pdu.target_a() else {
             return false;
         };
-        let (own, own_random) = match self.scan.own_addr_type {
+        self.directed_target_matches(
+            self.scan.own_addr_type,
+            pdu.rx_add(),
+            pdu.tx_add(),
+            pdu.adv_a().copied(),
+            *target,
+        )
+    }
+
+    fn directed_target_matches(
+        &self,
+        own_addr_type: u8,
+        rx_add: bool,
+        tx_add: bool,
+        adv_a: Option<[u8; 6]>,
+        target: [u8; 6],
+    ) -> bool {
+        let (own, own_random) = match own_addr_type {
             1 => (self.random_addr.unwrap_or([0; 6]), true),
             _ => (self.bd_addr, false),
         };
-        if pdu.rx_add() == own_random && *target == own {
+        if rx_add == own_random && target == own {
             return true;
         }
         // Only a random TargetA can be an RPA (Core Vol 6 Part B §4.3.3).
-        if !pdu.rx_add() || !self.privacy.enabled() {
+        if !rx_add || !self.privacy.enabled() {
             return false;
         }
-        let Some(adv_a) = pdu.adv_a() else {
+        let Some(adv_a) = adv_a else {
             return false;
         };
         // §4.7: resolve TargetA with the record used for AdvA.
-        let (peer_kind, peer_identity) = if pdu.tx_add() {
-            match self.privacy.resolve(*adv_a) {
+        let (peer_kind, peer_identity) = if tx_add {
+            match self.privacy.resolve(adv_a) {
                 Some(identity) => identity,
                 // Two unpaired RPAs cannot satisfy §4.7's same-record rule.
-                None if crate::ll::privacy::is_resolvable(*adv_a) => return false,
-                None => (1, *adv_a),
+                None if crate::ll::privacy::is_resolvable(adv_a) => return false,
+                None => (1, adv_a),
             }
         } else {
-            (0, *adv_a)
+            (0, adv_a)
         };
         self.privacy
-            .resolve_local_for(peer_kind, peer_identity, *target)
+            .resolve_local_for(peer_kind, peer_identity, target)
     }
 
     /// Resolve AdvA to the identity used for filtering and duplicate checks.
@@ -1216,7 +1693,7 @@ impl SoftRunner {
         if self.scan.filter_policy == 1 && !self.privacy.fal_contains(kind, addr) {
             return false;
         }
-        if self.scan.filter_duplicates && self.dedup.contains(kind, addr) {
+        if self.scan.filter_duplicates && self.dedup.contains(kind, NO_ADI, addr) {
             return false;
         }
         let mut parameters = [0u8; 2 + 10 + scan::MAX_LEGACY_ADV_PAYLOAD];
@@ -1239,7 +1716,148 @@ impl SoftRunner {
         }
         // Only delivered reports open the duplicate window; a report lost to a
         // full queue must still be reportable next time.
-        self.dedup.remember(kind, addr);
+        self.dedup.remember(kind, NO_ADI, addr);
+        true
+    }
+
+    /// Queue one `LE Extended Advertising Report` from an assembled report.
+    ///
+    /// `report.secondary` is the AUX PDU carrying AdvA/ADI; `report.data` is
+    /// the complete AdvData after following AuxPtr and any AUX_CHAIN_IND.
+    /// Returns false when extended scanning, filtering or the queue rejects it.
+    pub fn push_ext_adv_report(&mut self, report: &scan::ExtReport<'_>) -> bool {
+        if !self.ext_scan.enabled
+            || self.ext_scan.timeout_pending
+            || !self.bridge.le_event_enabled(13)
+        {
+            return false;
+        }
+        let primary = report.primary;
+        let secondary = report.secondary;
+        // The auxiliary packet must belong to the primary's advertising set.
+        if let (Some(primary_adi), Some(aux_adi)) =
+            (primary.adi, secondary.and_then(|header| header.adi))
+        {
+            if primary_adi != aux_adi {
+                return false;
+            }
+        }
+        // Anonymous advertising has no AdvA; the report uses Address_Type
+        // 0xFF with an all-zero address (Core 5.4 Vol 4 Part E §7.7.65.13).
+        let address = match secondary.and_then(|header| header.adv_a.map(|a| (a, header.tx_add))) {
+            Some(found) => Some(found),
+            None => primary.adv_a.map(|addr| (addr, primary.tx_add)),
+        };
+        let (target, target_rx_add) = match primary.target_a {
+            Some(target) => (Some(target), Some(primary.rx_add)),
+            None => (
+                secondary.and_then(|header| header.target_a),
+                secondary.map(|header| header.rx_add),
+            ),
+        };
+        if let Some(target) = target {
+            // TargetA's type is the RxAdd of the PDU that carries it.
+            let (_, tx_add) = address.unwrap_or(([0; 6], false));
+            if !self.directed_target_matches(
+                self.ext_scan.own_addr_type,
+                target_rx_add.unwrap_or(false),
+                tx_add,
+                address.map(|(addr, _)| addr),
+                target,
+            ) {
+                return false;
+            }
+        }
+        let (kind, addr, resolved) = match address {
+            Some((adv_a, tx_add)) => {
+                let (kind, addr, resolved) = self.scan_device(tx_add, adv_a);
+                // Network-mode peers with a peer IRK need an RPA.
+                if !resolved && self.privacy.blocks_identity(kind, addr) {
+                    return false;
+                }
+                if self.ext_scan.filter_policy == 1 && !self.privacy.fal_contains(kind, addr) {
+                    return false;
+                }
+                (kind, addr, resolved)
+            }
+            None => {
+                // No address to resolve or match against; FAL policy drops it.
+                if self.ext_scan.filter_policy == 1 {
+                    return false;
+                }
+                (0xff, [0u8; 6], false)
+            }
+        };
+        let sid = primary
+            .adi
+            .or(secondary.and_then(|header| header.adi))
+            .map(|adi| (adi >> 12) as u8)
+            .unwrap_or(NO_ADI);
+        // Anonymous advertisers share (0xff, [0; 6]) and cannot be
+        // distinguished by address, so never suppress one against another.
+        if kind != 0xff && self.ext_scan.filter_duplicates && self.dedup.contains(kind, sid, addr) {
+            return false;
+        }
+
+        let mut data = report.data;
+        let mut status = report.data_status & 0x03;
+        if data.len() > EXT_REPORT_DATA_MAX {
+            data = &data[..EXT_REPORT_DATA_MAX];
+            status = 0x02; // Incomplete, data truncated.
+        }
+        let mut event_type = u16::from(status << 5);
+        if primary.adv_mode == 1 {
+            event_type |= 0x01; // Connectable.
+        }
+        if primary.adv_mode == 2 {
+            event_type |= 0x02; // Scannable.
+        }
+        if target.is_some() {
+            event_type |= 0x04; // Directed.
+        }
+
+        let tx_power = secondary
+            .and_then(|header| header.tx_power)
+            .or(primary.tx_power)
+            .unwrap_or(0x7f);
+        let (direct_kind, direct_addr) = match target {
+            Some(addr) => (u8::from(target_rx_add.unwrap_or(false)), addr),
+            None => (0, [0u8; 6]),
+        };
+
+        let mut parameters = [0u8; 26 + EXT_REPORT_DATA_MAX];
+        parameters[0] = 0x0d; // LE Extended Advertising Report
+        parameters[1] = 1; // one report
+        parameters[2..4].copy_from_slice(&event_type.to_le_bytes());
+        // Resolved peers are reported as identity addresses (§7.7.65.14).
+        parameters[4] = if resolved { kind + 2 } else { kind };
+        parameters[5..11].copy_from_slice(&addr);
+        parameters[11] = report.primary_phy;
+        parameters[12] = report.secondary_phy;
+        parameters[13] = sid;
+        parameters[14] = tx_power as u8;
+        let periodic_interval = secondary
+            .and_then(|header| header.sync_info)
+            .or(primary.sync_info)
+            .map(|bytes| crate::ll::sync::SyncInfo::parse(bytes).interval_slots)
+            .unwrap_or(0);
+        parameters[15] = report.rssi as u8;
+        parameters[16..18].copy_from_slice(&periodic_interval.to_le_bytes());
+        parameters[18] = direct_kind;
+        parameters[19..25].copy_from_slice(&direct_addr);
+        parameters[25] = data.len() as u8;
+        parameters[26..26 + data.len()].copy_from_slice(data);
+        let len = 26 + data.len();
+        if !self
+            .bridge
+            .try_push_event(event_packet(0x3e, &parameters[..len]))
+        {
+            self.adv_reports_dropped = self.adv_reports_dropped.wrapping_add(1);
+            return false;
+        }
+        if kind != 0xff {
+            self.dedup.remember(kind, sid, addr);
+        }
         true
     }
 
@@ -1273,6 +1891,12 @@ impl SoftRunner {
                 progressed = true;
                 break;
             }
+        }
+        if self.flush_pending_scan_timeout() {
+            progressed = true;
+        }
+        if self.flush_pending_sync_meta() {
+            progressed = true;
         }
         if self.dispatch_input() {
             progressed = true;
@@ -1373,16 +1997,12 @@ impl SoftRunner {
         }
     }
 
-    /// Host ACL packets accepted across both links and not yet completed.
+    /// Host ACL packets accepted across all links and not yet completed.
     fn acl_outstanding(&self) -> usize {
-        #[cfg(not(feature = "small-ram"))]
-        {
-            self.bridge.tx_outstanding() + self.slot1.tx_outstanding()
-        }
-        #[cfg(feature = "small-ram")]
-        {
-            self.bridge.tx_outstanding()
-        }
+        self.links()
+            .into_iter()
+            .map(ConnectionBridge::tx_outstanding)
+            .sum()
     }
 
     /// True while `scope` still names the live connection. A global command
@@ -1454,9 +2074,7 @@ impl SoftRunner {
         self.event_mask = u64::MAX;
         self.le_event_mask = 0x1f;
         let (event_mask, le_event_mask) = (self.event_mask, self.le_event_mask);
-        for bridge in self.links_mut() {
-            bridge.set_masks(event_mask, le_event_mask);
-        }
+        self.for_each_link_mut(|bridge| bridge.set_masks(event_mask, le_event_mask));
         // ChSel is a controller capability configured by the RF owner, not
         // HCI state. The Host sends Reset before advertising; losing it here
         // silently downgrades every link to CSA #1.
@@ -1464,6 +2082,8 @@ impl SoftRunner {
         self.ll = LinkLayer::new();
         self.ll.adv.chsel = adv_chsel;
         self.scan = ScanState::default();
+        self.ext_scan = ExtScanState::default();
+        self.ext_scan_last_us = None;
         self.dedup.clear();
         self.pending_connect = None;
         self.clear_encryption();
@@ -1477,6 +2097,13 @@ impl SoftRunner {
         // All advertising sets are cleared on HCI reset (Core 7.8.60 note).
         self.ext_own_addr_type = OWN_ADDR_UNSET;
         self.ll.ext_adv = crate::ll::adv::ExtAdvState::default();
+        self.ll.periodic = crate::ll::adv::PeriodicAdvState::default();
+        self.periodic_list = [PeriodicListEntry::default(); PERIODIC_LIST_MAX];
+        self.create_sync = None;
+        self.sync = None;
+        self.test_mode = None;
+        self.sync_receive_enabled = true;
+        self.pending_sync_meta = [None; 2];
         self.privacy = Privacy::new();
         // `LinkLayer::new` resets AdvA to a zero random address; restore the
         // selected own address even when only a public BD_ADDR is known.
@@ -1621,30 +2248,33 @@ impl SoftRunner {
                     self.reset_pending = true;
                     // Idle slots retire now; only the active link waits for
                     // the RF owner to stop using its buffers.
-                    for bridge in self.links_mut() {
+                    self.for_each_link_mut(|bridge| {
                         bridge.request_reset();
                         if !bridge.is_connected() {
                             bridge.reset_finished();
                         }
+                    });
+                } else if self.radio_needs_reset_ack() {
+                    // Adv/scan/ext/periodic/sync/DTM have no link to ack the stop,
+                    // so the RF owner must confirm it before Reset completes.
+                    // Slot 0 keeps the request visible; other slots retire now.
+                    if let Some(dtm) = self.test_mode.as_mut() {
+                        dtm.stop_requested = true;
                     }
-                } else if self.roles_active() {
-                    // Advertising/scanning has no link to ack the stop, so the
-                    // RF owner must confirm it before Reset completes. Slot 0
-                    // keeps the request visible; the other slot retires now.
                     self.reset_pending = true;
                     self.reset_radio_ack = false;
                     self.bridge.request_reset();
-                    #[cfg(not(feature = "small-ram"))]
-                    {
-                        self.slot1.request_reset();
-                        self.slot1.reset_finished();
+                    for slot in 1..MAX_LINKS {
+                        let bridge = self.bridge_slot_mut(slot as u8);
+                        bridge.request_reset();
+                        bridge.reset_finished();
                     }
                 } else {
-                    for bridge in self.links_mut() {
+                    self.for_each_link_mut(|bridge| {
                         bridge.request_reset();
                         bridge.reset_finished();
                         bridge.take_reset_done();
-                    }
+                    });
                     self.finish_reset();
                 }
                 return;
@@ -1665,9 +2295,7 @@ impl SoftRunner {
                     self.le_event_mask = mask;
                 }
                 let (event_mask, le_event_mask) = (self.event_mask, self.le_event_mask);
-                for bridge in self.links_mut() {
-                    bridge.set_masks(event_mask, le_event_mask);
-                }
+                self.for_each_link_mut(|bridge| bridge.set_masks(event_mask, le_event_mask));
                 Ok(&[][..])
             }
             // Set Event Mask Page 2
@@ -1871,7 +2499,7 @@ impl SoftRunner {
             0x200a if params.len() == 1 && params[0] <= 1 => {
                 let enable = params[0] != 0;
                 // Legacy and extended advertising are mutually exclusive.
-                if enable && self.ll.ext_adv.enabled {
+                if enable && (self.ll.ext_adv.enabled || self.dtm_active()) {
                     Err(HCI_COMMAND_DISALLOWED)
                 } else if enable && !self.adv_address_available() {
                     Err(HCI_INVALID_PARAMETERS)
@@ -1885,10 +2513,10 @@ impl SoftRunner {
                     Ok(&[][..])
                 }
             }
-            // LE Set Scan Parameters — passive only; disallowed while scanning
-            // (Core 5.4 Vol 4 Part E §7.8.10).
+            // LE Set Scan Parameters — passive only; disallowed while either
+            // legacy or extended scanning is enabled (Core 7.8.10).
             0x200b if params.len() == 7 => {
-                if self.scan.enabled {
+                if self.scan.enabled || self.ext_scan.enabled {
                     Err(HCI_COMMAND_DISALLOWED)
                 } else {
                     self.set_scan_params(params)
@@ -1900,7 +2528,12 @@ impl SoftRunner {
             0x200c if params.len() == 2 && params[0] <= 1 && (params[0] == 0 || params[1] <= 1) => {
                 let enable = params[0] != 0;
                 let was_enabled = self.scan.enabled;
-                if enable && (self.all_links_connected() || self.pending_connect.is_some()) {
+                if enable
+                    && (self.all_links_connected()
+                        || self.pending_connect.is_some()
+                        || self.ext_scan.enabled
+                        || self.dtm_active())
+                {
                     Err(HCI_COMMAND_DISALLOWED)
                 } else if enable && self.scan.own_addr_type == 1 && self.random_addr.is_none() {
                     // §7.8.11: a random scan address must be initialized first.
@@ -2015,8 +2648,82 @@ impl SoftRunner {
                 ));
                 return;
             }
-            // LE Set Extended Scan Enable — scanning is unimplemented.
-            0x2042 => Err(HCI_COMMAND_DISALLOWED),
+            // LE Set Extended Scan Parameters (Core 7.8.10). Passive only, as
+            // with legacy scanning; the Coded PHY is not supported.
+            0x2041 if params.len() >= 3 => self.set_ext_scan_params(params),
+            0x2041 => Err(HCI_INVALID_PARAMETERS),
+            // LE Set Extended Scan Enable (Core 7.8.11).
+            0x2042 if params.len() == 6 => self.set_ext_scan_enable(params),
+            0x2042 => Err(HCI_INVALID_PARAMETERS),
+            // LE Set Periodic Advertising Parameters / Data / Enable.
+            0x203e if params.len() == 7 => self.set_periodic_adv_params(params),
+            0x203e => Err(HCI_INVALID_PARAMETERS),
+            0x203f if params.len() >= 3 => self.set_periodic_adv_data(params),
+            0x203f => Err(HCI_INVALID_PARAMETERS),
+            0x2040 if params.len() == 2 => self.set_periodic_adv_enable(params),
+            0x2040 => Err(HCI_INVALID_PARAMETERS),
+            // LE Periodic Advertising Create Sync is async (Command Status).
+            0x2044 => {
+                let status = if params.len() == 14 {
+                    self.create_sync(params)
+                } else {
+                    HCI_INVALID_PARAMETERS
+                };
+                self.log_command(opcode, status);
+                self.pending_reply = Some(transport::command_status_packet(opcode, status));
+                return;
+            }
+            0x2045 if params.is_empty() => self.cancel_sync(),
+            0x2045 => Err(HCI_INVALID_PARAMETERS),
+            0x2046 if params.len() == 2 => self.terminate_sync(params),
+            0x2046 => Err(HCI_INVALID_PARAMETERS),
+            // Periodic advertiser list.
+            0x2047 if params.len() == 8 => self.add_periodic_list(params),
+            0x2047 => Err(HCI_INVALID_PARAMETERS),
+            0x2048 if params.len() == 8 => self.remove_periodic_list(params),
+            0x2048 => Err(HCI_INVALID_PARAMETERS),
+            0x2049 if params.is_empty() => self.clear_periodic_list(),
+            0x204a if params.is_empty() => Ok(&PERIODIC_LIST_SIZE),
+            0x2049 | 0x204a => Err(HCI_INVALID_PARAMETERS),
+            // LE Set Periodic Advertising Receive Enable.
+            0x2059 if params.len() == 3 => self.set_sync_receive_enable(params),
+            0x2059 => Err(HCI_INVALID_PARAMETERS),
+            // LE Receiver Test / Transmitter Test / Test End (classic + V2).
+            0x201d if params.len() == 1 => self.le_receiver_test(params[0], 1),
+            0x201d => Err(HCI_INVALID_PARAMETERS),
+            0x201e if params.len() == 3 => {
+                // Classic Transmitter Test caps Length_Of_Test_Data at 0x25.
+                if params[1] > 0x25 {
+                    Err(HCI_INVALID_PARAMETERS)
+                } else {
+                    self.le_transmitter_test(params[0], params[1], params[2], 1)
+                }
+            }
+            0x201e => Err(HCI_INVALID_PARAMETERS),
+            0x201f if params.is_empty() => {
+                let count = self.le_test_end();
+                self.log_command(opcode, HCI_SUCCESS);
+                self.pending_reply = Some(transport::command_complete_packet(
+                    opcode,
+                    HCI_SUCCESS,
+                    &count,
+                ));
+                return;
+            }
+            0x201f => Err(HCI_INVALID_PARAMETERS),
+            0x2033 if params.len() == 3 => {
+                // Modulation_Index is accepted only as 0x00/0x01, then ignored.
+                if params[2] > 1 {
+                    Err(HCI_INVALID_PARAMETERS)
+                } else {
+                    self.le_receiver_test(params[0], params[1])
+                }
+            }
+            0x2033 => Err(HCI_INVALID_PARAMETERS),
+            0x2034 if params.len() == 4 => {
+                self.le_transmitter_test(params[0], params[1], params[2], params[3])
+            }
+            0x2034 => Err(HCI_INVALID_PARAMETERS),
             _ => Err(HCI_UNKNOWN_COMMAND),
         };
 
@@ -2093,13 +2800,112 @@ impl SoftRunner {
         Ok(&[])
     }
 
+    /// `LE Set Extended Scan Parameters`: one 5-byte block per requested PHY.
+    fn set_ext_scan_params(&mut self, params: &[u8]) -> Result<&'static [u8], u8> {
+        if self.scan.enabled || self.ext_scan.enabled {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        let own = params[0];
+        let filter = params[1];
+        let phys = params[2];
+        if own > 1 || filter > 1 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        // Scanning_PHYs: bit 0 = LE 1M, bit 2 = LE Coded; every other bit is
+        // reserved (Core 5.4 Vol 4 Part E §7.8.64). The primary channel has no
+        // 2M mode; a 2M AUX is selected by AuxPtr, not here.
+        if phys == 0 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if phys != 0x01 {
+            return Err(HCI_UNSUPPORTED_FEATURE);
+        }
+        // Exactly one 5-byte block for the single supported PHY.
+        if params.len() != 8 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let scan_type = params[3];
+        let interval = u16::from_le_bytes([params[4], params[5]]);
+        let window = u16::from_le_bytes([params[6], params[7]]);
+        if scan_type > 1
+            || !(0x0004..=0x4000).contains(&interval)
+            || !(0x0004..=0x4000).contains(&window)
+            || window > interval
+        {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if scan_type == 1 {
+            // Active scanning needs SCAN_REQ pacing this controller lacks.
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        self.ext_scan.scan_type = scan_type;
+        self.ext_scan.interval_slots = interval;
+        self.ext_scan.window_slots = window;
+        self.ext_scan.own_addr_type = own;
+        self.ext_scan.filter_policy = filter;
+        self.ext_scan.phys = phys;
+        Ok(&[])
+    }
+
+    /// `LE Set Extended Scan Enable`; Duration and Period drive
+    /// [`Self::poll_ext_scan`] from the RF owner's loop.
+    fn set_ext_scan_enable(&mut self, params: &[u8]) -> Result<&'static [u8], u8> {
+        let enable = params[0];
+        if enable > 1 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if enable == 0 {
+            self.ext_scan.enabled = false;
+            self.ext_scan_last_us = None;
+            // Preserve any already-occurred scan timeout until queued.
+            self.flush_pending_scan_timeout();
+            self.dedup.clear();
+            return Ok(&[]);
+        }
+        let duplicates = params[1];
+        let duration = u16::from_le_bytes([params[2], params[3]]);
+        let period = u16::from_le_bytes([params[4], params[5]]);
+        if duplicates > 1 || (duration == 0 && period != 0) {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        // Period is in 1.28 s units and must not cut the duration short.
+        if period != 0 && u32::from(period) * 1_280 < u32::from(duration) * 10 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if self.scan.enabled || self.dtm_active() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        if self.all_links_connected() || self.pending_connect.is_some() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        if self.ext_scan.own_addr_type == 1 && self.random_addr.is_none() {
+            // §7.8.11: a random scan address must be initialized first.
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        self.sync_adv_addr(false);
+        self.flush_pending_scan_timeout();
+        // A still-pending timeout belongs to the previous enable; refusing a
+        // new enable keeps each completed scan's LE Scan Timeout deliverable.
+        if self.ext_scan.timeout_pending {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        self.ext_scan.enabled = true;
+        self.ext_scan.filter_duplicates = duplicates != 0;
+        self.ext_scan.duration_10ms = duration;
+        self.ext_scan.period_1280ms = period;
+        self.ext_scan_last_us = None;
+        self.ext_scan.elapsed_us = 0;
+        self.dedup.clear();
+        Ok(&[])
+    }
+
     fn create_connection(&mut self, params: &[u8]) -> u8 {
         if params.len() != 25 {
             return HCI_INVALID_PARAMETERS;
         }
         // Only a full link set or an initiator already in flight refuses a
         // new connection; one live link must not block the other role.
-        if self.all_links_connected() || self.pending_connect.is_some() {
+        if self.all_links_connected() || self.pending_connect.is_some() || self.dtm_active() {
             return HCI_COMMAND_DISALLOWED;
         }
         let le16 = |index: usize| u16::from_le_bytes([params[index], params[index + 1]]);
@@ -2401,7 +3207,7 @@ impl SoftRunner {
             return HCI_UNKNOWN_ADV_IDENTIFIER;
         }
         // Legacy and extended advertising are mutually exclusive.
-        if self.ll.adv.enabled {
+        if self.ll.adv.enabled || self.dtm_active() {
             return HCI_COMMAND_DISALLOWED;
         }
         // A random own type needs a seeded address before going on air.
@@ -2419,6 +3225,286 @@ impl SoftRunner {
         HCI_SUCCESS
     }
 
+    /// `LE Set Periodic Advertising Parameters` (Core 7.8.61):
+    /// handle(1) interval_min(2) interval_max(2) properties(2).
+    fn set_periodic_adv_params(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        if p[0] != 0 {
+            return Err(HCI_UNKNOWN_ADV_IDENTIFIER);
+        }
+        if !self.ll.ext_adv.configured {
+            return Err(HCI_UNKNOWN_ADV_IDENTIFIER);
+        }
+        if self.ll.periodic.enabled {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        let min = le16_from(&p[1..]);
+        let max = le16_from(&p[3..]);
+        let properties = le16_from(&p[5..]);
+        // Interval bounds are 7.5 ms..; only bit6 (Include TxPower) is defined
+        // (bt-hci PeriodicAdvProps / Core 7.8.61).
+        if min < 0x0006 || max < min || properties & !0x0040 != 0 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let periodic = &mut self.ll.periodic;
+        periodic.configured = true;
+        periodic.interval_slots = min;
+        periodic.properties = properties;
+        Ok(&[])
+    }
+
+    /// `LE Set Periodic Advertising Data` (Core 7.8.62):
+    /// handle(1) operation(1) data_len(1) data.
+    fn set_periodic_adv_data(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        if p[0] != 0 || !self.ll.periodic.configured {
+            return Err(HCI_UNKNOWN_ADV_IDENTIFIER);
+        }
+        let len = usize::from(p[2]);
+        if len != p.len() - 3 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let bytes = &p[3..3 + len];
+        let op = match p[1] {
+            0x00 => DataOp::Intermediate,
+            0x01 => DataOp::First,
+            0x02 => DataOp::Last,
+            0x03 => DataOp::Complete,
+            0x04 => {
+                // Unchanged: enabled, no bytes, existing data.
+                if !self.ll.periodic.enabled || !bytes.is_empty() || self.ll.periodic.data_len == 0
+                {
+                    return Err(HCI_INVALID_PARAMETERS);
+                }
+                self.roll_periodic_did();
+                return Ok(&[]);
+            }
+            _ => return Err(HCI_INVALID_PARAMETERS),
+        };
+        if self.ll.periodic.enabled && !matches!(op, DataOp::Complete) {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        if !matches!(op, DataOp::Complete) && bytes.is_empty() {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if self.ll.periodic.append_periodic_data(op, bytes).is_err() {
+            return Err(HCI_MEMORY_CAPACITY_EXCEEDED);
+        }
+        if matches!(op, DataOp::Complete | DataOp::Last) {
+            self.roll_periodic_did();
+        }
+        Ok(&[])
+    }
+
+    /// Roll the periodic DID without repeating the previous value.
+    fn roll_periodic_did(&mut self) {
+        let previous = self.ll.periodic.did;
+        for _ in 0..4 {
+            let mut bytes = [0u8; 2];
+            self.drbg.fill(&mut bytes);
+            let candidate = u16::from_le_bytes(bytes) & 0x0fff;
+            if candidate != previous {
+                self.ll.periodic.did = candidate;
+                return;
+            }
+        }
+        self.ll.periodic.did = (previous.wrapping_add(1)) & 0x0fff;
+    }
+
+    /// `LE Set Periodic Advertising Enable` (Core 7.8.63): enable(1) handle(1).
+    fn set_periodic_adv_enable(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        if p[1] != 0 || !self.ll.ext_adv.configured || !self.ll.periodic.configured {
+            return Err(HCI_UNKNOWN_ADV_IDENTIFIER);
+        }
+        // Bit 0 = Enable, bit 1 = IncludeADI; bits 2..7 RFU. Bit 1 without bit 0 is invalid.
+        if p[0] > 0x03 || p[0] == 0x02 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if p[0] == 0 {
+            self.ll.periodic.enabled = false;
+            return Ok(&[]);
+        }
+        if !self.ll.ext_adv.enabled || self.dtm_active() {
+            // Periodic advertising rides on an enabled extended set.
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        let (sid, did, own_addr, random_addr) = (
+            self.ll.ext_adv.adv_sid,
+            self.ll.ext_adv.did,
+            self.ll.ext_adv.own_addr,
+            self.ll.ext_adv.random_addr,
+        );
+        let periodic = &mut self.ll.periodic;
+        periodic.adv_sid = sid;
+        periodic.did = did;
+        periodic.include_adi = p[0] & 0x02 != 0;
+        periodic.own_addr = own_addr;
+        periodic.random_addr = random_addr;
+        periodic.event_counter = 0;
+        periodic.enabled = true;
+        Ok(&[])
+    }
+
+    /// `LE Periodic Advertising Create Sync` (Core 7.8.67).
+    fn create_sync(&mut self, p: &[u8]) -> u8 {
+        let options = p[0];
+        if options & !0x07 != 0 {
+            return HCI_INVALID_PARAMETERS;
+        }
+        if options & 0x04 != 0 {
+            // Periodic duplicate filtering is not implemented.
+            return HCI_UNSUPPORTED_FEATURE;
+        }
+        if options & 0x01 != 0 {
+            // Sync to the periodic advertiser list; it must not be empty.
+            if self.periodic_list_count() == 0 {
+                return HCI_UNKNOWN_ADV_IDENTIFIER;
+            }
+        } else if p[1] > 0x0f || p[2] > 1 {
+            return HCI_INVALID_PARAMETERS;
+        }
+        let skip = le16_from(&p[9..]);
+        if skip > 0x01f3 {
+            return HCI_INVALID_PARAMETERS;
+        }
+        let timeout = le16_from(&p[11..]);
+        if !(0x000a..=0x4000).contains(&timeout) {
+            return HCI_INVALID_PARAMETERS;
+        }
+        if p[13] & !0x1f != 0 {
+            return HCI_INVALID_PARAMETERS;
+        }
+        if p[13] != 0 {
+            // No CTE transmitter or receiver on these targets.
+            return HCI_UNSUPPORTED_FEATURE;
+        }
+        if self.sync.is_some() || self.create_sync.is_some() || self.dtm_active() {
+            return HCI_COMMAND_DISALLOWED;
+        }
+        // A still-pending Established/Lost must reach the Host before a new
+        // Create Sync can start, otherwise event order collapses under load.
+        if self.pending_sync_meta.iter().any(|slot| slot.is_some()) {
+            return HCI_COMMAND_DISALLOWED;
+        }
+        let mut addr = [0u8; 6];
+        addr.copy_from_slice(&p[3..9]);
+        self.create_sync = Some(CreateSyncRequest {
+            options,
+            adv_sid: p[1],
+            addr_kind: p[2],
+            addr,
+            skip,
+            timeout_10ms: timeout,
+        });
+        HCI_SUCCESS
+    }
+
+    /// `LE Periodic Advertising Create Sync Cancel` (Core 7.8.68).
+    fn cancel_sync(&mut self) -> Result<&'static [u8], u8> {
+        let Some(request) = self.create_sync.take() else {
+            return Err(HCI_COMMAND_DISALLOWED);
+        };
+        let _ = self.sync_established(
+            HCI_OPERATION_CANCELLED_BY_HOST,
+            0,
+            &request,
+            0,
+            0,
+            0,
+            None,
+        );
+        Ok(&[])
+    }
+
+    /// `LE Periodic Advertising Terminate Sync`.
+    fn terminate_sync(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        let handle = le16_from(p);
+        match self.sync {
+            Some(sync) if sync.handle == handle => {
+                self.sync = None;
+                Ok(&[])
+            }
+            _ => Err(HCI_UNKNOWN_CONNECTION),
+        }
+    }
+
+    fn periodic_list_busy(&self) -> bool {
+        self.create_sync
+            .is_some_and(|request| request.options & 0x01 != 0)
+    }
+
+    fn periodic_list_count(&self) -> usize {
+        self.periodic_list.iter().filter(|e| e.used).count()
+    }
+
+    fn periodic_list_index(&self, p: &[u8]) -> Option<usize> {
+        self.periodic_list.iter().position(|e| {
+            e.used && e.addr_kind == p[0] && e.addr[..] == p[1..7] && e.adv_sid == p[7]
+        })
+    }
+
+    /// `LE Add Device To Periodic Advertiser List`.
+    fn add_periodic_list(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        if self.periodic_list_busy() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        if p[0] > 1 || p[7] > 0x0f {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if self.periodic_list_index(p).is_some() {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let Some(entry) = self.periodic_list.iter_mut().find(|e| !e.used) else {
+            return Err(HCI_MEMORY_CAPACITY_EXCEEDED);
+        };
+        entry.used = true;
+        entry.addr_kind = p[0];
+        entry.addr.copy_from_slice(&p[1..7]);
+        entry.adv_sid = p[7];
+        Ok(&[])
+    }
+
+    /// `LE Remove Device From Periodic Advertiser List`.
+    fn remove_periodic_list(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        if self.periodic_list_busy() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        if p[0] > 1 || p[7] > 0x0f {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let Some(index) = self.periodic_list_index(p) else {
+            return Err(HCI_UNKNOWN_ADV_IDENTIFIER);
+        };
+        self.periodic_list[index] = PeriodicListEntry::default();
+        Ok(&[])
+    }
+
+    /// `LE Clear Periodic Advertiser List`.
+    fn clear_periodic_list(&mut self) -> Result<&'static [u8], u8> {
+        if self.periodic_list_busy() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        self.periodic_list = [PeriodicListEntry::default(); PERIODIC_LIST_MAX];
+        Ok(&[])
+    }
+
+    /// `LE Set Periodic Advertising Receive Enable`: handle(2) enable(1).
+    fn set_sync_receive_enable(&mut self, p: &[u8]) -> Result<&'static [u8], u8> {
+        let handle = le16_from(p);
+        if p[2] & !0x03 != 0 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        if p[2] & 0x02 != 0 {
+            // Periodic duplicate filtering is not implemented.
+            return Err(HCI_UNSUPPORTED_FEATURE);
+        }
+        match self.sync {
+            Some(sync) if sync.handle == handle => {
+                self.sync_receive_enabled = p[2] & 0x01 != 0;
+                Ok(&[])
+            }
+            _ => Err(HCI_UNKNOWN_CONNECTION),
+        }
+    }
+
     /// `LE Remove Advertising Set`.
     fn remove_adv_set(&mut self, p: &[u8]) -> u8 {
         if p.len() != 1 {
@@ -2427,10 +3513,11 @@ impl SoftRunner {
         if p[0] != 0 || !self.ll.ext_adv.configured {
             return HCI_UNKNOWN_ADV_IDENTIFIER;
         }
-        if self.ll.ext_adv.enabled {
+        if self.ll.ext_adv.enabled || self.ll.periodic.enabled {
             return HCI_COMMAND_DISALLOWED;
         }
         self.ll.ext_adv = crate::ll::adv::ExtAdvState::default();
+        self.ll.periodic = crate::ll::adv::PeriodicAdvState::default();
         HCI_SUCCESS
     }
 
@@ -2439,10 +3526,11 @@ impl SoftRunner {
         if !p.is_empty() {
             return HCI_INVALID_PARAMETERS;
         }
-        if self.ll.ext_adv.enabled {
+        if self.ll.ext_adv.enabled || self.ll.periodic.enabled {
             return HCI_COMMAND_DISALLOWED;
         }
         self.ll.ext_adv = crate::ll::adv::ExtAdvState::default();
+        self.ll.periodic = crate::ll::adv::PeriodicAdvState::default();
         HCI_SUCCESS
     }
 
@@ -5064,7 +6152,7 @@ mod tests {
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
         runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
-        connect_two(&mut runner);
+        connect_all(&mut runner);
 
         pollster::block_on(async {
             inject_cmd(0x200c, &[1, 0]);
@@ -5737,6 +6825,17 @@ mod tests {
         drain_controller(runner);
     }
 
+    #[cfg(not(feature = "small-ram"))]
+    fn connect_all(runner: &mut SoftRunner) {
+        for slot in 0..MAX_LINKS {
+            runner
+                .bridge_slot_mut(slot as u8)
+                .connected(info_h(slot as u16 + 1))
+                .unwrap();
+        }
+        drain_controller(runner);
+    }
+
     #[test]
     #[cfg(not(feature = "small-ram"))]
     fn two_slots_share_the_handle_namespace_but_keep_separate_tags() {
@@ -6339,6 +7438,956 @@ mod tests {
         assert!(!runner.bridge.is_connected());
     }
 
+    fn ext_primary(adi: u16, aux: [u8; 3]) -> [u8; 16] {
+        let mut dma = [0u8; 16];
+        dma[0] = 0x47; // ADV_EXT_IND, TxAdd random
+        dma[1] = 7;
+        dma[2] = 0x06; // AdvMode 00b, ExtHdrLen 6
+        dma[3] = 0x18; // ADI | AuxPtr
+        dma[4..6].copy_from_slice(&adi.to_le_bytes());
+        dma[6..9].copy_from_slice(&aux);
+        dma
+    }
+
+    fn ext_aux(adi: u16, adv_a: [u8; 6], data: &[u8]) -> std::vec::Vec<u8> {
+        let mut pdu = std::vec![0u8; 2 + 10 + data.len()];
+        pdu[0] = 0x47;
+        pdu[1] = (10 + data.len()) as u8;
+        pdu[2] = 0x09; // AdvMode 00b, ExtHdrLen 9
+        pdu[3] = 0x09; // AdvA | ADI
+        pdu[4..10].copy_from_slice(&adv_a);
+        pdu[10..12].copy_from_slice(&adi.to_le_bytes());
+        pdu[12..].copy_from_slice(data);
+        pdu
+    }
+
+    fn enable_ext_scan(runner: &mut SoftRunner, duplicates: bool) {
+        // One block for the only supported primary PHY: passive, 30 ms
+        // interval, 15 ms window.
+        let params = [
+            0u8, 0, 0x01, // public, unfiltered, LE 1M
+            0, 0x30, 0x00, 0x18, 0x00, // 1M
+        ];
+        pollster::block_on(async {
+            // LE Set Event Mask: legacy reports plus extended reports.
+            inject_cmd(0x2001, &[0x1f, 0x10, 0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, u8::from(duplicates), 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+    }
+
+    fn ext_report<'a>(
+        primary: &'a scan::Pdu<'a>,
+        secondary: &'a scan::Pdu<'a>,
+        data: &'a [u8],
+    ) -> scan::ExtReport<'a> {
+        scan::ExtReport {
+            primary: primary.ext_header().unwrap(),
+            secondary: Some(secondary.ext_header().unwrap()),
+            data,
+            primary_phy: 1,
+            secondary_phy: 2,
+            data_status: 0,
+            rssi: -42,
+        }
+    }
+
+    #[test]
+    fn ext_scan_params_accept_one_block_per_phy() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, false);
+        let state = runner.ext_scan_state();
+        assert!(state.enabled);
+        assert_eq!(state.phys, 0x01);
+        assert_eq!(state.interval_slots, 0x30);
+        assert_eq!(state.window_slots, 0x18);
+        assert_eq!(state.own_addr_type, 0);
+        assert_eq!(state.scan_type, 0);
+    }
+
+    #[test]
+    fn ext_scan_params_validate_ranges_and_phys() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let ok = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+
+        pollster::block_on(async {
+            for (params, status) in [
+                (&[0u8, 0][..], HCI_INVALID_PARAMETERS),
+                (
+                    &[0u8, 0, 0x00, 0, 0x30, 0x00, 0x18, 0x00][..],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                // Bit 2 is Coded; bits 1 and 3+ are reserved. No primary 2M.
+                (
+                    &[0u8, 0, 0x04, 0, 0x30, 0x00, 0x18, 0x00][..],
+                    HCI_UNSUPPORTED_FEATURE,
+                ),
+                (
+                    &[0u8, 0, 0x02, 0, 0x30, 0x00, 0x18, 0x00][..],
+                    HCI_UNSUPPORTED_FEATURE,
+                ),
+                (
+                    &[0u8, 0, 0x08, 0, 0x30, 0x00, 0x18, 0x00][..],
+                    HCI_UNSUPPORTED_FEATURE,
+                ),
+                // One block only; the mask selects exactly one PHY.
+                (
+                    &[
+                        0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00, 0, 0x30, 0x00, 0x18, 0x00,
+                    ][..],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                // Active scanning, interval/window bounds, window > interval.
+                (
+                    &[0u8, 0, 0x01, 1, 0x30, 0x00, 0x18, 0x00][..],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    &[0u8, 0, 0x01, 0, 0x03, 0x00, 0x03, 0x00][..],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    &[0u8, 0, 0x01, 0, 0x30, 0x00, 0x31, 0x00][..],
+                    HCI_INVALID_PARAMETERS,
+                ),
+            ] {
+                inject_cmd(0x2041, params);
+                runner.serve_one().await;
+                expect_command_complete(0x2041, status, &[]);
+            }
+            // The exact block for the mask is required.
+            inject_cmd(0x2041, &ok);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+        });
+        assert_eq!(runner.ext_scan_state().phys, 0x01);
+
+        // Already-enabled scanning refuses a parameter change.
+        enable_ext_scan(&mut runner, false);
+        pollster::block_on(async {
+            inject_cmd(0x2041, &ok);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_COMMAND_DISALLOWED, &[]);
+        });
+    }
+
+    #[test]
+    fn ext_scan_enable_validates_duration_and_period() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let params = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+
+        pollster::block_on(async {
+            inject_cmd(0x2041, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            for (bytes, status) in [
+                ([2u8, 0, 0, 0, 0, 0], HCI_INVALID_PARAMETERS),
+                ([1, 2, 0, 0, 0, 0], HCI_INVALID_PARAMETERS),
+                // A period without a duration, and one shorter than it.
+                ([1, 0, 0, 0, 1, 0], HCI_INVALID_PARAMETERS),
+                ([1, 0, 200, 0, 1, 0], HCI_INVALID_PARAMETERS),
+                ([0, 0xaa, 0xff, 0xff, 0xff, 0xff], HCI_SUCCESS),
+            ] {
+                inject_cmd(0x2042, &bytes);
+                runner.serve_one().await;
+                expect_command_complete(0x2042, status, &[]);
+            }
+        });
+    }
+
+    #[test]
+    fn legacy_and_extended_scan_are_mutually_exclusive() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0, 0, 0x21]);
+        let mut params = scan_params();
+
+        pollster::block_on(async {
+            inject_cmd(0x200b, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &[0, 0, 1, 0, 0x30, 0x00, 0x18, 0x00]);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x2042, &[1, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+        });
+
+        enable_ext_scan(&mut runner, false);
+        params[5] = 0;
+        pollster::block_on(async {
+            inject_cmd(0x200b, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_COMMAND_DISALLOWED, &[]);
+        });
+    }
+
+    #[test]
+    fn ext_scan_report_encodes_the_event() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, false);
+        let data = [0x02, 0x01, 0x06, 0x03, 0xff, 0x34, 0x12];
+        let adv_a = [0xC1, 0xFF, 0xEE, 0, 0, 0x2A];
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x20]);
+        let aux_dma = ext_aux(0x1123, adv_a, &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &data)));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[0], 0x3e);
+        assert_eq!(p[1], 33, "subevent + count + 24 fixed + 7 data");
+        assert_eq!(p[2], 0x0d);
+        assert_eq!(p[3], 1);
+        assert_eq!(&p[4..6], &[0x00, 0x00], "complete, non-connectable");
+        assert_eq!(p[6], 1, "random AdvA");
+        assert_eq!(&p[7..13], &adv_a);
+        assert_eq!(p[13], 1, "primary 1M");
+        assert_eq!(p[14], 2, "secondary 2M");
+        assert_eq!(p[15], 1, "SID from ADI");
+        assert_eq!(p[16], 0x7f, "Tx power unavailable");
+        assert_eq!(p[17], (-42i8) as u8);
+        assert_eq!(&p[18..20], &[0, 0], "no periodic interval");
+        assert_eq!(p[20], 0, "no direct address");
+        assert_eq!(&p[21..27], &[0; 6]);
+        assert_eq!(p[27], 7);
+        assert_eq!(&p[28..35], &data);
+    }
+
+    #[test]
+    fn ext_scan_duplicate_filter_uses_the_sid() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, true);
+        let data = [0x02, 0x01, 0x06];
+        let adv_a = [0xC1, 0xFF, 0xEE, 0, 0, 0x2A];
+
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x1123, adv_a, &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &data)));
+        assert!(!runner.push_ext_adv_report(&ext_report(&primary, &aux, &data)));
+
+        // A different advertising set (SID 2) is not a duplicate.
+        let primary_dma = ext_primary(0x2123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x2123, adv_a, &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &data)));
+    }
+
+    #[test]
+    fn ext_scan_report_truncates_oversized_data() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, false);
+        let data = [0xab; 240];
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x1123, [1; 6], &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &data)));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[1], 253);
+        assert_eq!(p[4] & 0x60, 0x40, "data status = truncated");
+        assert_eq!(p[27], EXT_REPORT_DATA_MAX as u8);
+        assert!(p[28..].iter().all(|&b| b == 0xab));
+    }
+
+    #[test]
+    fn ext_scan_report_anonymous_uses_no_address() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, false);
+        let data = [0x02, 0x01, 0x06];
+        // Primary: AuxPtr only, no AdvA/ADI. Secondary: no extended header.
+        let primary_dma = [0x07, 5, 4, 0x10, 0x19, 0x14, 0x00];
+        let aux_dma = [0x07, 4, 0x00, 0x02, 0x01, 0x06];
+        let primary = scan::Pdu::parse(&primary_dma, true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &data)));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[6], 0xff, "Address_Type 0xFF for anonymous advertising");
+        assert_eq!(&p[7..13], &[0; 6]);
+        assert_eq!(p[15], 0xff, "SID 0xFF without ADI");
+    }
+
+    #[test]
+    fn ext_scan_report_directed_uses_target_rx_add() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let adv_a = [0xC1, 0xFF, 0xEE, 0, 0, 0x2A];
+        let target = [0x42, 0x00, 0x00, 0xEE, 0xFF, 0xC1];
+        // Scan with the target address so the directed report is not filtered.
+        runner.set_random_addr(target);
+        pollster::block_on(async {
+            inject_cmd(0x2001, &[0x1f, 0x10, 0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &[1, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00]);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+        // Header: ADV_EXT_IND with TxAdd (random AdvA) and RxAdd (random
+        // TargetA). ExtHdrLen 13: flags + AdvA + TargetA.
+        let mut primary_dma = [0u8; 16];
+        primary_dma[0] = 0x87;
+        primary_dma[1] = 14;
+        primary_dma[2] = 13;
+        primary_dma[3] = 0x03;
+        primary_dma[4..10].copy_from_slice(&adv_a);
+        primary_dma[10..16].copy_from_slice(&target);
+        let data = [0x02, 0x01, 0x06];
+        let primary = scan::Pdu::parse(&primary_dma, true).unwrap();
+        let report = scan::ExtReport {
+            primary: primary.ext_header().unwrap(),
+            secondary: None,
+            data: &data,
+            primary_phy: 1,
+            secondary_phy: 0,
+            data_status: 0,
+            rssi: -42,
+        };
+
+        assert!(runner.push_ext_adv_report(&report));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[4] & 0x04, 0x04, "directed event type");
+        assert_eq!(p[20], 1, "Direct_Address_Type follows RxAdd");
+        assert_eq!(&p[21..27], &target);
+    }
+
+    #[test]
+    fn ext_scan_timeout_retries_when_the_queue_is_full() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let params = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+        pollster::block_on(async {
+            // Extended reports (subevent 13) and Scan Timeout (subevent 17).
+            inject_cmd(0x2001, &[0, 0x10, 0x01, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 1, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+        let data = [0x02, 0x01, 0x06];
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x1123, [1; 6], &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        let report = ext_report(&primary, &aux, &data);
+        // Fill the bridge event queue, leaving only the lifecycle reserve.
+        let mut queued = 0;
+        while runner.push_ext_adv_report(&report) {
+            queued += 1;
+            assert!(queued < 32);
+        }
+
+        assert!(runner.poll_ext_scan(1_000));
+        assert!(
+            !runner.poll_ext_scan(11_000),
+            "expiry must stop scanning even while the event waits for a slot"
+        );
+        assert!(!runner.ext_scan_state().enabled);
+        assert!(runner.ext_scan_state().timeout_pending);
+        assert!(!runner.push_ext_adv_report(&report));
+
+        // Even a disable/enable command must not drop the already-expired timeout.
+        let mut saw_timeout = false;
+        pollster::block_on(async {
+            inject_cmd(0x2042, &[0, 0, 0, 0, 0, 0]);
+            for _ in 0..64 {
+                while let Some(packet) = transport::try_receive_controller_packet() {
+                    if packet.payload() == [0x3e, 1, 0x11] {
+                        saw_timeout = true;
+                    }
+                }
+                runner.pump_once();
+            }
+        });
+        assert!(!runner.ext_scan_state().timeout_pending);
+        assert!(saw_timeout, "LE Scan Timeout was never delivered");
+    }
+
+    #[test]
+    fn ext_scan_anonymous_reports_are_not_cross_deduplicated() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        pollster::block_on(async {
+            inject_cmd(0x2001, &[0, 0x10, 0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &[0, 0, 0x01, 0, 0x30, 0, 0x18, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            // Duplicate filtering enabled.
+            inject_cmd(0x2042, &[1, 1, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+        // Primary ADV_EXT_IND with no AdvA and no ADI (anonymous).
+        let anon_a = [0x07u8, 4, 0, 0x02, 0x01, 0x06];
+        let anon_b = [0x07u8, 4, 0, 0x02, 0x01, 0x04];
+        let pdu_a = scan::Pdu::parse(&anon_a, true).unwrap();
+        let pdu_b = scan::Pdu::parse(&anon_b, true).unwrap();
+        let rep_a = scan::ExtReport {
+            primary: pdu_a.ext_header().unwrap(),
+            secondary: None,
+            data: &[0x02, 0x01, 0x06],
+            primary_phy: 1,
+            secondary_phy: 0,
+            data_status: 0,
+            rssi: -50,
+        };
+        let rep_b = scan::ExtReport {
+            primary: pdu_b.ext_header().unwrap(),
+            secondary: None,
+            data: &[0x02, 0x01, 0x04],
+            primary_phy: 1,
+            secondary_phy: 0,
+            data_status: 0,
+            rssi: -52,
+        };
+        assert!(runner.push_ext_adv_report(&rep_a));
+        assert!(
+            runner.push_ext_adv_report(&rep_b),
+            "distinct anonymous advertisers must not suppress each other"
+        );
+    }
+
+    #[test]
+    fn ext_scan_period_beyond_u32_microseconds() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let params = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+        pollster::block_on(async {
+            inject_cmd(0x2041, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            // 10 ms duration, Period 65535 * 1.28 s (23.3 h).
+            inject_cmd(0x2042, &[1, 0, 1, 0, 0xff, 0xff]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+        let period = 0xffffu64 * 1_280_000;
+        assert!(
+            period > u64::from(u32::MAX),
+            "test must cross the u32 range"
+        );
+        let duration = 10_000u64;
+        let step_us = 1_000_000u32;
+        let mut now = 1_000u32;
+        let mut elapsed = 0u64;
+        for _ in 0..=period / u64::from(step_us) {
+            let in_window = runner.poll_ext_scan(now);
+            assert_eq!(
+                in_window,
+                elapsed % period < duration,
+                "phase drift at elapsed {elapsed} µs"
+            );
+            now = now.wrapping_add(step_us);
+            elapsed += u64::from(step_us);
+        }
+        assert!(runner.ext_scan_state().enabled);
+        // The first poll only latches the clock; the rest accumulate one step.
+        assert_eq!(
+            runner.ext_scan_state().elapsed_us,
+            (period / u64::from(step_us)) * u64::from(step_us)
+        );
+    }
+
+    #[test]
+    fn ext_scan_timeout_and_period() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let params = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+        pollster::block_on(async {
+            // LE Set Event Mask: LE Scan Timeout (subevent 17).
+            inject_cmd(0x2001, &[0, 0, 0x01, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 1, 0, 0, 0]); // 10 ms, one-shot
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.poll_ext_scan(1_000));
+        assert!(runner.poll_ext_scan(10_999));
+        assert!(!runner.poll_ext_scan(11_000));
+        assert!(!runner.ext_scan_state().enabled);
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        assert_eq!(packet.payload(), &[0x3e, 1, 0x11]);
+
+        // A period restarts the same duration instead of timing out.
+        pollster::block_on(async {
+            inject_cmd(0x2042, &[1, 0, 1, 0, 1, 0]); // 10 ms each 1.28 s
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+        });
+        assert!(runner.poll_ext_scan(20_000));
+        assert!(!runner.poll_ext_scan(30_000));
+        assert!(runner.poll_ext_scan(1_280_000 + 20_000));
+        assert!(runner.ext_scan_state().enabled);
+    }
+
+    fn periodic_event_mask(runner: &mut SoftRunner) {
+        pollster::block_on(async {
+            // Sync Established (14), Report (15), Sync Lost (16).
+            inject_cmd(0x2001, &[0, 0xe0, 0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+        });
+    }
+
+    #[test]
+    fn periodic_adv_commands_configure_and_enable() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        pollster::block_on(async {
+            // No set yet: every handle is unknown.
+            inject_cmd(0x203e, &[0, 0x50, 0, 0x50, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x203e, HCI_UNKNOWN_ADV_IDENTIFIER, &[]);
+            inject_cmd(0x2036, &ext_adv_params_bytes(0));
+            runner.serve_one().await;
+            expect_command_complete(0x2036, HCI_SUCCESS, &[0x7f]);
+            for (params, status) in [
+                ([1u8, 0x50, 0, 0x50, 0, 0, 0], HCI_UNKNOWN_ADV_IDENTIFIER),
+                ([0, 0x05, 0, 0x50, 0, 0, 0], HCI_INVALID_PARAMETERS),
+                ([0, 0x60, 0, 0x50, 0, 0, 0], HCI_INVALID_PARAMETERS),
+                ([0, 0x50, 0, 0x50, 0, 0x01, 0], HCI_INVALID_PARAMETERS), // bit0 RFU
+            ] {
+                inject_cmd(0x203e, &params);
+                runner.serve_one().await;
+                expect_command_complete(0x203e, status, &[]);
+            }
+            // Include TxPower is bit 6 (0x0040).
+            inject_cmd(0x203e, &[0, 0x50, 0, 0x50, 0, 0x40, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x203e, HCI_SUCCESS, &[]);
+            // 0x203f layout: handle(1), op(1), data_len(1), data.
+            inject_cmd(0x203f, &[1, 3, 1, 0xaa]);
+            runner.serve_one().await;
+            expect_command_complete(0x203f, HCI_UNKNOWN_ADV_IDENTIFIER, &[]);
+            inject_cmd(0x203f, &[0, 3, 2, 0xaa]);
+            runner.serve_one().await;
+            expect_command_complete(0x203f, HCI_INVALID_PARAMETERS, &[]);
+            // Periodic advertising needs the extended set on air.
+            inject_cmd(0x2040, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2040, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x2040, &[2, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2040, HCI_INVALID_PARAMETERS, &[]);
+            inject_cmd(0x2040, &[1, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x2040, HCI_UNKNOWN_ADV_IDENTIFIER, &[]);
+            inject_cmd(0x2039, &[1, 1, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2039, HCI_SUCCESS, &[]);
+            inject_cmd(0x203f, &[0, 3, 2, 0xaa, 0xbb]);
+            runner.serve_one().await;
+            expect_command_complete(0x203f, HCI_SUCCESS, &[]);
+            // Enable with IncludeADI (bit 1).
+            inject_cmd(0x2040, &[3, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2040, HCI_SUCCESS, &[]);
+        });
+        let periodic = runner.ll.periodic;
+        assert!(periodic.enabled);
+        assert!(periodic.include_adi);
+        assert_eq!(periodic.interval_slots, 0x50);
+        assert_eq!(periodic.properties, 0x0040);
+        assert_eq!(periodic.data_len, 2);
+        assert!(periodic.sync_info().is_some());
+        // A parameter change while enabled is refused.
+        pollster::block_on(async {
+            inject_cmd(0x203e, &[0, 0x60, 0, 0x60, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x203e, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x2040, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2040, HCI_SUCCESS, &[]);
+        });
+        assert!(!runner.ll.periodic.enabled);
+    }
+
+    #[test]
+    fn periodic_adv_data_operations_and_capacity() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        pollster::block_on(async {
+            inject_cmd(0x2036, &ext_adv_params_bytes(0));
+            runner.serve_one().await;
+            expect_command_complete(0x2036, HCI_SUCCESS, &[0x7f]);
+            inject_cmd(0x203e, &[0, 0x50, 0, 0x50, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x203e, HCI_SUCCESS, &[]);
+            // Complete then Intermediate assemble; over-capacity is rejected.
+            inject_cmd(0x203f, &[0, 3, 3, 1, 2, 3]);
+            runner.serve_one().await;
+            expect_command_complete(0x203f, HCI_SUCCESS, &[]);
+            inject_cmd(0x203f, &[0, 0, 2, 4, 5]);
+            runner.serve_one().await;
+            expect_command_complete(0x203f, HCI_SUCCESS, &[]);
+            let mut big = std::vec![0u8; 3 + 249];
+            big[0] = 0;
+            big[1] = 0x00; // Intermediate: 5 + 249 > 250
+            big[2] = 249;
+            inject_cmd(0x203f, &big);
+            runner.serve_one().await;
+            expect_command_complete(0x203f, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
+        });
+        assert_eq!(runner.ll.periodic.data_len, 5);
+        assert_eq!(&runner.ll.periodic.data[..5], &[1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn create_sync_validates_and_reports() {
+        use bt_hci::event::le::{
+            LePeriodicAdvertisingReport, LePeriodicAdvertisingSyncEstablished,
+            LePeriodicAdvertisingSyncLost,
+        };
+        use bt_hci::FromHciBytes as _;
+
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        periodic_event_mask(&mut runner);
+        let addr = [0xc1, 0xff, 0xee, 0, 0, 0x2a];
+        let mut params = [0u8; 14];
+        params[0] = 0x00;
+        params[1] = 5; // SID
+        params[2] = 1; // random
+        params[3..9].copy_from_slice(&addr);
+        params[9..11].copy_from_slice(&0u16.to_le_bytes()); // skip
+        params[11..13].copy_from_slice(&0x0064u16.to_le_bytes()); // 1 s
+        pollster::block_on(async {
+            for (bytes, status) in [
+                (
+                    [0x08, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x64, 0, 0],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    [0x04, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x64, 0, 0],
+                    HCI_UNSUPPORTED_FEATURE,
+                ),
+                (
+                    [
+                        0x00, 0x10, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x64, 0, 0,
+                    ],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    [
+                        0x00, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0xf4, 0x01, 0x64, 0, 0,
+                    ],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    [0x00, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x09, 0, 0],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    [
+                        0x00, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x01, 0x40, 0,
+                    ],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    [
+                        0x00, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x64, 0, 0x20,
+                    ],
+                    HCI_INVALID_PARAMETERS,
+                ),
+                (
+                    [0x00, 5, 1, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 0, 0, 0x64, 0, 1],
+                    HCI_UNSUPPORTED_FEATURE,
+                ),
+                (
+                    [0x01, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x64, 0, 0],
+                    HCI_UNKNOWN_ADV_IDENTIFIER,
+                ),
+            ] {
+                inject_cmd(0x2044, &bytes);
+                runner.serve_one().await;
+                expect_command_status(0x2044, status);
+            }
+            inject_cmd(0x2044, &params);
+            runner.serve_one().await;
+            expect_command_status(0x2044, HCI_SUCCESS);
+            inject_cmd(0x2044, &params);
+            runner.serve_one().await;
+            expect_command_status(0x2044, HCI_COMMAND_DISALLOWED);
+        });
+        let request = runner.pending_create_sync().unwrap();
+        assert_eq!(request.addr, addr);
+        assert_eq!(request.timeout_10ms, 0x64);
+        assert!(runner.sync_established(0, 0x0041, &request, 2, 80, 3, None));
+        assert!(runner.sync_state().is_some());
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[0], 0x3e);
+        assert_eq!(p[2], 0x0e);
+        let expected_handle =
+            bt_hci::param::SyncHandle::from_hci_bytes_complete(&[0x41, 0]).unwrap();
+        let est = LePeriodicAdvertisingSyncEstablished::from_hci_bytes_complete(&p[3..])
+            .expect("bt-hci decode 0x0e");
+        assert_eq!(est.sync_handle, expected_handle);
+        assert_eq!(est.adv_sid, 5);
+        assert_eq!(est.adv_addr.raw(), addr);
+        assert_eq!(est.adv_phy, bt_hci::param::PhyKind::Le2M);
+        assert_eq!(
+            est.periodic_adv_interval,
+            bt_hci::param::Duration::from_u16(80)
+        );
+
+        // Reports carry Data_Length + Data and decode through bt-hci.
+        assert!(runner.push_periodic_report(-4, -50, 0xff, 0, &[1, 2, 3]));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[2], 0x0f);
+        let rep = LePeriodicAdvertisingReport::from_hci_bytes_complete(&p[3..])
+            .expect("bt-hci decode 0x0f");
+        assert_eq!(rep.sync_handle, expected_handle);
+        assert_eq!(rep.tx_power, -4);
+        assert_eq!(rep.rssi, -50);
+        assert_eq!(rep.data, &[1, 2, 3]);
+
+        pollster::block_on(async {
+            inject_cmd(0x2059, &[0x41, 0, 0x02]);
+            runner.serve_one().await;
+            expect_command_complete(0x2059, HCI_UNSUPPORTED_FEATURE, &[]);
+            inject_cmd(0x2059, &[0x41, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2059, HCI_SUCCESS, &[]);
+        });
+        assert!(!runner.push_periodic_report(0, 0, 0xff, 0, &[1]));
+        assert!(runner.sync_lost(0x0041));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p, &[0x3e, 3, 0x10, 0x41, 0]);
+        let lost = LePeriodicAdvertisingSyncLost::from_hci_bytes_complete(&p[3..])
+            .expect("bt-hci decode 0x10");
+        assert_eq!(lost.sync_handle, expected_handle);
+        assert!(runner.sync_state().is_none());
+    }
+
+    #[test]
+    fn periodic_list_commands() {
+        use bt_hci::event::le::LePeriodicAdvertisingSyncEstablished;
+        use bt_hci::FromHciBytes as _;
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        periodic_event_mask(&mut runner);
+        let entry = [1u8, 0xc1, 0xff, 0xee, 0, 0, 0x2a, 7];
+        pollster::block_on(async {
+            inject_cmd(0x204a, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x204a, HCI_SUCCESS, &[PERIODIC_LIST_MAX as u8]);
+            inject_cmd(0x2047, &entry);
+            runner.serve_one().await;
+            expect_command_complete(0x2047, HCI_SUCCESS, &[]);
+            // Duplicates are invalid; a missing remove is unknown.
+            inject_cmd(0x2047, &entry);
+            runner.serve_one().await;
+            expect_command_complete(0x2047, HCI_INVALID_PARAMETERS, &[]);
+            let mut other = entry;
+            other[7] = 8;
+            inject_cmd(0x2048, &other);
+            runner.serve_one().await;
+            expect_command_complete(0x2048, HCI_UNKNOWN_ADV_IDENTIFIER, &[]);
+        });
+        assert_eq!(runner.periodic_advertiser_list().count(), 1);
+        assert!(runner.pending_create_sync().is_none());
+        // With a list entry, options bit0 is accepted and locks the list until cancelled.
+        let mut params = [0u8; 14];
+        params[0] = 0x01;
+        params[11..13].copy_from_slice(&0x0064u16.to_le_bytes());
+        pollster::block_on(async {
+            inject_cmd(0x2044, &params);
+            runner.serve_one().await;
+            expect_command_status(0x2044, HCI_SUCCESS);
+            inject_cmd(0x2049, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x2049, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x2045, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x2045, HCI_SUCCESS, &[]);
+            // Cancel also emits Sync Established with Operation Cancelled by Host (0x44).
+            runner.pump_once();
+            let cancel_ev = transport::try_receive_controller_packet().expect("cancel event");
+            assert_eq!(cancel_ev.payload()[2], 0x0e);
+            assert_eq!(cancel_ev.payload()[3], HCI_OPERATION_CANCELLED_BY_HOST);
+            // Failed events keep a valid PhyKind so bt-hci Host parsers accept them.
+            let cancel = LePeriodicAdvertisingSyncEstablished::from_hci_bytes_complete(
+                &cancel_ev.payload()[3..],
+            )
+            .expect("bt-hci decode cancelled 0x0e");
+            assert_eq!(u8::from(cancel.status), HCI_OPERATION_CANCELLED_BY_HOST);
+            assert_eq!(cancel.adv_phy, bt_hci::param::PhyKind::Le1M);
+            inject_cmd(0x2045, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x2045, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x2048, &entry);
+            runner.serve_one().await;
+            expect_command_complete(0x2048, HCI_SUCCESS, &[]);
+            inject_cmd(0x2049, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x2049, HCI_SUCCESS, &[]);
+        });
+        assert_eq!(runner.periodic_advertiser_list().count(), 0);
+    }
+
+    #[test]
+    fn sync_lifecycle_events_queue_in_order_under_backpressure() {
+        use bt_hci::FromHciBytes as _;
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let addr = [0xc1, 0xff, 0xee, 0, 0, 0x2a];
+        let mut params = [0u8; 14];
+        params[0] = 0x00;
+        params[1] = 5;
+        params[2] = 1;
+        params[3..9].copy_from_slice(&addr);
+        params[11..13].copy_from_slice(&0x0064u16.to_le_bytes());
+        let scan_params = [0u8, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00];
+        pollster::block_on(async {
+            // Extended report (13) + Sync Established (14) + Sync Lost (16).
+            inject_cmd(0x2001, &[0, 0xb0, 0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2001, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &scan_params);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+            inject_cmd(0x2044, &params);
+            runner.serve_one().await;
+            expect_command_status(0x2044, HCI_SUCCESS);
+        });
+        let request = runner.pending_create_sync().unwrap();
+
+        // Fill the bridge so lifecycle events must park in pending_sync_meta.
+        let data = [0x02, 0x01, 0x06];
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x1123, [1; 6], &data);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        let report = ext_report(&primary, &aux, &data);
+        let mut queued = 0;
+        while runner.push_ext_adv_report(&report) {
+            queued += 1;
+            assert!(queued < 32);
+        }
+
+        assert!(!runner.sync_established(0, 0x0041, &request, 2, 80, 3, None));
+        assert!(runner.sync_state().is_some());
+        assert!(!runner.sync_lost(0x0041));
+        assert!(runner.sync_state().is_none());
+        // Do not call serve_one while the bridge is full: has_output would wait
+        // forever. Drive pump_once + Host drains instead (same as scan timeout).
+        assert_eq!(
+            runner.create_sync(&params),
+            HCI_COMMAND_DISALLOWED,
+            "Create Sync must wait until pending lifecycle events drain"
+        );
+
+        let mut saw_established = false;
+        let mut saw_lost = false;
+        let mut lost_before_established = false;
+        for _ in 0..64 {
+            while let Some(packet) = transport::try_receive_controller_packet() {
+                let p = packet.payload();
+                if p.len() >= 3 && p[0] == 0x3e {
+                    if p[2] == 0x0e {
+                        saw_established = true;
+                        let _ = bt_hci::event::le::LePeriodicAdvertisingSyncEstablished::from_hci_bytes_complete(
+                            &p[3..],
+                        )
+                        .expect("bt-hci decode pending 0x0e");
+                    } else if p[2] == 0x10 {
+                        if !saw_established {
+                            lost_before_established = true;
+                        }
+                        saw_lost = true;
+                    }
+                }
+            }
+            runner.pump_once();
+            if saw_established && saw_lost {
+                break;
+            }
+        }
+        assert!(saw_established, "Sync Established never drained");
+        assert!(saw_lost, "Sync Lost never drained");
+        assert!(
+            !lost_before_established,
+            "Sync Lost must not overtake a pending Established"
+        );
+    }
+
     #[cfg(feature = "small-ram")]
     #[test]
     fn small_ram_reports_one_acl_credit() {
@@ -6361,5 +8410,145 @@ mod tests {
                 ],
             );
         });
+    }
+
+    #[test]
+    fn dtm_classic_rx_tx_end_and_bounds() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+
+        pollster::block_on(async {
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+
+            inject_cmd(0x201d, &[40]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_INVALID_PARAMETERS, &[]);
+
+            inject_cmd(0x201d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_SUCCESS, &[]);
+            assert!(runner.dtm_active());
+            assert_eq!(runner.dtm_config().unwrap().ble_channel, 37);
+            assert_eq!(runner.dtm_config().unwrap().phy, 1);
+
+            // Second start while active is refused.
+            inject_cmd(0x201e, &[0, 37, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_COMMAND_DISALLOWED, &[]);
+
+            runner.dtm_note_packet();
+            runner.dtm_note_packet();
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[2, 0]);
+            assert!(runner.dtm_active());
+            assert!(runner.dtm_stop_requested());
+            // Enable Adv stays refused until the RF owner acks the stop.
+            inject_cmd(0x200a, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_COMMAND_DISALLOWED, &[]);
+            runner.dtm_ack_stopped();
+            assert!(!runner.dtm_active());
+
+            // Classic Length_Of_Test_Data max is 0x25.
+            inject_cmd(0x201e, &[0, 0x26, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_INVALID_PARAMETERS, &[]);
+
+            inject_cmd(0x201e, &[0, 37, 8]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_INVALID_PARAMETERS, &[]);
+
+            inject_cmd(0x201e, &[12, 10, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_SUCCESS, &[]);
+            let cfg = runner.dtm_config().unwrap();
+            assert_eq!(cfg.mode, crate::ll::dtm::DtmMode::Tx);
+            assert_eq!(cfg.ble_channel, 38);
+            assert_eq!(cfg.length, 10);
+            assert_eq!(cfg.payload_type, 1);
+        });
+    }
+
+    #[test]
+    fn dtm_v2_phy_gate_and_busy_roles() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+
+        pollster::block_on(async {
+            // Coded PHY is unsupported (no silent 1M).
+            inject_cmd(0x2033, &[0, 3, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2033, HCI_UNSUPPORTED_FEATURE, &[]);
+
+            // Modulation_Index outside 0/1 is Invalid Parameters.
+            inject_cmd(0x2033, &[0, 1, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x2033, HCI_INVALID_PARAMETERS, &[]);
+
+            inject_cmd(0x2034, &[0, 20, 0, 4]);
+            runner.serve_one().await;
+            expect_command_complete(0x2034, HCI_UNSUPPORTED_FEATURE, &[]);
+
+            inject_cmd(0x2034, &[0, 20, 0, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x2034, HCI_SUCCESS, &[]);
+            assert_eq!(runner.dtm_config().unwrap().phy, 2);
+
+            // While DTM is live, legacy scan enable is refused.
+            inject_cmd(0x200b, &[0, 0x10, 0, 0x10, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_COMMAND_DISALLOWED, &[]);
+
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+            runner.dtm_ack_stopped();
+
+            // With scan enabled, DTM start is refused.
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x201d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_COMMAND_DISALLOWED, &[]);
+
+            // Clear scan, start DTM, then Reset must wait for RF ack.
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x201d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_SUCCESS, &[]);
+            inject_cmd(0x0c03, &[]);
+            assert!(runner.pump_once());
+            assert!(runner.dtm_stop_requested());
+            assert!(transport::try_receive_controller_packet().is_none());
+            runner.dtm_ack_stopped();
+            // Radio ack is not enough; the Reset request slot must retire too.
+            assert!(!runner.pump_once());
+            runner.bridge.reset_finished();
+            assert!(runner.pump_once());
+            expect_command_complete(0x0c03, HCI_SUCCESS, &[]);
+            assert!(!runner.dtm_active());
+        });
+    }
+}
+
+#[cfg(test)]
+mod size_probe {
+    /// Four bridges dominate the runner; keep a ring growth from silently
+    /// eating the CH585 SRAM budget.
+    #[test]
+    #[cfg(all(feature = "multi-link", not(feature = "small-ram")))]
+    fn connection_bridge_stays_within_the_per_link_budget() {
+        assert!(core::mem::size_of::<super::ConnectionBridge>() <= 8 * 1024);
     }
 }

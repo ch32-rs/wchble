@@ -25,7 +25,10 @@ ch32-hal / ch5xx-hal  # RCC BLE clock, HSE trim, IRQ install, time
 ```
 
 For chip-specific code, examples and roadmap scope, see [chip and family navigation](FAMILIES.md).
-Open work and acceptance gates are in [BACKLOG](BACKLOG.md).
+Open work and acceptance gates are in [BACKLOG](BACKLOG.md). The
+[BLE capability parity map](docs/ble-capability-parity.md) compares the WCH
+official EVT example surface with what this repository actually implements,
+with per-chip evidence grades.
 
 The connected CH57x bring-up board is **CH573** (recorded probe
 `1a86:8010:5CED8F06E1D2`); CH572 is a separate chip, not this board.

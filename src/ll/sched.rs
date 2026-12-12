@@ -13,7 +13,13 @@ use core::array::from_fn;
 
 use super::conn::{time_reached, ConnError};
 
-/// The X3 pilot supports at most two active links.
+/// Active links the scheduler can hold. Two by default; `multi-link` raises
+/// it to four for the official 1 peripheral + 3 central role mix.
+#[cfg(feature = "small-ram")]
+pub const MAX_LINKS: usize = 1;
+#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
+pub const MAX_LINKS: usize = 4;
+#[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]
 pub const MAX_LINKS: usize = 2;
 /// Time reserved before a Peripheral RX window or a Central first TX.
 pub const ARM_LEAD_US: u32 = 100;
@@ -444,7 +450,10 @@ pub struct LinkTable<L: ScheduledLink, const N: usize> {
 
 impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
     pub fn new(guard_us: u32) -> Self {
-        assert!(N >= 1 && N <= MAX_LINKS, "link table capacity is 1..=2");
+        assert!(
+            N >= 1 && N <= MAX_LINKS,
+            "link table capacity exceeds MAX_LINKS"
+        );
         assert!(
             guard_us <= i32::MAX as u32,
             "guard must stay inside the half range"

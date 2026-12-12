@@ -7,7 +7,10 @@ present does not by itself establish functional, on-air or acceptance status.
 The [README RF table](README.md#wchble) summarizes backend status;
 [BACKLOG](BACKLOG.md) holds open work and acceptance gates. Example READMEs
 state the scope and evidence of each example. Source and dated evidence decide
-any conflict; a merged PR alone does not close a gate.
+any conflict; a merged PR alone does not close a gate. The
+[BLE capability parity map](docs/ble-capability-parity.md) maps the WCH
+official EVT example surface to the implementation and states the evidence
+grade and gap for each row.
 
 | Chip / feature | Backend | Example and evidence entry | Roadmap |
 | --- | --- | --- | --- |

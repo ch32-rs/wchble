@@ -1345,6 +1345,173 @@ remain open and must not be read as verified:
   fresh-bond rounds.
 - [ ] **CC (two DUT centrals) and MultiCentPeri.** Outside the verified scope.
 
+## Multi-link 1P+3C — capability-parity Phase 1 (2026-12-11)
+
+`ble-capability-parity` adds a four-slot link table behind the `multi-link`
+Cargo feature (default stays two, `small-ram` stays one; `multi-link` and
+`small-ram` now fail to compile together). The controller command queue rises
+to eight slots under the feature, and `examples/ch585-trouble-gatt` gains
+`--features multi-link` with three outbound macOS fixtures plus one inbound
+macOS central. Host tests cover four-slot insertion, arbitration and a full
+link set; `cargo test --features ch585,controller,multi-link` passes 552.
+
+- [ ] **CH585 1P+3C board round — blocked on peer hardware.** The 2026-12-11
+  attempts reached 1 inbound + 1 outbound link and one complete GATT cycle
+  with `TX_LATE=0`; three `mac_peripheral` processes on one Mac share a single
+  controller address, so the second outbound connect lands on the first
+  advertiser. `tools/multi_link_run.py` now reports that as peer-limited. A
+  pass needs one advertiser controller per outbound link (e.g. Mac + Android
+  + a third device). Evidence: `local-docs/results/ch585-multi-link-20261211.md`.
+  Until then the capability is `code`/`host-tested`, not board-verified.
+- [ ] **ACL credits with four links.** The Host still sees the two-link global
+  report (`set_acl_credits_report(2)`); measure whether three concurrent client
+  cycles stall on credits and record the safe value. Do not silently raise it
+  to five per link.
+- [ ] **CP regression after the scan-window change.** The CP pump now honors
+  the Host's scan window/interval instead of a fixed 6 ms window. Re-run the
+  1P+1C CP acceptance (Mac + phone) before treating this as a shared-code
+  improvement; this round only ran `multi-link` images.
+- [ ] **Concurrent Create Connection.** The pump still has one pending initiator
+  and connects the three Centrals sequentially. Parallel creates are out of
+  scope for this phase.
+- [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
+  keep the default two/one slots unchanged.
+
+## Direct Test Mode — capability-parity Phase 4 (2026-12-12)
+
+`ble-capability-parity` adds SoftRunner HCI LE Direct Test Mode matching WCH
+EVT link params (AA `0x71764129`, CRC init `0x555555`, whitening OFF):
+`src/ll/dtm.rs` (channel map, PRBS9/15, PDU layout, PHY gate); SoftRunner
+handlers for classic `0x201d`/`0x201e`/`0x201f` and Enhanced V2
+`0x2033`/`0x2034` (PHY 1M/2M only; Coded → Unsupported Feature);
+`radio_busy_for_dtm()` covers connections/ext/periodic/sync, not only
+`roles_active()`. Board gate is SoftRunner + probe `STATS` (`examples/ch585-dtm`
++ `tools/dtm.py`); V208 peer is `examples/ch32v208-dtm` continuous TX fixture.
+Host tests: `cargo test --features ch585,controller` 589 passed.
+
+- [x] **CH585 SoftRunner DTM RX board round (1M and 2M).** DUT
+  `examples/ch585-dtm --features role-rx,phy-1m` / `…,phy-2m` on probe
+  `1a86:8010:F93D8F067E10` against V208 TX fixture on
+  `1a86:8010:7E238F0602BE`. Gate is peer CRC-OK / Test End count, not
+  TX_FINISH. Evidence: `local-docs/results/ch585-dtm-20261212.md`.
+  - First pass (pre stop-ack fix): 1M `227de152…` / V208 `9c383225…`
+    (`rx_ok=17518`); 2M `8ecdd539…` / V208 `be21245e…` (`rx_ok=25822`).
+  - Retest on tip `3e58a2c` (Test End keep-stop + bounds/Reset fixes):
+    1M (`/tmp/ch585-dtm-1m-r3`) CH585 `cc653f9041c638e6…`, V208
+    `9c383225d2576ceb…`; `rx_ok=17529`, `crc_err=64`, `end=17529`.
+    2M (`/tmp/ch585-dtm-2m-r2`) CH585 `53f0674e785dd960…`, V208
+    `be21245eb43f1767…`; `rx_ok=25831`, `crc_err=114`, `end=25831`.
+    Smoke restored both rounds; V208 default `7945e318…` restored after.
+- [ ] **UART / USB H4 HCI transport.** SoftRunner+probe is the Phase 4 gate;
+  EVT-style UART1 @ 115200 H4 is deferred.
+- [ ] **Vendor `0xFFxx` DTM extensions.** Power / XT32M / single-carrier / PA /
+  LNA are out of scope.
+- [ ] **Coded PHY DTM.** HCI rejects Coded; no board claim.
+- [ ] **CH585 as TX DUT / V208 SoftRunner HCI DUT.** This round verified CH585
+  SoftRunner RX vs V208 continuous-TX fixture only; reciprocal roles and a
+  V208 SoftRunner HCI path are not board-verified.
+- [ ] **CH573 1M DTM board gate.** Not this phase; P5 stays paused.
+
+## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
+
+`ble-capability-parity` adds periodic advertising state/builders and periodic
+sync: `src/ll/sync.rs` parses/encodes 18-byte `SyncInfo` and tracks periodic
+train timing over CSA #2 (`SyncReceiver`, including per-capture `resync`);
+`src/ll/adv.rs` adds `PeriodicAdvState` (`build_aux_sync_ind`, `sync_info`,
+`build_aux_adv_ind_with_sync`); `SoftRunner` implements 0x203e/0x203f/0x2040
+(periodic adv params/data/enable), 0x2044/0x2045/0x2046 (create/cancel/terminate
+sync, async Command Status on 0x2044, cancel emits 0x0e with 0x44),
+0x2047-0x204a (periodic advertiser list, locked during list-based create sync),
+0x2059 (receive enable), and 0x0e/0x0f/0x10 events (decoded with `bt-hci` in
+host tests). Host tests pass: `cargo test` 77; `--features ch585,controller`
+582; `--features ch32v208,controller` 582; `--features ch585,controller,multi-link`
+584.
+
+- [x] **CH585 periodic sync receive board round (1M and 2M).** Scanner image
+  `f231d5c5…` (`examples/ch585-ext-scan --features sync`) on probe
+  `1a86:8010:F93D8F067E10` against V208 periodic fixture
+  `examples/ch32v208-ble --features x2-periodic-beacon[-2m]` on probe
+  `1a86:8010:7E238F0602BE` (`050d31af…` 1M / `625296d7…` 2M). Both 30 s runs
+  established sync (`interval=128` / 160 ms, `sid=0`, `confirmed=1`, `state=2`)
+  and queued HCI 0x0f periodic reports; the firmware keeps only the last report
+  payload, and that last `Data` field matched the 128-byte X2a marker
+  byte-for-byte. Evidence: `local-docs/results/ch585-periodic-sync-20261212.md`.
+  No nRF Connect peer or sniffer cross-check was run. After the Codex review
+  fixes, a fresh board round used scanner `2eaa44e853a78fc8` against V208
+  `799e93e94b066b5a` (1M: 180 reports / 0 misses) and `b1638fb94c0ac335`
+  (2M: 177 / 3); HCI 0x0d `Periodic_Advertising_Interval` is now 128 on both.
+  A second Codex pass (`phase3-rereview.md`) still failed F3/F5/F7; after the
+  residual fixes, scanner `f52bd48400e39b46` retested 165/0 (1M) and 175/4 (2M)
+  with the same fixtures and interval 128.
+- [ ] **HCI-driven periodic advertiser on air.** `PeriodicAdvState` and HCI
+  0x203e-0x2040 are host-tested, and `PeriodicAdvState` built the on-air PDUs
+  in the V208 fixture, but there is no standalone HCI-driven CH585 periodic
+  advertiser example yet.
+- [ ] **Periodic train + connection coexistence.** `src/ll/sched.rs` still has
+  a single background slot; periodic advertising/sync coexisting with an active
+  connection is not implemented or board-verified and is not claimed.
+- [ ] **Periodic advertiser list on air and duplicate filtering.** List
+  commands 0x2047-0x204a are host-tested; `examples/ch585-ext-scan --features
+  sync` exercises explicit-address `0x2044` only, and periodic duplicate
+  filtering (`0x2044` bit 2 / `0x2059` bit 1) returns `Unsupported Feature`.
+- [ ] **Sync Lost / Create Sync deadline edges (Codex rereview2).** After
+  `catch_up`, `receive_periodic` can wait past the sync-lost deadline by up to
+  one interval before `expired` runs; a packet accepted after that wall-clock
+  deadline refreshes `last_rx` and can suppress Sync Lost. Create Sync only
+  caps the pre-RX wait, not the RX window or the post-RX Established path
+  (overrun is ms-scale on the 5 s timeout). Does not invalidate the 160 ms
+  fixture board round; fix in the scanner hot path when tightening timeout
+  honesty.
+- [ ] **Periodic RX window vs SCA / miss drift.** `receive_periodic` uses a
+  fixed lead/window; `SyncInfo.sca` is parsed but not applied. Needed for long
+  intervals or multi-miss drift; out of the current board-verified envelope.
+
+## Extended scanning — capability-parity Phase 2 (2026-12-12)
+
+`ble-capability-parity` adds extended scanning: `src/ll/scan.rs` parses the
+extended header (ExtHdrLen, AdvMode, AdvA/TargetA, ADI, AuxPtr, SyncInfo,
+TxPower, ACAD) and AUX data; `SoftRunner` implements 0x2041/0x2042 with
+duplicate filtering by address+SID (without cross-deduplicating anonymous
+advertisers), duration/period and `LE Scan Timeout`, and encodes
+`LE Extended Advertising Report` (subevent 0x0d, including `Periodic_Advertising_Interval`
+when `SyncInfo` is present). `examples/ch585-ext-scan` drives the controller
+through raw HCI and follows AuxPtr on 1M/2M. Extended and legacy scanning are
+mutually exclusive. Host tests pass: `cargo test` 77;
+`--features ch585,controller` 582; `--features ch32v208,controller` 582;
+`--features ch585,controller,multi-link` 584. The capability is `board-verified`
+on CH585 (2026-12-12) for the fixture's fixed 600 µs single-AUX case.
+
+- [x] **CH585 board round.** Post-re-review round (2026-12-12): scanner image
+  `64d59788…` on probe `1a86:8010:F93D8F067E10`; source was the CH32V208 beacon
+  fixture on probe `1a86:8010:7E238F0602BE` (images `cc81f78c…`/`6e001e1e…`).
+  Both runs compared the `Data` field of the actual HCI 0x0d event with the
+  128-byte X2a marker, byte for byte, with no arm or drop errors: 1M 38/38 AUX
+  followed, 2M 35/35. Evidence: `local-docs/results/ch585-ext-scan-20261212.md`
+  (all rounds kept). No nRF sniffer was attached for a cross-check; the
+  CH32V208 image was a signal source, not a role claim.
+- [x] **PR #57 review & re-review fixes.** AuxPtr windows are scheduled from
+  the offset with 500 ppm drift and hardware window sized to `lead + margin`,
+  the first `AUX_ADV_IND` requires matching ADI on both primary and AUX while
+  chain hops enforce matching ADI when present, abandoned/truncated chains
+  report status 2, `run.py` compares the HCI event payload, `Scanning_PHYs`
+  accepts only bit 0, anonymous advertisers are not cross-deduplicated, scan
+  expiry stops scanning immediately while preserving/retrying `LE Scan Timeout`
+  across `pump_once` and subsequent 0x2042 commands, and elapsed time is u64 so
+  long Periods do not drift.
+- [x] **2M AUX on air.** The 2M run reported `secondary_phy=2` and the same
+  byte-exact event marker.
+- [ ] **AUX chain follow is code-only.** The example concatenates up to three
+  `AUX_CHAIN_IND` packets, but the X2a advertiser emits a single AUX packet,
+  so chain assembly has no on-air source. Either add a chained X2a mode or
+  accept that this path stays host-tested.
+- [ ] **No active extended scan.** `AUX_SCAN_REQ` / scannable extended sets are
+  not implemented; `Scan_Type` is passive only. Needed before scanning
+  scannable extended sets, not needed for X2a.
+- [ ] **Other chips are code-only.** CH32V208/CH592/CH573 share the controller
+  code but have no extended-scan example or board run; do not infer capability
+  from the shared path. The V208 `x2-ext-adv-beacon` image only transmits a
+  fixture, it does not scan.
+
 ## X2a extended advertising open items (2026-11-20)
 
 The advertiser subset is closed in `local-docs/results/x2a-ext-adv-20261120.md`.
