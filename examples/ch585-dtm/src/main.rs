@@ -343,6 +343,9 @@ fn main() -> ! {
     if !stop(&mut radio, &clock) {
         park();
     }
+    // Test End keeps SoftRunner busy until the RF owner acks the stop.
+    soft.dtm_ack_stopped();
+    soft.pump_once();
     // Restore whitening default for any later smoke reuse of this image.
     radio.set_whiten_disabled(false);
 

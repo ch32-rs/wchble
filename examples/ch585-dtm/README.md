@@ -20,8 +20,12 @@ Build the peer with the opposite role first, then the DUT:
 cargo build --release --no-default-features --features role-tx,phy-1m
 # flash peer, then:
 cargo build --release --no-default-features --features role-rx,phy-1m
-python3 tools/dtm.py --elf target/riscv32imc-unknown-none-elf/release/ch585-dtm
+python3 tools/dtm.py --out /tmp/ch585-dtm-run \
+  --elf target/riscv32imc-unknown-none-elf/release/ch585-dtm
 ```
+
+`--out` is required and must be a new directory (the script refuses to reuse one).
+
 
 ## Non-claims
 

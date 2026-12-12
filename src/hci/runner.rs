@@ -982,6 +982,9 @@ impl SoftRunner {
     }
 
     /// Test End or Reset asked the RF owner to leave the air.
+    ///
+    /// After either, `test_mode` stays until [`Self::dtm_ack_stopped`] so other
+    /// radio enables stay refused while the RF owner finishes the last packet.
     pub fn dtm_stop_requested(&self) -> bool {
         self.test_mode.map(|t| t.stop_requested).unwrap_or(false)
     }
@@ -995,22 +998,26 @@ impl SoftRunner {
         }
     }
 
-    /// RF owner finished shutting the radio after Reset while DTM was active.
+    /// RF owner finished shutting the radio after Test End or Reset.
     pub fn dtm_ack_stopped(&mut self) {
         self.test_mode = None;
         self.reset_radio_stopped();
     }
 
-    /// Any radio role that conflicts with starting DTM.
-    fn radio_busy_for_dtm(&self) -> bool {
-        self.any_connected()
-            || self.roles_active()
+    /// Legacy/ext/periodic/sync/DTM roles that need an RF-owner Reset ack.
+    fn radio_needs_reset_ack(&self) -> bool {
+        self.roles_active()
+            || self.test_mode.is_some()
             || self.ll.ext_adv.enabled
             || self.ext_scan.enabled
             || self.ll.periodic.enabled
             || self.create_sync.is_some()
             || self.sync.is_some()
-            || self.test_mode.is_some()
+    }
+
+    /// Any radio role that conflicts with starting DTM.
+    fn radio_busy_for_dtm(&self) -> bool {
+        self.any_connected() || self.radio_needs_reset_ack()
     }
 
     fn le_receiver_test(&mut self, rf_channel: u8, phy: u8) -> Result<&'static [u8], u8> {
@@ -1074,9 +1081,11 @@ impl SoftRunner {
 
     fn le_test_end(&mut self) -> [u8; 2] {
         let count = self.test_mode.map(|t| t.count).unwrap_or(0);
-        // Drop the mode immediately so the RF owner stops on the next poll.
-        // Reset still uses stop_requested when it must wait for a radio ack.
-        self.test_mode = None;
+        // Keep the mode with stop_requested until the RF owner acks, so Enable
+        // Adv/Scan stays Command Disallowed through the last on-air packet.
+        if let Some(dtm) = self.test_mode.as_mut() {
+            dtm.stop_requested = true;
+        }
         count.to_le_bytes()
     }
 
@@ -2245,10 +2254,10 @@ impl SoftRunner {
                             bridge.reset_finished();
                         }
                     });
-                } else if self.roles_active() || self.test_mode.is_some() {
-                    // Advertising/scanning/DTM have no link to ack the stop, so
-                    // the RF owner must confirm it before Reset completes. Slot 0
-                    // keeps the request visible; the other slots retire now.
+                } else if self.radio_needs_reset_ack() {
+                    // Adv/scan/ext/periodic/sync/DTM have no link to ack the stop,
+                    // so the RF owner must confirm it before Reset completes.
+                    // Slot 0 keeps the request visible; other slots retire now.
                     if let Some(dtm) = self.test_mode.as_mut() {
                         dtm.stop_requested = true;
                     }
@@ -2683,7 +2692,12 @@ impl SoftRunner {
             0x201d if params.len() == 1 => self.le_receiver_test(params[0], 1),
             0x201d => Err(HCI_INVALID_PARAMETERS),
             0x201e if params.len() == 3 => {
-                self.le_transmitter_test(params[0], params[1], params[2], 1)
+                // Classic Transmitter Test caps Length_Of_Test_Data at 0x25.
+                if params[1] > 0x25 {
+                    Err(HCI_INVALID_PARAMETERS)
+                } else {
+                    self.le_transmitter_test(params[0], params[1], params[2], 1)
+                }
             }
             0x201e => Err(HCI_INVALID_PARAMETERS),
             0x201f if params.is_empty() => {
@@ -2698,8 +2712,12 @@ impl SoftRunner {
             }
             0x201f => Err(HCI_INVALID_PARAMETERS),
             0x2033 if params.len() == 3 => {
-                // Modulation_Index is accepted and ignored (EVT does the same).
-                self.le_receiver_test(params[0], params[1])
+                // Modulation_Index is accepted only as 0x00/0x01, then ignored.
+                if params[2] > 1 {
+                    Err(HCI_INVALID_PARAMETERS)
+                } else {
+                    self.le_receiver_test(params[0], params[1])
+                }
             }
             0x2033 => Err(HCI_INVALID_PARAMETERS),
             0x2034 if params.len() == 4 => {
@@ -8426,7 +8444,19 @@ mod tests {
             inject_cmd(0x201f, &[]);
             runner.serve_one().await;
             expect_command_complete(0x201f, HCI_SUCCESS, &[2, 0]);
+            assert!(runner.dtm_active());
+            assert!(runner.dtm_stop_requested());
+            // Enable Adv stays refused until the RF owner acks the stop.
+            inject_cmd(0x200a, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_COMMAND_DISALLOWED, &[]);
+            runner.dtm_ack_stopped();
             assert!(!runner.dtm_active());
+
+            // Classic Length_Of_Test_Data max is 0x25.
+            inject_cmd(0x201e, &[0, 0x26, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_INVALID_PARAMETERS, &[]);
 
             inject_cmd(0x201e, &[0, 37, 8]);
             runner.serve_one().await;
@@ -8455,6 +8485,11 @@ mod tests {
             runner.serve_one().await;
             expect_command_complete(0x2033, HCI_UNSUPPORTED_FEATURE, &[]);
 
+            // Modulation_Index outside 0/1 is Invalid Parameters.
+            inject_cmd(0x2033, &[0, 1, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x2033, HCI_INVALID_PARAMETERS, &[]);
+
             inject_cmd(0x2034, &[0, 20, 0, 4]);
             runner.serve_one().await;
             expect_command_complete(0x2034, HCI_UNSUPPORTED_FEATURE, &[]);
@@ -8475,6 +8510,7 @@ mod tests {
             inject_cmd(0x201f, &[]);
             runner.serve_one().await;
             expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+            runner.dtm_ack_stopped();
 
             // With scan enabled, DTM start is refused.
             inject_cmd(0x200c, &[1, 0]);
@@ -8483,6 +8519,25 @@ mod tests {
             inject_cmd(0x201d, &[0]);
             runner.serve_one().await;
             expect_command_complete(0x201d, HCI_COMMAND_DISALLOWED, &[]);
+
+            // Clear scan, start DTM, then Reset must wait for RF ack.
+            inject_cmd(0x200c, &[0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x201d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_SUCCESS, &[]);
+            inject_cmd(0x0c03, &[]);
+            assert!(runner.pump_once());
+            assert!(runner.dtm_stop_requested());
+            assert!(transport::try_receive_controller_packet().is_none());
+            runner.dtm_ack_stopped();
+            // Radio ack is not enough; the Reset request slot must retire too.
+            assert!(!runner.pump_once());
+            runner.bridge.reset_finished();
+            assert!(runner.pump_once());
+            expect_command_complete(0x0c03, HCI_SUCCESS, &[]);
+            assert!(!runner.dtm_active());
         });
     }
 }
