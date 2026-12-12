@@ -10,6 +10,7 @@ use bt_hci::transport::PacketKind;
 use crate::crypto::Aes128;
 use crate::ll::adv::DataOp;
 use crate::ll::dle::{LL_LEGACY_PAYLOAD, LL_LEGACY_TIME_US, LL_MAX_PLAINTEXT, LL_MAX_TIME_US};
+use crate::ll::dtm::{self, DtmConfig, DtmMode};
 use crate::ll::privacy::{
     is_resolvable, Poll, Privacy, PrivacyStats, ResolvingEntry, MAX_FILTER_ACCEPT_LIST,
     MAX_RESOLVING_LIST,
@@ -140,6 +141,17 @@ pub struct SyncHandleState {
     /// Periodic interval in 1.25 ms units.
     pub interval_slots: u16,
     pub clock_accuracy: u8,
+}
+
+/// SoftRunner-owned Direct Test Mode session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DtmActive {
+    pub config: DtmConfig,
+    /// Packets counted for `LE Test End` (TX finishes or RX CRC-OK).
+    pub count: u16,
+    /// RF owner must stop continuous TX/RX after Test End or Reset.
+    pub stop_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -281,6 +293,8 @@ pub struct SoftRunner {
     create_sync: Option<CreateSyncRequest>,
     /// Established periodic train, if any.
     sync: Option<SyncHandleState>,
+    /// Active LE Direct Test Mode, if any. Exclusive of other radio roles.
+    test_mode: Option<DtmActive>,
     /// Report delivery for the established train (0x2059), default enabled.
     sync_receive_enabled: bool,
     /// Sync Established (0x0e) / Sync Lost (0x10) waiting for queue space.
@@ -381,6 +395,7 @@ impl SoftRunner {
                 .write([PeriodicListEntry::default(); PERIODIC_LIST_MAX]);
             core::ptr::addr_of_mut!((*dst).create_sync).write(None);
             core::ptr::addr_of_mut!((*dst).sync).write(None);
+            core::ptr::addr_of_mut!((*dst).test_mode).write(None);
             core::ptr::addr_of_mut!((*dst).sync_receive_enabled).write(true);
             core::ptr::addr_of_mut!((*dst).pending_sync_meta).write([None; 2]);
             core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
@@ -954,6 +969,115 @@ impl SoftRunner {
     /// Advertising, scanning or initiating.
     fn roles_active(&self) -> bool {
         self.ll.adv.enabled || self.scan.enabled || self.pending_connect.is_some()
+    }
+
+    /// True while Direct Test Mode owns the radio (including a pending stop).
+    pub fn dtm_active(&self) -> bool {
+        self.test_mode.is_some()
+    }
+
+    /// Snapshot for the RF owner. `None` once Test End / Reset cleared the mode.
+    pub fn dtm_config(&self) -> Option<DtmConfig> {
+        self.test_mode.map(|t| t.config)
+    }
+
+    /// Test End or Reset asked the RF owner to leave the air.
+    pub fn dtm_stop_requested(&self) -> bool {
+        self.test_mode.map(|t| t.stop_requested).unwrap_or(false)
+    }
+
+    /// Increment the Test End counter after a CRC-OK RX or a finished TX.
+    pub fn dtm_note_packet(&mut self) {
+        if let Some(dtm) = self.test_mode.as_mut() {
+            if !dtm.stop_requested {
+                dtm.count = dtm.count.saturating_add(1);
+            }
+        }
+    }
+
+    /// RF owner finished shutting the radio after Reset while DTM was active.
+    pub fn dtm_ack_stopped(&mut self) {
+        self.test_mode = None;
+        self.reset_radio_stopped();
+    }
+
+    /// Any radio role that conflicts with starting DTM.
+    fn radio_busy_for_dtm(&self) -> bool {
+        self.any_connected()
+            || self.roles_active()
+            || self.ll.ext_adv.enabled
+            || self.ext_scan.enabled
+            || self.ll.periodic.enabled
+            || self.create_sync.is_some()
+            || self.sync.is_some()
+            || self.test_mode.is_some()
+    }
+
+    fn le_receiver_test(&mut self, rf_channel: u8, phy: u8) -> Result<&'static [u8], u8> {
+        if !dtm::phy_supported(phy) {
+            return Err(HCI_UNSUPPORTED_FEATURE);
+        }
+        let Some(ble_channel) = dtm::rf_channel_to_ble(rf_channel) else {
+            return Err(HCI_INVALID_PARAMETERS);
+        };
+        if self.radio_busy_for_dtm() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        self.test_mode = Some(DtmActive {
+            config: DtmConfig {
+                mode: DtmMode::Rx,
+                rf_channel,
+                ble_channel,
+                length: 0,
+                payload_type: 0,
+                phy,
+            },
+            count: 0,
+            stop_requested: false,
+        });
+        Ok(&[])
+    }
+
+    fn le_transmitter_test(
+        &mut self,
+        rf_channel: u8,
+        length: u8,
+        payload_type: u8,
+        phy: u8,
+    ) -> Result<&'static [u8], u8> {
+        if !dtm::phy_supported(phy) {
+            return Err(HCI_UNSUPPORTED_FEATURE);
+        }
+        if payload_type > 7 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let Some(ble_channel) = dtm::rf_channel_to_ble(rf_channel) else {
+            return Err(HCI_INVALID_PARAMETERS);
+        };
+        if self.radio_busy_for_dtm() {
+            return Err(HCI_COMMAND_DISALLOWED);
+        }
+        self.test_mode = Some(DtmActive {
+            config: DtmConfig {
+                mode: DtmMode::Tx,
+                rf_channel,
+                ble_channel,
+                length,
+                payload_type,
+                phy,
+            },
+            count: 0,
+            stop_requested: false,
+        });
+        Ok(&[])
+    }
+
+    fn le_test_end(&mut self) -> [u8; 2] {
+        let count = self.test_mode.map(|t| t.count).unwrap_or(0);
+        // Drop the mode immediately so the RF owner stops on the next poll.
+        // Reset still uses stop_requested when it must wait for a radio ack.
+        self.test_mode = None;
+        count.to_le_bytes()
     }
 
     /// RL edits are only blocked while resolution is enabled (HCI §7.8.38–40).
@@ -1968,6 +2092,7 @@ impl SoftRunner {
         self.periodic_list = [PeriodicListEntry::default(); PERIODIC_LIST_MAX];
         self.create_sync = None;
         self.sync = None;
+        self.test_mode = None;
         self.sync_receive_enabled = true;
         self.pending_sync_meta = [None; 2];
         self.privacy = Privacy::new();
@@ -2120,10 +2245,13 @@ impl SoftRunner {
                             bridge.reset_finished();
                         }
                     });
-                } else if self.roles_active() {
-                    // Advertising/scanning has no link to ack the stop, so the
-                    // RF owner must confirm it before Reset completes. Slot 0
+                } else if self.roles_active() || self.test_mode.is_some() {
+                    // Advertising/scanning/DTM have no link to ack the stop, so
+                    // the RF owner must confirm it before Reset completes. Slot 0
                     // keeps the request visible; the other slots retire now.
+                    if let Some(dtm) = self.test_mode.as_mut() {
+                        dtm.stop_requested = true;
+                    }
                     self.reset_pending = true;
                     self.reset_radio_ack = false;
                     self.bridge.request_reset();
@@ -2362,7 +2490,7 @@ impl SoftRunner {
             0x200a if params.len() == 1 && params[0] <= 1 => {
                 let enable = params[0] != 0;
                 // Legacy and extended advertising are mutually exclusive.
-                if enable && self.ll.ext_adv.enabled {
+                if enable && (self.ll.ext_adv.enabled || self.dtm_active()) {
                     Err(HCI_COMMAND_DISALLOWED)
                 } else if enable && !self.adv_address_available() {
                     Err(HCI_INVALID_PARAMETERS)
@@ -2394,7 +2522,8 @@ impl SoftRunner {
                 if enable
                     && (self.all_links_connected()
                         || self.pending_connect.is_some()
-                        || self.ext_scan.enabled)
+                        || self.ext_scan.enabled
+                        || self.dtm_active())
                 {
                     Err(HCI_COMMAND_DISALLOWED)
                 } else if enable && self.scan.own_addr_type == 1 && self.random_addr.is_none() {
@@ -2550,6 +2679,33 @@ impl SoftRunner {
             // LE Set Periodic Advertising Receive Enable.
             0x2059 if params.len() == 3 => self.set_sync_receive_enable(params),
             0x2059 => Err(HCI_INVALID_PARAMETERS),
+            // LE Receiver Test / Transmitter Test / Test End (classic + V2).
+            0x201d if params.len() == 1 => self.le_receiver_test(params[0], 1),
+            0x201d => Err(HCI_INVALID_PARAMETERS),
+            0x201e if params.len() == 3 => {
+                self.le_transmitter_test(params[0], params[1], params[2], 1)
+            }
+            0x201e => Err(HCI_INVALID_PARAMETERS),
+            0x201f if params.is_empty() => {
+                let count = self.le_test_end();
+                self.log_command(opcode, HCI_SUCCESS);
+                self.pending_reply = Some(transport::command_complete_packet(
+                    opcode,
+                    HCI_SUCCESS,
+                    &count,
+                ));
+                return;
+            }
+            0x201f => Err(HCI_INVALID_PARAMETERS),
+            0x2033 if params.len() == 3 => {
+                // Modulation_Index is accepted and ignored (EVT does the same).
+                self.le_receiver_test(params[0], params[1])
+            }
+            0x2033 => Err(HCI_INVALID_PARAMETERS),
+            0x2034 if params.len() == 4 => {
+                self.le_transmitter_test(params[0], params[1], params[2], params[3])
+            }
+            0x2034 => Err(HCI_INVALID_PARAMETERS),
             _ => Err(HCI_UNKNOWN_COMMAND),
         };
 
@@ -2698,7 +2854,7 @@ impl SoftRunner {
         if period != 0 && u32::from(period) * 1_280 < u32::from(duration) * 10 {
             return Err(HCI_INVALID_PARAMETERS);
         }
-        if self.scan.enabled {
+        if self.scan.enabled || self.dtm_active() {
             return Err(HCI_COMMAND_DISALLOWED);
         }
         if self.all_links_connected() || self.pending_connect.is_some() {
@@ -2731,7 +2887,7 @@ impl SoftRunner {
         }
         // Only a full link set or an initiator already in flight refuses a
         // new connection; one live link must not block the other role.
-        if self.all_links_connected() || self.pending_connect.is_some() {
+        if self.all_links_connected() || self.pending_connect.is_some() || self.dtm_active() {
             return HCI_COMMAND_DISALLOWED;
         }
         let le16 = |index: usize| u16::from_le_bytes([params[index], params[index + 1]]);
@@ -3033,7 +3189,7 @@ impl SoftRunner {
             return HCI_UNKNOWN_ADV_IDENTIFIER;
         }
         // Legacy and extended advertising are mutually exclusive.
-        if self.ll.adv.enabled {
+        if self.ll.adv.enabled || self.dtm_active() {
             return HCI_COMMAND_DISALLOWED;
         }
         // A random own type needs a seeded address before going on air.
@@ -3148,7 +3304,7 @@ impl SoftRunner {
             self.ll.periodic.enabled = false;
             return Ok(&[]);
         }
-        if !self.ll.ext_adv.enabled {
+        if !self.ll.ext_adv.enabled || self.dtm_active() {
             // Periodic advertising rides on an enabled extended set.
             return Err(HCI_COMMAND_DISALLOWED);
         }
@@ -3202,7 +3358,7 @@ impl SoftRunner {
             // No CTE transmitter or receiver on these targets.
             return HCI_UNSUPPORTED_FEATURE;
         }
-        if self.sync.is_some() || self.create_sync.is_some() {
+        if self.sync.is_some() || self.create_sync.is_some() || self.dtm_active() {
             return HCI_COMMAND_DISALLOWED;
         }
         // A still-pending Established/Lost must reach the Host before a new
@@ -8235,6 +8391,98 @@ mod tests {
                     1,
                 ],
             );
+        });
+    }
+
+    #[test]
+    fn dtm_classic_rx_tx_end_and_bounds() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+
+        pollster::block_on(async {
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+
+            inject_cmd(0x201d, &[40]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_INVALID_PARAMETERS, &[]);
+
+            inject_cmd(0x201d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_SUCCESS, &[]);
+            assert!(runner.dtm_active());
+            assert_eq!(runner.dtm_config().unwrap().ble_channel, 37);
+            assert_eq!(runner.dtm_config().unwrap().phy, 1);
+
+            // Second start while active is refused.
+            inject_cmd(0x201e, &[0, 37, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_COMMAND_DISALLOWED, &[]);
+
+            runner.dtm_note_packet();
+            runner.dtm_note_packet();
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[2, 0]);
+            assert!(!runner.dtm_active());
+
+            inject_cmd(0x201e, &[0, 37, 8]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_INVALID_PARAMETERS, &[]);
+
+            inject_cmd(0x201e, &[12, 10, 1]);
+            runner.serve_one().await;
+            expect_command_complete(0x201e, HCI_SUCCESS, &[]);
+            let cfg = runner.dtm_config().unwrap();
+            assert_eq!(cfg.mode, crate::ll::dtm::DtmMode::Tx);
+            assert_eq!(cfg.ble_channel, 38);
+            assert_eq!(cfg.length, 10);
+            assert_eq!(cfg.payload_type, 1);
+        });
+    }
+
+    #[test]
+    fn dtm_v2_phy_gate_and_busy_roles() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+
+        pollster::block_on(async {
+            // Coded PHY is unsupported (no silent 1M).
+            inject_cmd(0x2033, &[0, 3, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2033, HCI_UNSUPPORTED_FEATURE, &[]);
+
+            inject_cmd(0x2034, &[0, 20, 0, 4]);
+            runner.serve_one().await;
+            expect_command_complete(0x2034, HCI_UNSUPPORTED_FEATURE, &[]);
+
+            inject_cmd(0x2034, &[0, 20, 0, 2]);
+            runner.serve_one().await;
+            expect_command_complete(0x2034, HCI_SUCCESS, &[]);
+            assert_eq!(runner.dtm_config().unwrap().phy, 2);
+
+            // While DTM is live, legacy scan enable is refused.
+            inject_cmd(0x200b, &[0, 0x10, 0, 0x10, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200b, HCI_SUCCESS, &[]);
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_COMMAND_DISALLOWED, &[]);
+
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+
+            // With scan enabled, DTM start is refused.
+            inject_cmd(0x200c, &[1, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+            inject_cmd(0x201d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x201d, HCI_COMMAND_DISALLOWED, &[]);
         });
     }
 }

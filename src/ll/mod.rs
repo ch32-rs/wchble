@@ -6,6 +6,7 @@ pub mod central;
 pub mod conn;
 pub mod ctrl;
 pub mod dle;
+pub mod dtm;
 pub mod enc;
 pub mod link;
 #[cfg(feature = "controller")]

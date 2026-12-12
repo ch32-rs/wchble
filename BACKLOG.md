@@ -1377,6 +1377,39 @@ link set; `cargo test --features ch585,controller,multi-link` passes 552.
 - [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
   keep the default two/one slots unchanged.
 
+## Direct Test Mode — capability-parity Phase 4 (2026-12-12)
+
+`ble-capability-parity` adds SoftRunner HCI LE Direct Test Mode matching WCH
+EVT link params (AA `0x71764129`, CRC init `0x555555`, whitening OFF):
+`src/ll/dtm.rs` (channel map, PRBS9/15, PDU layout, PHY gate); SoftRunner
+handlers for classic `0x201d`/`0x201e`/`0x201f` and Enhanced V2
+`0x2033`/`0x2034` (PHY 1M/2M only; Coded → Unsupported Feature);
+`radio_busy_for_dtm()` covers connections/ext/periodic/sync, not only
+`roles_active()`. Board gate is SoftRunner + probe `STATS` (`examples/ch585-dtm`
++ `tools/dtm.py`); V208 peer is `examples/ch32v208-dtm` continuous TX fixture.
+Host tests: `cargo test --features ch585,controller` 589 passed.
+
+- [x] **CH585 SoftRunner DTM RX board round (1M and 2M).** DUT
+  `examples/ch585-dtm --features role-rx,phy-1m` / `…,phy-2m` on probe
+  `1a86:8010:F93D8F067E10` against V208 TX fixture on
+  `1a86:8010:7E238F0602BE`. Gate is peer CRC-OK / Test End count, not
+  TX_FINISH. Evidence: `local-docs/results/ch585-dtm-20261212.md`.
+  - 1M (`/tmp/ch585-dtm-1m-r2`): CH585 `227de152d8150411…`, V208 TX
+    `9c383225d2576ceb…`; `rx_ok=17518`, `crc_err=66`, `end=17518`, phy=1,
+    rf=19; smoke restored on pass.
+  - 2M (`/tmp/ch585-dtm-2m-r1`): CH585 `8ecdd5391010cd77…`, V208 TX
+    `be21245eb43f1767…`; `rx_ok=25822`, `crc_err=134`, `end=25822`, phy=2,
+    rf=19; smoke restored on pass.
+- [ ] **UART / USB H4 HCI transport.** SoftRunner+probe is the Phase 4 gate;
+  EVT-style UART1 @ 115200 H4 is deferred.
+- [ ] **Vendor `0xFFxx` DTM extensions.** Power / XT32M / single-carrier / PA /
+  LNA are out of scope.
+- [ ] **Coded PHY DTM.** HCI rejects Coded; no board claim.
+- [ ] **CH585 as TX DUT / V208 SoftRunner HCI DUT.** This round verified CH585
+  SoftRunner RX vs V208 continuous-TX fixture only; reciprocal roles and a
+  V208 SoftRunner HCI path are not board-verified.
+- [ ] **CH573 1M DTM board gate.** Not this phase; P5 stays paused.
+
 ## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
 
 `ble-capability-parity` adds periodic advertising state/builders and periodic
@@ -1419,6 +1452,17 @@ host tests). Host tests pass: `cargo test` 77; `--features ch585,controller`
   commands 0x2047-0x204a are host-tested; `examples/ch585-ext-scan --features
   sync` exercises explicit-address `0x2044` only, and periodic duplicate
   filtering (`0x2044` bit 2 / `0x2059` bit 1) returns `Unsupported Feature`.
+- [ ] **Sync Lost / Create Sync deadline edges (Codex rereview2).** After
+  `catch_up`, `receive_periodic` can wait past the sync-lost deadline by up to
+  one interval before `expired` runs; a packet accepted after that wall-clock
+  deadline refreshes `last_rx` and can suppress Sync Lost. Create Sync only
+  caps the pre-RX wait, not the RX window or the post-RX Established path
+  (overrun is ms-scale on the 5 s timeout). Does not invalidate the 160 ms
+  fixture board round; fix in the scanner hot path when tightening timeout
+  honesty.
+- [ ] **Periodic RX window vs SCA / miss drift.** `receive_periodic` uses a
+  fixed lead/window; `SyncInfo.sca` is parsed but not applied. Needed for long
+  intervals or multi-miss drift; out of the current board-verified envelope.
 
 ## Extended scanning — capability-parity Phase 2 (2026-12-12)
 
