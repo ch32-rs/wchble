@@ -1394,12 +1394,14 @@ Host tests: `cargo test --features ch585,controller` 589 passed.
   `1a86:8010:F93D8F067E10` against V208 TX fixture on
   `1a86:8010:7E238F0602BE`. Gate is peer CRC-OK / Test End count, not
   TX_FINISH. Evidence: `local-docs/results/ch585-dtm-20261212.md`.
-  - 1M (`/tmp/ch585-dtm-1m-r2`): CH585 `227de152d8150411…`, V208 TX
-    `9c383225d2576ceb…`; `rx_ok=17518`, `crc_err=66`, `end=17518`, phy=1,
-    rf=19; smoke restored on pass.
-  - 2M (`/tmp/ch585-dtm-2m-r1`): CH585 `8ecdd5391010cd77…`, V208 TX
-    `be21245eb43f1767…`; `rx_ok=25822`, `crc_err=134`, `end=25822`, phy=2,
-    rf=19; smoke restored on pass.
+  - First pass (pre stop-ack fix): 1M `227de152…` / V208 `9c383225…`
+    (`rx_ok=17518`); 2M `8ecdd539…` / V208 `be21245e…` (`rx_ok=25822`).
+  - Retest on tip `3e58a2c` (Test End keep-stop + bounds/Reset fixes):
+    1M (`/tmp/ch585-dtm-1m-r3`) CH585 `cc653f9041c638e6…`, V208
+    `9c383225d2576ceb…`; `rx_ok=17529`, `crc_err=64`, `end=17529`.
+    2M (`/tmp/ch585-dtm-2m-r2`) CH585 `53f0674e785dd960…`, V208
+    `be21245eb43f1767…`; `rx_ok=25831`, `crc_err=114`, `end=25831`.
+    Smoke restored both rounds; V208 default `7945e318…` restored after.
 - [ ] **UART / USB H4 HCI transport.** SoftRunner+probe is the Phase 4 gate;
   EVT-style UART1 @ 115200 H4 is deferred.
 - [ ] **Vendor `0xFFxx` DTM extensions.** Power / XT32M / single-carrier / PA /
