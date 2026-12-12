@@ -1,6 +1,6 @@
 # wchble BLE bring-up backlog
 
-Updated 2026-12-02. These are open defects, evidence gaps and acceptance work,
+Updated 2026-12-06. These are open defects, evidence gaps and acceptance work,
 not features implicitly promised by the current example. Keep functional,
 capture, recovery, platform and compliance results separate. Do not retry away
 failures or retroactively change archived results. Stage status follows merged
@@ -209,10 +209,10 @@ family and run a real Trouble Host. The optional local execution entry is
 `local-docs/ch573-p5-current-stage.md` (not tracked); its first milestone is
 bounded and does not include security or multi-role work.
 
-- [ ] Build a minimal CH573 Host example (`examples/ch573-trouble-gatt`),
-  reusing the CH573 P4 radio/clock/IRQ pump and the non-secure single-connection
-  Host subset of `examples/ch585-trouble-gatt`. Single connection, one custom
-  GATT service.
+- [ ] Build a minimal CH573 Host example (`examples/ch573-trouble-adv`; the
+  planned `ch573-trouble-gatt` name was not used), reusing the CH573 P4
+  radio/clock/IRQ pump and the non-secure single-connection Host subset of
+  `examples/ch585-trouble-gatt`. Single connection, one custom GATT service.
 - [ ] Verify Host-driven advertising and connection on air, then Android
   service discovery, read, write and notification, with an independent capture
   and board-side evidence.
@@ -223,10 +223,16 @@ bounded and does not include security or multi-role work.
     the connection and served 480 events before supervision close 0x08.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
     GATT discovery/read/write/notify and Android observation remain open.
+  - 2026-12-06: no new P5 hardware evidence. The current polling image has
+    not connected in 12 macOS attempts; the earlier one-connection result is
+    from `ccdcf816…`, not the current image. Android still does not receive
+    the advertisement. P5 is paused by the 2026-12-06 user decision (resume
+    needs an explicit instruction); the proposed ≤8 h budget, about 7.8 h
+    used, still needs confirmation.
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
-- [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
-  session without reporting a disconnect to the Host.
+- [ ] Handle `StopTimeout` in the CH573 P5 example: it records the timeout
+  and drops the session without reporting a disconnect to the Host.
 - [ ] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ) and
     the app's control device matches in 109 ms. Blocks the Android GATT
@@ -239,8 +245,13 @@ bounded and does not include security or multi-role work.
 - [ ] Record image hash, commands, probe, peer, failures and raw captures;
   keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
   CSA #2 and OTA.
+- [ ] Reconcile `ch573-p5-host-bringup` with `main` after PR #51: the shared
+  `link::{receive, transmit, connection_event, step}` entries are now
+  `unsafe fn`; adapt the P5 example/controller calls and re-run the 523/487
+  test suites plus the example builds after the merge.
 - [ ] Proposed budget for the first milestone: ≤8 actual hours, pending user
-  confirmation; stop and report at the limit or on a concrete blocker.
+  confirmation; about 7.8 h was used by 2026-12-05 and no P5 work has run
+  since. Stop and report at the limit or on a concrete blocker.
 
 `wchble` builds with `--features ch573,controller,phy` as of 2026-12-05; that
 is a compile check, not a board or Host result.
