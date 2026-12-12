@@ -966,9 +966,13 @@ impl SoftRunner {
         }
     }
 
-    /// Advertising, scanning or initiating.
+    /// Advertising, scanning or initiating (legacy and extended).
     fn roles_active(&self) -> bool {
-        self.ll.adv.enabled || self.scan.enabled || self.pending_connect.is_some()
+        self.ll.adv.enabled
+            || self.ll.ext_adv.enabled
+            || self.scan.enabled
+            || self.ext_scan.enabled
+            || self.pending_connect.is_some()
     }
 
     /// True while Direct Test Mode owns the radio (including a pending stop).
@@ -1008,8 +1012,6 @@ impl SoftRunner {
     fn radio_needs_reset_ack(&self) -> bool {
         self.roles_active()
             || self.test_mode.is_some()
-            || self.ll.ext_adv.enabled
-            || self.ext_scan.enabled
             || self.ll.periodic.enabled
             || self.create_sync.is_some()
             || self.sync.is_some()
@@ -1183,6 +1185,7 @@ impl SoftRunner {
     fn fal_busy(&self) -> bool {
         (self.ll.adv.enabled && self.privacy.filter_policy() != 0)
             || (self.scan.enabled && self.scan.filter_policy == 1)
+            || (self.ext_scan.enabled && self.ext_scan.filter_policy == 1)
             || self
                 .pending_connect
                 .as_ref()
@@ -2464,9 +2467,9 @@ impl SoftRunner {
                 return;
             }
             // LE Set Random Address — disallowed while advertising, scanning
-            // or initiating (Core 5.4 Vol 4 Part E §7.8.4).
+            // or initiating, including extended roles (Core §7.8.4).
             0x2005 if params.len() == 6 => {
-                if self.ll.adv.enabled || self.scan.enabled || self.pending_connect.is_some() {
+                if self.roles_active() {
                     Err(HCI_COMMAND_DISALLOWED)
                 } else {
                     self.set_random_addr(params.try_into().unwrap());
@@ -2957,8 +2960,14 @@ impl SoftRunner {
             min_ce: le16(21),
             max_ce: le16(23),
         });
-        // Initiating replaces scanning on the radio owner.
+        // Initiating replaces scanning on the radio owner (legacy and extended).
         self.scan.enabled = false;
+        if self.ext_scan.enabled {
+            self.ext_scan.enabled = false;
+            self.ext_scan_last_us = None;
+            self.flush_pending_scan_timeout();
+            self.dedup.clear();
+        }
         HCI_SUCCESS
     }
 
@@ -7511,6 +7520,80 @@ mod tests {
         assert_eq!(state.window_slots, 0x18);
         assert_eq!(state.own_addr_type, 0);
         assert_eq!(state.scan_type, 0);
+    }
+
+    #[test]
+    fn extended_roles_gate_address_fal_rl_and_create_conn() {
+        // Extended Scan/Adv must behave like legacy for Set Random Address,
+        // FAL/RL edits, and Create Connection must stop Extended Scan.
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.set_random_addr([0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x21]);
+
+        pollster::block_on(async {
+            // Filtered Extended Scan pins the Filter Accept List.
+            inject_cmd(0x2041, &[0, 1, 0x01, 0, 0x30, 0x00, 0x18, 0x00]);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+            assert!(runner.ext_scan_state().enabled);
+
+            inject_cmd(0x2005, &[0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x22]);
+            runner.serve_one().await;
+            expect_command_complete(0x2005, HCI_COMMAND_DISALLOWED, &[]);
+
+            let fal = [0u8, 1, 2, 3, 4, 5, 0];
+            inject_cmd(0x2011, &fal);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_COMMAND_DISALLOWED, &[]);
+
+            // Resolution On + Extended Scan blocks RL edits / disable.
+            inject_cmd(0x2042, &[0, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+            inject_cmd(0x202d, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_SUCCESS, &[]);
+            inject_cmd(0x2041, &[0, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00]);
+            runner.serve_one().await;
+            expect_command_complete(0x2041, HCI_SUCCESS, &[]);
+            inject_cmd(0x2042, &[1, 0, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2042, HCI_SUCCESS, &[]);
+            inject_cmd(0x2027, &[0u8; 39]);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_COMMAND_DISALLOWED, &[]);
+            inject_cmd(0x202d, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x202d, HCI_COMMAND_DISALLOWED, &[]);
+
+            // Create Connection clears Extended Scan like legacy scanning.
+            inject_cmd(0x200d, &create_params([1, 2, 3, 4, 5, 6]));
+            runner.serve_one().await;
+            expect_command_status(0x200d, HCI_SUCCESS);
+            assert!(!runner.ext_scan_state().enabled);
+            assert!(runner.pending_connect().is_some());
+
+            // Extended Adv also refuses Set Random Address.
+            inject_cmd(0x200e, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x200e, HCI_SUCCESS, &[]);
+            let cancel_evt = transport::try_receive_controller_packet().unwrap();
+            assert_eq!(cancel_evt.payload()[0], 0x3e);
+            assert_eq!(cancel_evt.payload()[2], 0x01);
+            inject_cmd(0x2036, &ext_adv_params_bytes(0));
+            runner.serve_one().await;
+            expect_command_complete(0x2036, HCI_SUCCESS, &[0x7f]);
+            inject_cmd(0x2039, &[1, 1, 0, 0, 0, 0]);
+            runner.serve_one().await;
+            expect_command_complete(0x2039, HCI_SUCCESS, &[]);
+            inject_cmd(0x2005, &[0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x33]);
+            runner.serve_one().await;
+            expect_command_complete(0x2005, HCI_COMMAND_DISALLOWED, &[]);
+        });
     }
 
     #[test]
