@@ -1377,34 +1377,77 @@ link set; `cargo test --features ch585,controller,multi-link` passes 552.
 - [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
   keep the default two/one slots unchanged.
 
+## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
+
+`ble-capability-parity` adds periodic advertising state/builders and periodic
+sync: `src/ll/sync.rs` parses/encodes 18-byte `SyncInfo` and tracks periodic
+train timing over CSA #2 (`SyncReceiver`, including per-capture `resync`);
+`src/ll/adv.rs` adds `PeriodicAdvState` (`build_aux_sync_ind`, `sync_info`,
+`build_aux_adv_ind_with_sync`); `SoftRunner` implements 0x203e/0x203f/0x2040
+(periodic adv params/data/enable), 0x2044/0x2045/0x2046 (create/cancel/terminate
+sync, async Command Status on 0x2044, cancel emits 0x0e with 0x44),
+0x2047-0x204a (periodic advertiser list, locked during list-based create sync),
+0x2059 (receive enable), and 0x0e/0x0f/0x10 events (decoded with `bt-hci` in
+host tests). Host tests pass: `cargo test` 77; `--features ch585,controller`
+581; `--features ch32v208,controller` 581; `--features ch585,controller,multi-link`
+583.
+
+- [x] **CH585 periodic sync receive board round (1M and 2M).** Scanner image
+  `f231d5c5…` (`examples/ch585-ext-scan --features sync`) on probe
+  `1a86:8010:F93D8F067E10` against V208 periodic fixture
+  `examples/ch32v208-ble --features x2-periodic-beacon[-2m]` on probe
+  `1a86:8010:7E238F0602BE` (`050d31af…` 1M / `625296d7…` 2M). Both 30 s runs
+  established sync (`interval=128` / 160 ms, `sid=0`, `confirmed=1`, `state=2`)
+  and queued HCI 0x0f periodic reports; the firmware keeps only the last report
+  payload, and that last `Data` field matched the 128-byte X2a marker
+  byte-for-byte. Evidence: `local-docs/results/ch585-periodic-sync-20261212.md`.
+  No nRF Connect peer or sniffer cross-check was run. After the Codex review
+  fixes, a fresh board round used scanner `2eaa44e853a78fc8` against V208
+  `799e93e94b066b5a` (1M: 180 reports / 0 misses) and `b1638fb94c0ac335`
+  (2M: 177 / 3); HCI 0x0d `Periodic_Advertising_Interval` is now 128 on both.
+- [ ] **HCI-driven periodic advertiser on air.** `PeriodicAdvState` and HCI
+  0x203e-0x2040 are host-tested, and `PeriodicAdvState` built the on-air PDUs
+  in the V208 fixture, but there is no standalone HCI-driven CH585 periodic
+  advertiser example yet.
+- [ ] **Periodic train + connection coexistence.** `src/ll/sched.rs` still has
+  a single background slot; periodic advertising/sync coexisting with an active
+  connection is not implemented or board-verified and is not claimed.
+- [ ] **Periodic advertiser list on air and duplicate filtering.** List
+  commands 0x2047-0x204a are host-tested; `examples/ch585-ext-scan --features
+  sync` exercises explicit-address `0x2044` only, and periodic duplicate
+  filtering (`0x2044` bit 2 / `0x2059` bit 1) returns `Unsupported Feature`.
+
 ## Extended scanning — capability-parity Phase 2 (2026-12-12)
 
 `ble-capability-parity` adds extended scanning: `src/ll/scan.rs` parses the
 extended header (ExtHdrLen, AdvMode, AdvA/TargetA, ADI, AuxPtr, SyncInfo,
 TxPower, ACAD) and AUX data; `SoftRunner` implements 0x2041/0x2042 with
-duplicate filtering by address+SID, duration/period and `LE Scan Timeout`, and
-encodes `LE Extended Advertising Report` (subevent 0x0d).
-`examples/ch585-ext-scan` drives the controller through raw HCI and follows
-AuxPtr on 1M/2M. Extended and legacy scanning are mutually exclusive. Host
-tests pass: `cargo test` 77; `--features ch585,controller` 570;
-`--features ch32v208,controller` 570; `--features ch585,controller,multi-link`
-572. The capability is `board-verified` on CH585 (2026-12-12) for the
-fixture's fixed 600 µs single-AUX case.
+duplicate filtering by address+SID (without cross-deduplicating anonymous
+advertisers), duration/period and `LE Scan Timeout`, and encodes
+`LE Extended Advertising Report` (subevent 0x0d, including `Periodic_Advertising_Interval`
+when `SyncInfo` is present). `examples/ch585-ext-scan` drives the controller
+through raw HCI and follows AuxPtr on 1M/2M. Extended and legacy scanning are
+mutually exclusive. Host tests pass: `cargo test` 77;
+`--features ch585,controller` 581; `--features ch32v208,controller` 581;
+`--features ch585,controller,multi-link` 583. The capability is `board-verified`
+on CH585 (2026-12-12) for the fixture's fixed 600 µs single-AUX case.
 
-- [x] **CH585 board round.** Second round after the PR #57 review fixes:
-  scanner image `cc98d51b…` on probe `1a86:8010:F93D8F067E10`; source was the
-  CH32V208 beacon fixture on probe `1a86:8010:7E238F0602BE` (images
-  `c032bea1…`/`32a333f3…`). Both runs compared the `Data` field of the actual
-  HCI 0x0d event with the 128-byte X2a marker, byte for byte, with no arm or
-  drop errors: 1M 42/42 AUX followed, 2M 36/36. Evidence:
-  `local-docs/results/ch585-ext-scan-20261212.md` (first round and the
-  review-fix round are both kept). No nRF sniffer was attached for a
-  cross-check; the CH32V208 image was a signal source, not a role claim.
-- [x] **PR #57 review fixes.** AuxPtr windows are scheduled from the offset
-  with 500 ppm drift, every hop with ADI must match, abandoned/truncated
-  chains report status 2, `run.py` compares the HCI event payload,
-  `Scanning_PHYs` accepts only bit 0, anonymous/SID/TargetA-RxAdd handling
-  and the timeout retry are covered by host tests, and elapsed time is u64 so
+- [x] **CH585 board round.** Post-re-review round (2026-12-12): scanner image
+  `64d59788…` on probe `1a86:8010:F93D8F067E10`; source was the CH32V208 beacon
+  fixture on probe `1a86:8010:7E238F0602BE` (images `cc81f78c…`/`6e001e1e…`).
+  Both runs compared the `Data` field of the actual HCI 0x0d event with the
+  128-byte X2a marker, byte for byte, with no arm or drop errors: 1M 38/38 AUX
+  followed, 2M 35/35. Evidence: `local-docs/results/ch585-ext-scan-20261212.md`
+  (all rounds kept). No nRF sniffer was attached for a cross-check; the
+  CH32V208 image was a signal source, not a role claim.
+- [x] **PR #57 review & re-review fixes.** AuxPtr windows are scheduled from
+  the offset with 500 ppm drift and hardware window sized to `lead + margin`,
+  the first `AUX_ADV_IND` requires matching ADI on both primary and AUX while
+  chain hops enforce matching ADI when present, abandoned/truncated chains
+  report status 2, `run.py` compares the HCI event payload, `Scanning_PHYs`
+  accepts only bit 0, anonymous advertisers are not cross-deduplicated, scan
+  expiry stops scanning immediately while preserving/retrying `LE Scan Timeout`
+  across `pump_once` and subsequent 0x2042 commands, and elapsed time is u64 so
   long Periods do not drift.
 - [x] **2M AUX on air.** The 2M run reported `secondary_phy=2` and the same
   byte-exact event marker.
