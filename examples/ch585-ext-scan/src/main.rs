@@ -51,11 +51,29 @@ static CHAIN_RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 #[used]
 pub static RUN_SECONDS_SYM: u32 = RUN_SECONDS;
 #[no_mangle]
-static mut STATS: [u32; 48] = [0; 48];
+static mut STATS: [u32; 52] = [0; 52];
 #[no_mangle]
 static mut EVENT_DATA: [u8; 240] = [0; 240];
 #[no_mangle]
 static mut REPORT_DATA: [u8; REPORT_DATA_MAX] = [0; REPORT_DATA_MAX];
+#[cfg(feature = "sync")]
+#[no_mangle]
+static mut SYNC_DATA: [u8; 240] = [0; 240];
+/// SyncInfo found by the scan: bytes, capture anchor, SID and AdvA.
+#[cfg(feature = "sync")]
+static mut SYNC_INFO: [u8; 18] = [0; 18];
+#[cfg(feature = "sync")]
+static mut SYNC_ANCHOR: u32 = 0;
+#[cfg(feature = "sync")]
+static mut SYNC_ADDR: [u8; 6] = [0; 6];
+#[cfg(feature = "sync")]
+static mut SYNC_ADDR_RANDOM: bool = false;
+#[cfg(feature = "sync")]
+static mut SYNC_SID_VALUE: u8 = 0;
+#[cfg(feature = "sync")]
+static mut SYNC_INFO_VALID: bool = false;
+#[cfg(feature = "sync")]
+static mut SYNC_PHY_VALUE: u8 = 1;
 
 // STATS layout (README and tools/run.py must agree).
 const MAGIC: u32 = 0x4558_5331;
@@ -92,6 +110,29 @@ const LAST_LEN: usize = 31;
 const STOP_FAIL: usize = 32;
 const COMMAND_FAIL: usize = 33;
 const EVENTS: usize = 34;
+#[cfg(feature = "sync")]
+const SYNC_STATE: usize = 35;
+#[cfg(feature = "sync")]
+const SYNC_EVENTS: usize = 36;
+#[cfg(feature = "sync")]
+const SYNC_MISSES: usize = 37;
+#[cfg(feature = "sync")]
+const SYNC_DATA_LEN: usize = 38;
+#[cfg(feature = "sync")]
+const SYNC_SID: usize = 39;
+#[cfg(feature = "sync")]
+const SYNC_INTERVAL: usize = 40;
+#[cfg(feature = "sync")]
+const SYNC_RSSI: usize = 41;
+#[cfg(feature = "sync")]
+const SYNC_CONFIRMED: usize = 42;
+#[cfg(feature = "sync")]
+const SYNC_PHY: usize = 43;
+const PRIMARY_EXT_CH: usize = 44;
+#[cfg(feature = "sync")]
+const SYNC_INFO_SEEN: usize = 47;
+/// Periodic_Advertising_Interval from the last HCI 0x0d (1.25 ms units).
+const LAST_PERIODIC_INTERVAL: usize = 48;
 
 const STAGE_INIT: u32 = 1;
 const STAGE_RUNNING: u32 = 2;
@@ -280,6 +321,7 @@ struct AuxIdentity {
     target_a: Option<[u8; 6]>,
     adi: Option<u16>,
     aux_ptr: Option<scan::AuxPtr>,
+    sync_info: Option<[u8; 18]>,
     tx_power: Option<i8>,
 }
 
@@ -293,11 +335,12 @@ impl AuxIdentity {
             target_a: header.target_a,
             adi: header.adi,
             aux_ptr: header.aux_ptr,
+            sync_info: header.sync_info.copied(),
             tx_power: header.tx_power,
         }
     }
 
-    fn to_header(self) -> scan::ExtHeader<'static> {
+    fn to_header<'a>(&'a self, sync_info: Option<&'a [u8; 18]>) -> scan::ExtHeader<'a> {
         scan::ExtHeader {
             adv_mode: self.adv_mode,
             tx_add: self.tx_add,
@@ -306,11 +349,56 @@ impl AuxIdentity {
             target_a: self.target_a,
             adi: self.adi,
             aux_ptr: self.aux_ptr,
-            sync_info: None,
+            sync_info,
             tx_power: self.tx_power,
             acad: &[],
             data: &[],
         }
+    }
+}
+
+/// Record the first SyncInfo seen so the main loop can create sync.
+#[cfg(feature = "sync")]
+fn publish_sync_info(info: &[u8; 18], anchor: u32, phy: u8, header: &scan::ExtHeader<'_>) {
+    inc(SYNC_INFO_SEEN);
+    if unsafe { SYNC_INFO_VALID } {
+        return;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            info.as_ptr(),
+            core::ptr::addr_of_mut!(SYNC_INFO).cast(),
+            18,
+        );
+        SYNC_ANCHOR = anchor;
+        SYNC_ADDR = header.adv_a.unwrap_or([0; 6]);
+        SYNC_ADDR_RANDOM = header.tx_add;
+        SYNC_SID_VALUE = header.adv_sid().unwrap_or(0xff);
+        SYNC_PHY_VALUE = phy;
+        SYNC_INFO_VALID = true;
+    }
+}
+
+#[cfg(feature = "sync")]
+fn sync_info_snapshot() -> Option<(wchble::ll::sync::SyncInfo, u32, u8, [u8; 6], bool, u8)> {
+    unsafe {
+        if !SYNC_INFO_VALID {
+            return None;
+        }
+        let mut bytes = [0u8; 18];
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(SYNC_INFO).cast(),
+            bytes.as_mut_ptr(),
+            18,
+        );
+        Some((
+            wchble::ll::sync::SyncInfo::parse(&bytes),
+            SYNC_ANCHOR,
+            SYNC_SID_VALUE,
+            SYNC_ADDR,
+            SYNC_ADDR_RANDOM,
+            SYNC_PHY_VALUE,
+        ))
     }
 }
 
@@ -334,13 +422,13 @@ fn follow_aux(
     reference_us: u32,
     aux_rx: &mut DmaBuf<RX_DMA_MIN>,
     chain_rx: &mut DmaBuf<RX_DMA_MIN>,
-) -> Option<(usize, u8, Option<scan::ExtHeader<'static>>, u8)> {
+) -> Option<(usize, u8, Option<AuxIdentity>, u8)> {
     let data = report_data_mut();
     let mut reference_us = reference_us;
     let mut data_len = 0usize;
     let mut truncated = false;
     let mut aux_ptr = primary.aux_ptr?;
-    let mut secondary: Option<scan::ExtHeader<'static>> = None;
+    let mut secondary: Option<AuxIdentity> = None;
     let mut secondary_phy = 0u8;
     let mut hops = 0usize;
     let mut complete = false;
@@ -351,6 +439,11 @@ fn follow_aux(
         };
         radio.set_phy(mode, mode);
         let (lead, margin) = aux_search(&aux_ptr);
+        // Hardware window must cover the entire lead+margin search span so
+        // long AuxPtr offsets do not time out before the late drift bound.
+        let window_half_us = (lead + margin)
+            .saturating_mul(2)
+            .clamp(AUX_WINDOW_HALF_US, MAX_WINDOW_HALF_US);
         let mut accepted = None;
         for attempt in 0..AUX_ATTEMPTS {
             if attempt == 0 {
@@ -368,7 +461,7 @@ fn follow_aux(
                     clock,
                     &mut *aux_rx,
                     aux_ptr.channel,
-                    AUX_WINDOW_HALF_US,
+                    window_half_us,
                     lead + margin,
                 )
             } else {
@@ -377,7 +470,7 @@ fn follow_aux(
                     clock,
                     &mut *chain_rx,
                     aux_ptr.channel,
-                    AUX_WINDOW_HALF_US,
+                    window_half_us,
                     lead + margin,
                 )
             };
@@ -401,15 +494,22 @@ fn follow_aux(
             let Some(header) = pdu.ext_header() else {
                 continue;
             };
-            // ADI identifies the advertising set; a hop that carries it must
-            // match the primary's. ADI is optional in AUX_CHAIN_IND.
-            if let (Some(primary_adi), Some(hop_adi)) = (primary.adi, header.adi) {
-                if primary_adi != hop_adi {
-                    if hops == 0 && attempt + 1 < AUX_ATTEMPTS {
-                        inc(AUX_RETRIES);
-                    }
-                    continue;
+            // First AUX_ADV_IND must carry ADI matching ADV_EXT_IND (Core
+            // §2.3.4.2). Subsequent AUX_CHAIN_IND hops may omit ADI, but if
+            // present it must match the advertising set's ADI.
+            let adi_ok = if hops == 0 {
+                matches!((primary.adi, header.adi), (Some(a), Some(b)) if a == b)
+            } else {
+                match (primary.adi, header.adi) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
                 }
+            };
+            if !adi_ok {
+                if hops == 0 && attempt + 1 < AUX_ATTEMPTS {
+                    inc(AUX_RETRIES);
+                }
+                continue;
             }
             let copy = header.data.len().min(REPORT_DATA_MAX - data_len);
             data[data_len..data_len + copy].copy_from_slice(&header.data[..copy]);
@@ -417,6 +517,12 @@ fn follow_aux(
             truncated |= copy < header.data.len();
             put(LAST_RSSI, u32::from(window.rssi as u8));
             reference_us = window.captured_at;
+            #[cfg(feature = "sync")]
+            if hops == 0 {
+                if let Some(info) = header.sync_info {
+                    publish_sync_info(info, window.captured_at, phy, &header);
+                }
+            }
             accepted = Some(AuxIdentity::from(&header));
             break;
         }
@@ -430,7 +536,7 @@ fn follow_aux(
         if hops == 1 {
             inc(AUX_OK);
             secondary_phy = phy;
-            secondary = Some(identity.to_header());
+            secondary = Some(identity);
         } else {
             inc(CHAIN_OK);
         }
@@ -450,7 +556,7 @@ fn follow_aux(
     // No continuation report follows an abandoned or truncated chain, so the
     // Host must see "truncated", never "more data to come".
     let status = if complete && !truncated { 0 } else { 2 };
-    secondary.map(|header| (data_len, secondary_phy, Some(header), status))
+    secondary.map(|identity| (data_len, secondary_phy, Some(identity), status))
 }
 
 /// Scan one primary channel, follow AuxPtr and queue one extended report.
@@ -467,6 +573,8 @@ fn scan_window(
     window_us: u32,
 ) {
     let window_half_us = (window_us * 2).min(MAX_WINDOW_HALF_US);
+    // Primary advertising PDUs are always LE 1M.
+    radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
     let Some(window) = receive(
         radio,
         clock,
@@ -503,8 +611,13 @@ fn scan_window(
         return;
     };
     inc(PRIMARY_EXT);
+    inc(PRIMARY_EXT_CH + usize::from(channel - 37));
     put(LAST_RSSI, u32::from(window.rssi as u8));
     put(LAST_PRIMARY_PHY, 1);
+    #[cfg(feature = "sync")]
+    if let Some(info) = primary.sync_info {
+        publish_sync_info(info, window.captured_at, 1, &primary);
+    }
     if primary.aux_ptr.is_none() {
         inc(PRIMARY_NO_AUX);
         let report = scan::ExtReport {
@@ -530,9 +643,14 @@ fn scan_window(
         return;
     };
     let data = &report_data()[..data_len];
+    // Keep owned SyncInfo alive for the ExtHeader borrow used by the report.
+    let sync_owned = secondary.and_then(|identity| identity.sync_info);
+    let secondary_header = secondary
+        .as_ref()
+        .map(|identity| identity.to_header(sync_owned.as_ref()));
     let report = scan::ExtReport {
         primary,
-        secondary,
+        secondary: secondary_header,
         data,
         primary_phy: 1,
         secondary_phy,
@@ -558,19 +676,21 @@ fn command(soft: &mut SoftRunner, opcode: u16, params: &[u8]) -> bool {
         soft.pump_once();
         while let Some(packet) = transport::try_receive_controller_packet() {
             let payload = packet.payload();
-            if packet.kind == PacketKind::Event
-                && payload.len() >= 6
-                && payload[0] == 0x0e
-                && u16::from_le_bytes([payload[3], payload[4]]) == opcode
-            {
+            if packet.kind != PacketKind::Event || payload.len() < 6 {
+                continue;
+            }
+            if payload[0] == 0x0e && u16::from_le_bytes([payload[3], payload[4]]) == opcode {
                 return payload[5] == 0;
+            }
+            if payload[0] == 0x0f && u16::from_le_bytes([payload[4], payload[5]]) == opcode {
+                return payload[2] == 0;
             }
         }
     }
     false
 }
 
-/// Flush queued events and count extended reports handed to the Host.
+/// Flush queued events and record extended/periodic reports handed to the Host.
 fn drain_events(soft: &mut SoftRunner) {
     for _ in 0..8 {
         if !soft.pump_once() {
@@ -590,6 +710,13 @@ fn drain_events(soft: &mut SoftRunner) {
                     LAST_EVENT_TYPE,
                     u32::from(u16::from_le_bytes([payload[4], payload[5]])),
                 );
+                // Fixed 0x0d prefix: count@3, report@4; Periodic_Advertising_Interval@18.
+                if payload.len() >= 20 {
+                    put(
+                        LAST_PERIODIC_INTERVAL,
+                        u32::from(u16::from_le_bytes([payload[18], payload[19]])),
+                    );
+                }
                 let len = usize::from(payload[27]).min(payload.len() - 28).min(240);
                 put(LAST_DATA_LEN, len as u32);
                 unsafe {
@@ -600,8 +727,267 @@ fn drain_events(soft: &mut SoftRunner) {
                     );
                 }
             }
+            // Capture periodic sync metadata and payload from the actual HCI
+            // 0x0e/0x0f/0x10 events so the runner verifies the wire format.
+            #[cfg(feature = "sync")]
+            if payload[2] == 0x0e && payload.len() >= 18 {
+                if payload[3] == 0 {
+                    put(SYNC_CONFIRMED, 1);
+                    put(SYNC_STATE, 2);
+                    put(SYNC_SID, u32::from(payload[6]));
+                    put(SYNC_PHY, u32::from(payload[14]));
+                    put(
+                        SYNC_INTERVAL,
+                        u32::from(u16::from_le_bytes([payload[15], payload[16]])),
+                    );
+                } else {
+                    put(SYNC_STATE, 0);
+                }
+            } else if payload[2] == 0x0f && payload.len() >= 10 {
+                let len = usize::from(payload[9]).min(payload.len() - 10).min(240);
+                put(SYNC_RSSI, u32::from(payload[6]));
+                put(SYNC_DATA_LEN, len as u32);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        payload[10..].as_ptr(),
+                        core::ptr::addr_of_mut!(SYNC_DATA).cast::<u8>(),
+                        len,
+                    );
+                }
+                inc(SYNC_EVENTS);
+            } else if payload[2] == 0x10 && payload.len() >= 5 {
+                put(SYNC_STATE, 3);
+            }
         }
     }
+}
+
+/// Receive one periodic event at `due_us` on `channel` with the train's AA/CRC.
+#[cfg(feature = "sync")]
+fn receive_periodic(
+    radio: &mut Ch585Radio,
+    clock: &Clock,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    info: &wchble::ll::sync::SyncInfo,
+    channel: u8,
+    phy: u8,
+    due_us: u32,
+) -> Option<RxWindow> {
+    const LEAD_US: u32 = 400;
+    let until = due_us.wrapping_sub(clock.now_us()) as i32;
+    if until > LEAD_US as i32 {
+        clock.delay_us(until as u32 - LEAD_US);
+    }
+    let mode = if phy == 2 {
+        PhyMode::Rate2m
+    } else {
+        PhyMode::Rate1m
+    };
+    radio.set_phy(mode, mode);
+    radio.set_aa_crc(info.access_addr, info.crc_init);
+    let window = receive(radio, clock, rx, channel, AUX_WINDOW_HALF_US, LEAD_US + 900);
+    radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+    window
+}
+
+/// Scan until SyncInfo is found, create sync, then receive the train.
+#[cfg(feature = "sync")]
+fn run_sync_loop(
+    radio: &mut Ch585Radio,
+    clock: &Clock,
+    soft: &mut SoftRunner,
+    primary_rx: &mut DmaBuf<RX_DMA_MIN>,
+    aux_rx: &mut DmaBuf<RX_DMA_MIN>,
+    chain_rx: &mut DmaBuf<RX_DMA_MIN>,
+    run_start: u32,
+    run_seconds: u32,
+) {
+    use wchble::ll::sync::SyncReceiver;
+    const HANDLE: u16 = 0x0041;
+    let mut requested = false;
+    let mut requested_at = 0u32;
+    let mut request = None;
+    let mut receiver: Option<SyncReceiver> = None;
+    let mut sync_phy = 1u8;
+    let mut established = false;
+    let mut last_rx = 0u32;
+    loop {
+        let now = clock.now_us();
+        if now.wrapping_sub(run_start) >= run_seconds * 1_000_000 {
+            break;
+        }
+        if !soft.poll_ext_scan(now) {
+            inc(SCAN_TIMEOUT);
+            break;
+        }
+        if !requested {
+            if let Some((_, _, sid, addr, random, _)) = sync_info_snapshot() {
+                let mut params = [0u8; 14];
+                params[0] = 0x00; // reports enabled, no duplicate filtering
+                params[1] = sid;
+                params[2] = u8::from(random);
+                params[3..9].copy_from_slice(&addr);
+                params[11..13].copy_from_slice(&0x01f4u16.to_le_bytes()); // 5 s
+                if command(soft, 0x2044, &params) {
+                    requested = true;
+                    requested_at = clock.now_us();
+                    put(SYNC_STATE, 1);
+                } else {
+                    inc(COMMAND_FAIL);
+                }
+            }
+        } else if receiver.is_none() {
+            if request.is_none() {
+                request = soft.pending_create_sync();
+            }
+            if let Some(req) = request {
+                let timeout = u32::from(req.timeout_10ms) * 10_000;
+                if timeout != 0 && clock.now_us().wrapping_sub(requested_at) >= timeout {
+                    let _ = soft.sync_established(0x3e, 0, &req, 0, 0, 0, None);
+                    request = None;
+                    requested = false;
+                    unsafe {
+                        SYNC_INFO_VALID = false;
+                    }
+                    drain_events(soft);
+                    continue;
+                }
+                if let Some((info, anchor, _, _, _, phy)) = sync_info_snapshot() {
+                    if let Some(rx) =
+                        SyncReceiver::new(info, HANDLE, anchor, req.timeout_10ms, clock.now_us())
+                    {
+                        sync_phy = phy;
+                        receiver = Some(rx);
+                    }
+                } else {
+                    let _ = command(soft, 0x2045, &[]);
+                    requested = false;
+                    request = None;
+                }
+            }
+        }
+        if let Some(rx) = receiver.as_mut() {
+            // Keep a just-due event receivable across the fixed RX window.
+            const CATCH_UP_GRACE_US: u32 = AUX_WINDOW_HALF_US;
+            rx.catch_up(clock.now_us(), CATCH_UP_GRACE_US);
+            let Some((due, channel, _counter)) = rx.next_event() else {
+                break;
+            };
+            // Bail before a long wait if Create Sync already timed out.
+            if !established {
+                if let Some(req) = request {
+                    let timeout = u32::from(req.timeout_10ms) * 10_000;
+                    if timeout != 0 && due.wrapping_sub(requested_at) >= timeout {
+                        let _ = soft.sync_established(0x3e, 0, &req, 0, 0, 0, None);
+                        receiver = None;
+                        request = None;
+                        requested = false;
+                        unsafe {
+                            SYNC_INFO_VALID = false;
+                        }
+                        drain_events(soft);
+                        continue;
+                    }
+                }
+            }
+            let window = receive_periodic(radio, clock, aux_rx, &rx.info, channel, sync_phy, due);
+            radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+            let mut accepted = false;
+            if let Some(w) = window {
+                if w.completed && w.crc_ok {
+                    let len = usize::from(aux_rx.0[1]);
+                    if len + 2 <= aux_rx.0.len() {
+                        if let Some(pdu) = scan::Pdu::parse(&aux_rx.0[..len + 2], true) {
+                            if let Some(header) = pdu.ext_header() {
+                                if w.captured_at != 0 {
+                                    rx.resync(w.captured_at);
+                                }
+                                if !established {
+                                    if let Some(req) = request {
+                                        let matched =
+                                            Some((req.addr_kind, req.addr, req.adv_sid));
+                                        let _ = soft.sync_established(
+                                            0,
+                                            HANDLE,
+                                            &req,
+                                            sync_phy,
+                                            rx.info.interval_slots,
+                                            rx.info.sca,
+                                            matched,
+                                        );
+                                    }
+                                    established = true;
+                                }
+                                let tx_power = header.tx_power.unwrap_or(0x7f);
+                                if !soft.push_periodic_report(
+                                    tx_power,
+                                    w.rssi,
+                                    0xff, // No CTE
+                                    0,
+                                    header.data,
+                                ) {
+                                    inc(REPORTS_DROPPED);
+                                }
+                                last_rx = clock.now_us();
+                                accepted = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !accepted {
+                inc(SYNC_MISSES);
+                if !established {
+                    let timeout = request
+                        .map(|req| u32::from(req.timeout_10ms) * 10_000)
+                        .unwrap_or(0);
+                    if timeout != 0 && clock.now_us().wrapping_sub(requested_at) >= timeout {
+                        if let Some(req) = request {
+                            let _ = soft.sync_established(0x3e, 0, &req, 0, 0, 0, None);
+                        }
+                        receiver = None;
+                        request = None;
+                        requested = false;
+                        unsafe {
+                            SYNC_INFO_VALID = false;
+                        }
+                        drain_events(soft);
+                        continue;
+                    }
+                } else if rx.expired(last_rx, clock.now_us()) {
+                    let _ = soft.sync_lost(HANDLE);
+                    drain_events(soft);
+                    break;
+                }
+            }
+            rx.advance();
+            drain_events(soft);
+            continue;
+        }
+        // Still scanning for SyncInfo: one window per primary channel.
+        let state = soft.ext_scan_state();
+        let window_us = u32::from(state.window_slots).saturating_mul(625).max(2_000);
+        let interval_us = u32::from(state.interval_slots)
+            .saturating_mul(625)
+            .max(1_000);
+        for channel in CHANNELS {
+            let started = clock.now_us();
+            scan_window(
+                radio, clock, soft, primary_rx, aux_rx, chain_rx, channel, window_us,
+            );
+            drain_events(soft);
+            let deadline = started.wrapping_add(interval_us);
+            while clock.now_us().wrapping_sub(deadline) >= 1 << 31
+                && clock.now_us().wrapping_sub(run_start) < run_seconds * 1_000_000
+            {
+                core::hint::spin_loop();
+            }
+            if sync_info_snapshot().is_some() {
+                break;
+            }
+        }
+    }
+    drain_events(soft);
 }
 
 #[entry]
@@ -612,7 +998,7 @@ fn main() -> ! {
         ticks: Cell::new(ExtendingTicks::new(hal::pac::SYSTICK.cntl().read().cntl())),
         rate: TickRate::new(hz).unwrap(),
     };
-    for i in 0..48 {
+    for i in 0..52 {
         put(i, 0);
     }
     unsafe {
@@ -622,6 +1008,8 @@ fn main() -> ! {
             0,
             REPORT_DATA_MAX,
         );
+        #[cfg(feature = "sync")]
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(SYNC_DATA).cast::<u8>(), 0, 240);
     }
     let run_seconds = *core::hint::black_box(&RUN_SECONDS_SYM);
     put(0, MAGIC);
@@ -652,8 +1040,12 @@ fn main() -> ! {
     clock.delay_us(500_000);
 
     let mut soft = SoftRunner::new();
-    // Extended Advertising Report (subevent 13) and LE Scan Timeout (17).
-    let ok = command(&mut soft, 0x2001, &[0x00, 0x10, 0x01, 0, 0, 0, 0, 0])
+    // Subevent 13 (ext report) and 17 (scan timeout); sync also needs 14-16.
+    #[cfg(feature = "sync")]
+    let event_mask = [0x00, 0xf0, 0x01, 0, 0, 0, 0, 0];
+    #[cfg(not(feature = "sync"))]
+    let event_mask = [0x00, 0x10, 0x01, 0, 0, 0, 0, 0];
+    let ok = command(&mut soft, 0x2001, &event_mask)
         && command(&mut soft, 0x2041, &[0, 0, 0x01, 0, 0x30, 0x00, 0x18, 0x00])
         && command(&mut soft, 0x2042, &[1, 0, 0, 0, 0, 0]);
     if !ok {
@@ -664,6 +1056,18 @@ fn main() -> ! {
 
     put(STAGE, STAGE_RUNNING);
     let run_start = clock.now_us();
+    #[cfg(feature = "sync")]
+    run_sync_loop(
+        &mut radio,
+        &clock,
+        &mut soft,
+        primary_rx,
+        aux_rx,
+        chain_rx,
+        run_start,
+        run_seconds,
+    );
+    #[cfg(not(feature = "sync"))]
     while clock.now_us().wrapping_sub(run_start) < run_seconds * 1_000_000 {
         let now = clock.now_us();
         let active = soft.poll_ext_scan(now);

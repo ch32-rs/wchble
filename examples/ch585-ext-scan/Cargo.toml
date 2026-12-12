@@ -8,6 +8,9 @@ publish = false
 
 [features]
 default = []
+# Periodic advertising sync mode: after an extended scan finds SyncInfo, create
+# sync and receive the AUX_SYNC_IND train instead of continuing to scan.
+sync = []
 
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch585", "rt", "memory-x"], default-features = false }

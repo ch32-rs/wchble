@@ -37,6 +37,7 @@ DEFAULT_ELF = EXAMPLE / 'target/riscv32imc-unknown-none-elf/release/ch585-ext-sc
 SMOKE = ROOT / 'examples/ch585-rf-smoke/target/riscv32imc-unknown-none-elf/release/ch585-rf-smoke'
 
 SYMBOLS = ('STATS', 'EVENT_DATA', 'REPORT_DATA', 'RUN_SECONDS_SYM')
+SYNC_SYMBOLS = ('SYNC_DATA',)
 MAGIC = 0x45585331
 STAGE = 2
 RUN_US = 3
@@ -65,8 +66,19 @@ LAST_AUX_OFFSET_US = 26
 SCAN_ENABLED = 27
 SCAN_TIMEOUT = 28
 COMMAND_FAIL = 33
+SYNC_STATE = 35
+SYNC_EVENTS = 36
+SYNC_MISSES = 37
+SYNC_DATA_LEN = 38
+SYNC_SID = 39
+SYNC_INTERVAL = 40
+SYNC_RSSI = 41
+SYNC_CONFIRMED = 42
+SYNC_PHY = 43
+LAST_PERIODIC_INTERVAL = 48
 
 EVENT_DATA_BYTES = 240
+STATS_WORDS = 52
 
 
 def marker():
@@ -81,13 +93,13 @@ def marker():
     return bytes(data)
 
 
-def symbols_from(text):
+def symbols_from(text, required=SYMBOLS):
     symbols = {}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[2] in SYMBOLS:
+        if len(parts) == 3 and parts[2] in SYMBOLS + SYNC_SYMBOLS:
             symbols[parts[2]] = int(parts[0], 16)
-    missing = set(SYMBOLS) - set(symbols)
+    missing = set(required) - set(symbols)
     if missing:
         raise ValueError(f'missing ELF observation symbols: {sorted(missing)}')
     return symbols
@@ -98,7 +110,7 @@ def read_bytes(words):
     return raw[:EVENT_DATA_BYTES]
 
 
-def evaluate(stats, event_data, expected_secondary, run_seconds):
+def common_errors(stats, run_seconds):
     errors = []
     if stats[0] != MAGIC or stats[1] != 1:
         errors.append('unexpected statistics magic or version')
@@ -110,6 +122,11 @@ def evaluate(stats, event_data, expected_secondary, run_seconds):
         errors.append(f'run duration {stats[RUN_US]} us is outside the expected window')
     if stats[ARM_ERRORS]:
         errors.append(f'{stats[ARM_ERRORS]} RX arm/channel errors')
+    return errors
+
+
+def evaluate(stats, event_data, expected_secondary, run_seconds):
+    errors = common_errors(stats, run_seconds)
     if stats[WINDOWS] == 0:
         errors.append('no RX window was armed')
     if stats[SCAN_TIMEOUT]:
@@ -139,6 +156,41 @@ def evaluate(stats, event_data, expected_secondary, run_seconds):
     return errors
 
 
+def evaluate_sync(stats, sync_data, expected_secondary, run_seconds):
+    errors = common_errors(stats, run_seconds)
+    if not stats[SYNC_CONFIRMED]:
+        errors.append('periodic sync was never established')
+    if stats[SYNC_STATE] != 2:
+        errors.append(f'firmware did not stay synced (sync state={stats[SYNC_STATE]})')
+    if stats[SYNC_EVENTS] == 0:
+        errors.append('no periodic advertising report was queued')
+    # Fixture interval is 128 slots (160 ms); require the announced value.
+    if stats[SYNC_INTERVAL] != 128:
+        errors.append(f'periodic interval {stats[SYNC_INTERVAL]} != 128')
+    # 0x0d must also surface SyncInfo's interval when the AUX carried it.
+    if stats[LAST_PERIODIC_INTERVAL] not in (0, 128):
+        errors.append(
+            f'extended report periodic interval {stats[LAST_PERIODIC_INTERVAL]} unexpected')
+    if stats[LAST_PERIODIC_INTERVAL] == 0 and stats[SYNC_EVENTS]:
+        errors.append('HCI 0x0d Periodic_Advertising_Interval stayed 0 despite SyncInfo')
+    # Allow a small number of misses on a 30 s run; large miss counts fail.
+    if stats[SYNC_MISSES] > max(3, stats[SYNC_EVENTS] // 20):
+        errors.append(
+            f'too many periodic misses ({stats[SYNC_MISSES]} vs {stats[SYNC_EVENTS]} reports)')
+    if stats[REPORTS_DROPPED]:
+        errors.append(f'{stats[REPORTS_DROPPED]} reports were dropped under backpressure')
+    if stats[SYNC_DATA_LEN] != 128:
+        errors.append(f'periodic data length {stats[SYNC_DATA_LEN]} != 128')
+    if stats[SYNC_SID] != 0:
+        errors.append(f'periodic SID {stats[SYNC_SID]} != 0')
+    if stats[SYNC_PHY] != expected_secondary:
+        errors.append(f'periodic PHY {stats[SYNC_PHY]} != {expected_secondary}')
+    # Last HCI 0x0f payload only: earlier reports are overwritten in SYNC_DATA.
+    if sync_data[:128] != marker():
+        errors.append('last periodic AdvData does not match the X2a marker')
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
@@ -147,13 +199,15 @@ def main():
     parser.add_argument('--nm', default=NM)
     parser.add_argument('--run-seconds', type=int, default=30)
     parser.add_argument('--secondary-phy', choices=('1m', '2m'), default='1m')
+    parser.add_argument('--sync', action='store_true',
+                        help='ELF was built with --features sync; expect periodic reports')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     elf = args.elf.resolve()
     expected_secondary = 1 if args.secondary_phy == '1m' else 2
     metadata = {
         'probe': PROBE,
-        'round': 'extended scan',
+        'round': 'periodic sync' if args.sync else 'extended scan',
         'secondary_phy': expected_secondary,
         'peer': 'X2a advertiser on a separate board; not flashed by this runner',
     }
@@ -163,7 +217,8 @@ def main():
         metadata['elf_sha256'] = hashlib.sha256(image).hexdigest()
         (args.out / 'firmware.elf').write_bytes(image)
         nm_text = subprocess.check_output([args.nm, str(elf)], text=True)
-        symbols = symbols_from(nm_text)
+        required = SYMBOLS + (SYNC_SYMBOLS if args.sync else ())
+        symbols = symbols_from(nm_text, required)
         metadata['symbols'] = symbols
         # RUN_SECONDS_SYM lives in flash; read it through the ELF view.
         run_seconds = p3.embedded_u32(image, symbols['RUN_SECONDS_SYM'])
@@ -177,7 +232,7 @@ def main():
         while time.monotonic() < wait:
             time.sleep(max(0, wait - time.monotonic()))
 
-        stats = io.read32(symbols['STATS'], 48, args.out / 'stats.txt')
+        stats = io.read32(symbols['STATS'], STATS_WORDS, args.out / 'stats.txt')
         last = io.read32(symbols['EVENT_DATA'], EVENT_DATA_BYTES // 4,
                          args.out / 'event_data.txt')
         report_data = io.read32(symbols['REPORT_DATA'], 128,
@@ -186,7 +241,13 @@ def main():
         metadata['event_data'] = read_bytes(last).hex()
         metadata['report_data'] = read_bytes(report_data).hex()
         (args.out / 'stats.json').write_text(json.dumps(stats, indent=2) + '\n')
-        errors += evaluate(stats, read_bytes(last), expected_secondary, run_seconds)
+        if args.sync:
+            sync_data = read_bytes(io.read32(symbols['SYNC_DATA'], 60,
+                                             args.out / 'sync_data.txt'))
+            metadata['sync_data'] = sync_data[:128].hex()
+            errors += evaluate_sync(stats, sync_data, expected_secondary, run_seconds)
+        else:
+            errors += evaluate(stats, read_bytes(last), expected_secondary, run_seconds)
         metadata['errors'] = errors
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         errors.append(f'{type(error).__name__}: {error}')

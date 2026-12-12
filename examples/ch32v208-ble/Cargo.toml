@@ -21,6 +21,10 @@ entropy-raw = ["secure"]
 # the CH585 scanner has an on-air source. Not a BLE role claim.
 x2-ext-adv-beacon = []
 x2-ext-adv-beacon-2m = ["x2-ext-adv-beacon"]
+# Test fixture for capability-parity Phase 3: add SyncInfo to AUX_ADV_IND and
+# transmit one AUX_SYNC_IND per 160 ms round (periodic advertising train).
+x2-periodic-beacon = ["x2-ext-adv-beacon"]
+x2-periodic-beacon-2m = ["x2-periodic-beacon", "x2-ext-adv-beacon-2m"]
 # P0: LE Security Connections Just Works, bonding and the persisted bond list.
 # RustCrypto supplies the SMP AES-128 CMAC and P-256 ECDH; the RNG driver in
 # this example is seeded from measured ADC noise.
