@@ -43,6 +43,11 @@ compile_error!(
 #[cfg(all(feature = "ch573-rx-bit0-diag", feature = "ch573-rx-bit0-clear-diag"))]
 compile_error!("enable only one CH573 RX bit-0 diagnostic setting");
 
+#[cfg(all(feature = "multi-link", feature = "small-ram"))]
+compile_error!(
+    "`multi-link` needs the full-size HCI rings and cannot be combined with `small-ram`"
+);
+
 pub mod ota;
 pub mod rf;
 pub mod storage;

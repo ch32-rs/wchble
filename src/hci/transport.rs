@@ -8,9 +8,8 @@
 use core::cell::Cell;
 use core::convert::Infallible;
 
-use bt_hci::transport::{
-    PacketKind, PacketToController, PacketToHost, Transport as TransportTrait,
-};
+pub use bt_hci::transport::PacketKind;
+use bt_hci::transport::{PacketToController, PacketToHost, Transport as TransportTrait};
 use bt_hci::{FromHciBytesError, ReadHciError};
 use critical_section::Mutex as CsMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -27,11 +26,13 @@ const CONTROLLER_TO_HOST_CAPACITY: usize = 2;
 #[cfg(not(feature = "small-ram"))]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 4;
 
-/// Link slots the transport can attribute packets to. X3 first ships two;
-/// `small-ram` builds one, because each slot owns a full bridge of HCI rings.
+/// Link slots the transport can attribute packets to. `small-ram` builds one,
+/// the default builds two, and `multi-link` builds four for 1P+3C.
 #[cfg(feature = "small-ram")]
 pub const MAX_LINKS: usize = 1;
-#[cfg(not(feature = "small-ram"))]
+#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
+pub const MAX_LINKS: usize = 4;
+#[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]
 pub const MAX_LINKS: usize = 2;
 
 /// Identity of a link slot. The HCI handle is a protocol label, not identity:
@@ -411,6 +412,24 @@ pub fn try_receive_host_packet() -> Option<HostPacket> {
     HOST_TO_CONTROLLER.try_receive().ok()
 }
 
+/// Build a raw HCI command packet for a cooperative pump or example.
+///
+/// Returns `None` when the parameters do not fit the 255-byte packet with
+/// the three-octet command header (more than 252 parameter octets).
+pub fn command_packet(opcode: u16, params: &[u8]) -> Option<Packet> {
+    if params.len() > 252 {
+        return None;
+    }
+    let mut packet = Packet::empty(PacketKind::Cmd);
+    let [lo, hi] = opcode.to_le_bytes();
+    packet.bytes[0] = lo;
+    packet.bytes[1] = hi;
+    packet.bytes[2] = params.len() as u8;
+    packet.bytes[3..3 + params.len()].copy_from_slice(params);
+    packet.len = 3 + params.len();
+    Some(packet)
+}
+
 /// Push a Host→Controller packet without going through `Transport::write`.
 ///
 /// For cooperative pumps and diagnostics that have no async Host; production
@@ -655,6 +674,16 @@ mod tests {
             Packet::from_bytes(PacketKind::AclData, &[0; HCI_PACKET_CAPACITY + 1]).err(),
             Some(Error::PacketTooLarge)
         );
+    }
+
+    #[test]
+    fn command_packet_accepts_252_parameter_octets_only() {
+        let params = [0xa5u8; 252];
+        let packet = command_packet(0x2041, &params).unwrap();
+        assert_eq!(packet.len, 3 + 252);
+        assert_eq!(&packet.bytes[..3], &[0x41, 0x20, 252]);
+        assert_eq!(packet.bytes[3..], params);
+        assert!(command_packet(0x2041, &[0; 253]).is_none());
     }
 
     #[cfg(not(feature = "small-ram"))]

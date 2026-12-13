@@ -11,6 +11,8 @@ use hal::{rcc, time::Hertz};
 use qingke_rt::entry;
 use static_cell::StaticCell;
 use wchble::hci::connection::{ConnectionInfo, RadioRequest};
+#[cfg(feature = "cp")]
+use wchble::hci::transport::MAX_LINKS;
 use wchble::hci::SoftRunner;
 #[cfg(any(not(feature = "x2-ext-adv"), feature = "pp"))]
 use wchble::ll::conn::ConnectParams;
@@ -37,6 +39,8 @@ compile_error!("`pp` and `cp` are separate acceptance images; enable one");
 compile_error!("`x1b-2m` opens the Peripheral-only PHY procedure; Central links cannot claim 2M");
 #[cfg(all(feature = "x2-ext-adv", feature = "cp"))]
 compile_error!("`x2-ext-adv` coexistence currently uses the PP Peripheral scheduler");
+#[cfg(all(feature = "multi-link", feature = "hogp"))]
+compile_error!("`multi-link` drives three plain Central links; HOGP runs one HID cycle");
 
 #[cfg(feature = "x2-ext-adv")]
 mod beacon;
@@ -101,6 +105,10 @@ static mut TRACE: [u32; 128 * 8] = [0; 128 * 8];
 /// existing runner remain untouched.
 #[no_mangle]
 static mut SECURE_STATS: [u32; 16] = [0; 16];
+/// Multi-link scan evidence: per target index, peer address and matched UUID.
+#[cfg(feature = "multi-link")]
+#[no_mangle]
+static mut SCAN_MATCH: [u32; 12] = [0; 12];
 
 // X2a beacon evidence, written by the RF owner. `rounds` counts completed
 // primary+AUX pairs and `events` the whole extended advertising events (one
@@ -1821,10 +1829,15 @@ const CP_CONNECT_CHM: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x1f];
 const CP_CONNECT_HOP: u8 = 5;
 #[cfg(feature = "cp")]
 const CP_CONNECT_SCA: u8 = 0;
-/// Data-channel access addresses that pass `valid_access_address`; the second
-/// keeps the outbound link from colliding with a live inbound one.
+/// Data-channel access addresses that pass `valid_access_address`; one per
+/// possible Central link so an outbound link cannot collide with another.
 #[cfg(feature = "cp")]
-const CP_AAS: [(u32, u32); 2] = [(0x1234_5678, 0x0055_5555), (0x1a2b_3c4d, 0x0065_4321)];
+const CP_AAS: [(u32, u32); 4] = [
+    (0x1234_5678, 0x0055_5555),
+    (0x1a2b_3c4d, 0x0065_4321),
+    (0x2b3c_4d5e, 0x0067_89ab),
+    (0x3c4d_5e6f, 0x0079_abcd),
+];
 
 /// A1: a cached RPA matches when its resolved identity is in the accept list.
 #[cfg(feature = "cp")]
@@ -1861,7 +1874,7 @@ fn resolve_accept_identity(address: [u8; 6]) -> Option<(u8, [u8; 6])> {
 fn cp_prepare_initiator(
     soft: &mut SoftRunner,
     conn_buf: &mut CpConnInd,
-    used: [u32; 2],
+    used: &[u32],
     request: wchble::hci::runner::CreateConnRequest,
 ) -> Option<CpInitiator> {
     let (access_addr, crc_init) = CP_AAS
@@ -2121,7 +2134,8 @@ fn cp_scan_fragment<F: Future>(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     conn_buf: &mut CpConnInd,
     scan_channel: u8,
-    used: [u32; 2],
+    window_us: u32,
+    used: &[u32],
     initiator: &mut Option<CpInitiator>,
     mut app: Pin<&mut F>,
     app_stats: &host::HostStats,
@@ -2162,7 +2176,7 @@ fn cp_scan_fragment<F: Future>(
     }
     radio.set_channel(scan_channel).unwrap();
     let now = clock.now_us();
-    let until = now.wrapping_add(CP_SCAN_WINDOW_US);
+    let until = now.wrapping_add(window_us);
     let expires = earlier(finish, until.wrapping_add(CP_SCAN_CAPTURE_US));
     let mut out = CpScan::Idle;
     if let Some(packet) = cp_receive_scan(
@@ -2198,8 +2212,36 @@ fn cp_scan_fragment<F: Future>(
     out
 }
 
-/// X3.5 CP RF loop: one table holds the peripheral link(s) and the outbound
-/// central link, while background windows alternate advertising and scanning.
+/// Acknowledge Reset on every bridge; the RF owner has already stopped.
+#[cfg(feature = "cp")]
+fn cp_finish_reset(soft: &mut SoftRunner) {
+    soft.bridge.reset_finished();
+    for slot in 1..MAX_LINKS {
+        if let Some(bridge) = soft.link_bridge_mut(slot as u8) {
+            bridge.reset_finished();
+        }
+    }
+}
+
+/// First pending radio request across every link slot.
+#[cfg(feature = "cp")]
+fn cp_take_radio_request(soft: &mut SoftRunner) -> Option<RadioRequest> {
+    if let Some(request) = soft.bridge.take_radio_request() {
+        return Some(request);
+    }
+    for slot in 1..MAX_LINKS {
+        if let Some(request) = soft
+            .link_bridge_mut(slot as u8)
+            .and_then(|bridge| bridge.take_radio_request())
+        {
+            return Some(request);
+        }
+    }
+    None
+}
+
+/// X3.5 CP RF loop: one table holds the peripheral and outbound central links,
+/// while background windows alternate advertising and scanning.
 #[cfg(feature = "cp")]
 #[allow(clippy::too_many_arguments)]
 fn cp_loop<F: Future>(
@@ -2228,12 +2270,11 @@ fn cp_loop<F: Future>(
     // gap admitted after a switch.
     const ADV_SPAN_US: u32 = 900;
     const ADV_EXIT_US: u32 = 160;
-    const SCAN_SPAN_US: u32 = CP_SCAN_WINDOW_US + CP_SCAN_CAPTURE_US + 100;
     const SCAN_EXIT_US: u32 = 160;
     const SWITCH_GUARD_US: u32 = 300;
 
-    let mut links: LinkTable<CpLink<Ch585Aes>, 2> = LinkTable::new(SWITCH_GUARD_US);
-    let mut live: [Option<(LinkId, u32)>; 2] = [None; 2];
+    let mut links: LinkTable<CpLink<Ch585Aes>, MAX_LINKS> = LinkTable::new(SWITCH_GUARD_US);
+    let mut live: [Option<(LinkId, u32)>; MAX_LINKS] = [None; MAX_LINKS];
     let mut bg_work: Option<WorkId> = None;
     let mut bg_is_scan = false;
     let mut scan_bias = false;
@@ -2247,10 +2288,11 @@ fn cp_loop<F: Future>(
     while !reached(clock.now_us(), finish) {
         if bg_work.is_none() {
             let now = clock.now_us();
-            let want_scan = soft.scan_state().enabled
+            let scan_state = soft.scan_state();
+            let want_scan = scan_state.enabled
                 || soft.pending_connect().is_some()
                 || initiator.is_some();
-            let want_adv = soft.ll.adv.enabled && links.len() < 2;
+            let want_adv = soft.ll.adv.enabled && links.len() < MAX_LINKS;
             let scan_due = want_scan && reached(now, next_scan);
             let adv_due = want_adv && reached(now, next_adv);
             let scan = match (adv_due, scan_due) {
@@ -2264,10 +2306,16 @@ fn cp_loop<F: Future>(
             if scan_due || adv_due {
                 let start_us = now;
                 let window = if scan {
+                    // Honor the Host's scan window/interval: one 6 ms window
+                    // per pass leaves too little air time to find a peer.
+                    let span = u32::from(scan_state.window_slots)
+                        .saturating_mul(625)
+                        .max(CP_SCAN_WINDOW_US)
+                        .saturating_add(CP_SCAN_CAPTURE_US + 100);
                     BackgroundWindow {
                         kind: BackgroundKind::Scanning,
                         start_us,
-                        end_us: start_us.wrapping_add(SCAN_SPAN_US),
+                        end_us: start_us.wrapping_add(span),
                         exit_us: SCAN_EXIT_US,
                         priority: 0,
                     }
@@ -2343,13 +2391,10 @@ fn cp_loop<F: Future>(
                         let _ = links.complete(ticket, outcome);
                         stop(radio, clock);
                         let _ = links.reset();
-                        live = [None; 2];
+                        live = [None; MAX_LINKS];
                         initiator = None;
                         soft.clear_pending_connect();
-                        soft.bridge.reset_finished();
-                        if let Some(slot1) = soft.link_bridge_mut(1) {
-                            slot1.reset_finished();
-                        }
+                        cp_finish_reset(soft);
                         soft.reset_radio_stopped();
                         put(2, 2);
                         next_scan = clock.now_us();
@@ -2376,6 +2421,9 @@ fn cp_loop<F: Future>(
                 let mut connected = None;
                 if bg_is_scan {
                     let channel = cp_scan_channel(&mut scan_channel);
+                    let scan_window_us = u32::from(soft.scan_state().window_slots)
+                        .saturating_mul(625)
+                        .max(CP_SCAN_WINDOW_US);
                     if let CpScan::Connect(params, end) = cp_scan_fragment(
                         radio,
                         clock,
@@ -2383,10 +2431,10 @@ fn cp_loop<F: Future>(
                         rx,
                         conn_buf,
                         channel,
-                        [
-                            live[0].map_or(0, |(_, aa)| aa),
-                            live[1].map_or(0, |(_, aa)| aa),
-                        ],
+                        scan_window_us,
+                        &core::array::from_fn::<u32, MAX_LINKS, _>(|i| {
+                            live[i].map_or(0, |(_, aa)| aa)
+                        }),
                         &mut initiator,
                         app.as_mut(),
                         app_stats,
@@ -2437,7 +2485,10 @@ fn cp_loop<F: Future>(
                 }
                 inc(46);
                 if bg_is_scan {
-                    next_scan = clock.now_us().wrapping_add(1_000);
+                    let interval = u32::from(soft.scan_state().interval_slots)
+                        .saturating_mul(625)
+                        .max(1_000);
+                    next_scan = clock.now_us().wrapping_add(interval);
                 } else {
                     let interval_us = soft.adv_interval_us();
                     next_adv = clock.now_us().wrapping_add(interval_us);
@@ -2549,20 +2600,14 @@ fn cp_loop<F: Future>(
             Decision::Exhausted => break,
         }
         if links.is_empty() {
-            let request = soft
-                .bridge
-                .take_radio_request()
-                .or_else(|| soft.link_bridge_mut(1).and_then(|b| b.take_radio_request()));
+            let request = cp_take_radio_request(soft);
             if let Some(request) = request {
                 match request {
                     RadioRequest::Reset => {
                         stop(radio, clock);
-                        soft.bridge.reset_finished();
-                        if let Some(slot1) = soft.link_bridge_mut(1) {
-                            slot1.reset_finished();
-                        }
+                        cp_finish_reset(soft);
                         soft.reset_radio_stopped();
-                        live = [None; 2];
+                        live = [None; MAX_LINKS];
                         initiator = None;
                         soft.clear_pending_connect();
                         put(2, 2);

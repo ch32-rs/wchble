@@ -334,21 +334,36 @@ impl ExtAdvState {
     ///
     /// Returns `None` when disabled or `out` is too small.
     pub fn build_aux_adv_ind(&self, out: &mut [u8]) -> Option<usize> {
+        self.build_aux_adv_ind_with_sync(out, None)
+    }
+
+    /// AUX_ADV_IND with an optional SyncInfo field (periodic advertising).
+    pub fn build_aux_adv_ind_with_sync(
+        &self,
+        out: &mut [u8],
+        sync_info: Option<&[u8; 18]>,
+    ) -> Option<usize> {
         if !self.enabled {
             return None;
         }
-        let payload_len = self.aux_payload_len();
+        let ext_len = 9 + if sync_info.is_some() { 18 } else { 0 };
+        let payload_len = 1 + ext_len + self.data_len;
         let total = 2 + payload_len;
         if out.len() < total || payload_len > 255 {
             return None;
         }
         out[0] = 0x07 | if self.random_addr { 0x40 } else { 0 };
         out[1] = payload_len as u8;
-        out[2] = 0x09; // AdvMode 00b, Extended Header Length 9.
-        out[3] = 0x09; // Flags: AdvA | ADI.
+        out[2] = ext_len as u8; // AdvMode 00b, Extended Header Length
+        out[3] = 0x09 | if sync_info.is_some() { 0x20 } else { 0 }; // AdvA | ADI [| SyncInfo]
         out[4..10].copy_from_slice(&self.own_addr);
         out[10..12].copy_from_slice(&self.adi());
-        out[12..total].copy_from_slice(&self.data[..self.data_len]);
+        let mut at = 12;
+        if let Some(info) = sync_info {
+            out[at..at + 18].copy_from_slice(info);
+            at += 18;
+        }
+        out[at..at + self.data_len].copy_from_slice(&self.data[..self.data_len]);
         Some(total)
     }
 
@@ -369,6 +384,180 @@ impl ExtAdvState {
             }
         }
         false
+    }
+}
+
+/// Max periodic AdvData: AUX_SYNC_IND payload 255 minus the extended header.
+pub const PERIODIC_ADV_DATA_MAX: usize = 250;
+
+/// Periodic advertising set 0 (HCI 0x203e/0x203f/0x2040).
+///
+/// The train's SyncInfo is built by the controller; the offset to the first
+/// AUX_SYNC_IND is a controller choice, not an HCI parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PeriodicAdvState {
+    pub configured: bool,
+    pub enabled: bool,
+    /// Periodic interval in 1.25 ms units.
+    pub interval_slots: u16,
+    /// HCI properties: bit6 = include TxPower in the extended header
+    /// (`PeriodicAdvProps` / Core 7.8.61).
+    pub properties: u16,
+    /// Include ADI in `AUX_SYNC_IND` (Core 5.3+ `Enable` bit 1).
+    pub include_adi: bool,
+    /// SID copied from the extended advertising set.
+    pub adv_sid: u8,
+    pub did: u16,
+    pub own_addr: [u8; 6],
+    pub random_addr: bool,
+    pub tx_power: i8,
+    /// Offset from the AUX_ADV_IND start to the first AUX_SYNC_IND.
+    pub sync_offset_us: u32,
+    /// Access address and CRC init announced in SyncInfo.
+    pub access_addr: u32,
+    pub crc_init: u32,
+    /// Channel map for the periodic train (bits 0..36).
+    pub channel_map: [u8; 5],
+    pub event_counter: u16,
+    pub data_len: usize,
+    pub data: [u8; PERIODIC_ADV_DATA_MAX],
+}
+
+impl Default for PeriodicAdvState {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            enabled: false,
+            interval_slots: 80, // 100 ms
+            properties: 0,
+            include_adi: true,
+            adv_sid: 0,
+            did: 0,
+            own_addr: [0; 6],
+            random_addr: true,
+            tx_power: 0,
+            sync_offset_us: 5_000,
+            access_addr: 0x1234_5678,
+            crc_init: 0x12_3456,
+            channel_map: [0xff, 0xff, 0xff, 0xff, 0x1f],
+            event_counter: 0,
+            data_len: 0,
+            data: [0; PERIODIC_ADV_DATA_MAX],
+        }
+    }
+}
+
+impl PeriodicAdvState {
+    pub fn adi(&self) -> [u8; 2] {
+        (((self.adv_sid as u16) << 12) | (self.did & 0x0fff)).to_le_bytes()
+    }
+
+    pub fn interval_us(&self) -> u32 {
+        u32::from(self.interval_slots) * 1_250
+    }
+
+    /// Assemble periodic data (same operation semantics as 7.8.54).
+    pub fn append_periodic_data(&mut self, op: DataOp, bytes: &[u8]) -> Result<(), DataError> {
+        let base = match op {
+            DataOp::First | DataOp::Complete => 0,
+            DataOp::Intermediate | DataOp::Last => self.data_len,
+        };
+        let total = base + bytes.len();
+        if total > PERIODIC_ADV_DATA_MAX {
+            return Err(DataError::Capacity);
+        }
+        self.data[base..total].copy_from_slice(bytes);
+        self.data_len = total;
+        Ok(())
+    }
+
+    /// SyncInfo for the next AUX_SYNC_IND, or None when not enabled or the
+    /// offset does not fit the 13-bit field.
+    pub fn sync_info(&self) -> Option<[u8; 18]> {
+        if !self.enabled || self.interval_slots < 0x0006 {
+            return None;
+        }
+        let (offset, units_300us) = if self.sync_offset_us <= 8_191 * 30 {
+            (self.sync_offset_us / 30, false)
+        } else if self.sync_offset_us / 300 <= 8_191 {
+            (self.sync_offset_us / 300, true)
+        } else {
+            return None;
+        };
+        Some(
+            crate::ll::sync::SyncInfo {
+                offset: offset as u16,
+                offset_units_300us: units_300us,
+                offset_adjust: false,
+                interval_slots: self.interval_slots,
+                channel_map: self.channel_map,
+                sca: 0,
+                access_addr: self.access_addr,
+                crc_init: self.crc_init,
+                event_counter: self.event_counter,
+            }
+            .encode(),
+        )
+    }
+
+    /// Build one AUX_SYNC_IND (optional ADI and TxPower, periodic data).
+    pub fn build_aux_sync_ind(&self, out: &mut [u8]) -> Option<usize> {
+        if !self.enabled {
+            return None;
+        }
+        let include_tx_power = self.properties & 0x0040 != 0;
+        let has_hdr = self.include_adi || include_tx_power;
+        let ext_len = if has_hdr {
+            1 + if self.include_adi { 2 } else { 0 } + if include_tx_power { 1 } else { 0 }
+        } else {
+            0
+        };
+        let payload_len = 1 + ext_len + self.data_len;
+        let total = 2 + payload_len;
+        if out.len() < total || payload_len > 255 {
+            return None;
+        }
+        out[0] = 0x07 | if self.random_addr { 0x40 } else { 0 };
+        out[1] = payload_len as u8;
+        out[2] = ext_len as u8;
+        let mut at = 3;
+        if has_hdr {
+            out[at] =
+                if self.include_adi { 0x08 } else { 0 } | if include_tx_power { 0x40 } else { 0 };
+            at += 1;
+            if self.include_adi {
+                out[at..at + 2].copy_from_slice(&self.adi());
+                at += 2;
+            }
+            if include_tx_power {
+                out[at] = self.tx_power as u8;
+                at += 1;
+            }
+        }
+        out[at..at + self.data_len].copy_from_slice(&self.data[..self.data_len]);
+        Some(total)
+    }
+
+    /// Channel for one periodic event (CSA #2 with the event counter).
+    pub fn channel(&self, event_counter: u16) -> Option<u8> {
+        crate::ll::sync::SyncInfo {
+            offset: 0,
+            offset_units_300us: false,
+            offset_adjust: false,
+            interval_slots: self.interval_slots,
+            channel_map: self.channel_map,
+            sca: 0,
+            access_addr: self.access_addr,
+            crc_init: self.crc_init,
+            event_counter,
+        }
+        .channel(event_counter)
+    }
+
+    /// Count one transmitted periodic packet.
+    pub fn packet_sent(&mut self) {
+        self.event_counter = self.event_counter.wrapping_add(1);
     }
 }
 
@@ -680,6 +869,61 @@ mod tests {
         assert_eq!(s.build_adv_ext_ind(&mut out, 0), None);
         assert_eq!(s.build_aux_adv_ind(&mut out), None);
         assert!(!s.round_done(0));
+    }
+
+    #[test]
+    fn periodic_sync_info_and_aux_sync_ind() {
+        let mut p = PeriodicAdvState::default();
+        p.enabled = true;
+        p.configured = true;
+        p.adv_sid = 3;
+        p.did = 0x123;
+        p.own_addr = [1, 2, 3, 4, 5, 0xc6];
+        p.tx_power = -7;
+        p.properties = 0x0040; // Include TxPower
+        p.data_len = 2;
+        p.data[..2].copy_from_slice(&[0xaa, 0xbb]);
+
+        let info = crate::ll::sync::SyncInfo::parse(&p.sync_info().unwrap());
+        assert_eq!(info.offset_us(), 4_980, "offset quantized to 30 µs");
+        assert_eq!(info.interval_us(), 100_000);
+        assert_eq!(info.access_addr, p.access_addr);
+        assert_eq!(info.channel(0), p.channel(0));
+
+        let mut out = [0u8; 32];
+        let total = p.build_aux_sync_ind(&mut out).unwrap();
+        assert_eq!(out[0], 0x47, "TxAdd set");
+        assert_eq!(out[2], 4, "ExtHdrLen: flags + ADI + TxPower");
+        assert_eq!(out[3], 0x48, "ADI | TxPower");
+        assert_eq!(&out[4..6], &p.adi());
+        assert_eq!(out[6], (-7i8) as u8);
+        assert_eq!(&out[7..total], &[0xaa, 0xbb]);
+        assert_eq!(total, 9);
+
+        // Without the property the TxPower octet disappears.
+        p.properties = 0;
+        let total = p.build_aux_sync_ind(&mut out).unwrap();
+        assert_eq!(out[3], 0x08);
+        assert_eq!(&out[6..total], &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn periodic_sync_info_respects_offset_units_and_limits() {
+        let mut p = PeriodicAdvState::default();
+        p.enabled = true;
+        // 8191 * 30 = 245,730 µs is the largest 30 µs offset.
+        p.sync_offset_us = 245_730;
+        let info = crate::ll::sync::SyncInfo::parse(&p.sync_info().unwrap());
+        assert!(!info.offset_units_300us);
+        assert_eq!(info.offset_us(), 245_730);
+        p.sync_offset_us = 245_760;
+        let info = crate::ll::sync::SyncInfo::parse(&p.sync_info().unwrap());
+        assert!(info.offset_units_300us);
+        assert_eq!(info.offset, 819);
+        p.sync_offset_us = 8191 * 300 + 300;
+        assert_eq!(p.sync_info(), None);
+        p.enabled = false;
+        assert_eq!(p.sync_info(), None);
     }
 
     #[test]

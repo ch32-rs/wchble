@@ -152,6 +152,39 @@ fn insert_two_links_and_reject_a_third() {
 }
 
 #[test]
+#[cfg(feature = "multi-link")]
+fn four_link_table_fills_and_arbitrates_by_priority() {
+    let mut table = LinkTable::<FakeLink, 4>::new(GUARD);
+    let ids = [
+        table
+            .insert(FakeLink::new(1_000, 5_000, 6_000, 50_000).priority(3))
+            .unwrap(),
+        table
+            .insert(FakeLink::new(1_000, 5_000, 6_000, 50_000).priority(0))
+            .unwrap(),
+        table
+            .insert(FakeLink::new(1_000, 5_000, 6_000, 50_000).priority(2))
+            .unwrap(),
+        table
+            .insert(FakeLink::new(1_000, 5_000, 6_000, 50_000).priority(1))
+            .unwrap(),
+    ];
+    for (slot, id) in ids.iter().enumerate() {
+        assert_eq!(id.slot(), slot as u8);
+    }
+    assert_eq!(table.len(), 4);
+    assert_eq!(
+        table.insert(FakeLink::new(1, 2, 3, 4)),
+        Err(InsertError::Full)
+    );
+    // Lowest priority number wins when prepare times tie.
+    match table.select(1_000, 100_000) {
+        Decision::Run { ticket, .. } => assert_eq!(ticket.id().slot(), 1),
+        other => panic!("expected Run, got {other:?}"),
+    }
+}
+
+#[test]
 fn select_waits_for_prepare_then_issues_one_ticket() {
     let mut table = table();
     let id = insert(&mut table, FakeLink::new(1_000, 2_000, 3_000, 50_000));

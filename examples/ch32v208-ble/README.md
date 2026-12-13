@@ -319,6 +319,39 @@ local-only under `local-docs/results/ch32v208-gatt-20261206/`.
 `update_data_length(251, 2120)` on accept; `--features 2m` reports
 `LE 2M PHY` and requests `set_phy(Le2M)`. Both are off by default.
 
+## Test fixture: X2a extended beacon (2026-12-12)
+
+`--features x2-ext-adv-beacon` (or `x2-ext-adv-beacon-2m`) replaces the Host
+and link path with the X2a extended advertising beacon: `ADV_EXT_IND` on
+37/38/39 and an `AUX_ADV_IND` 600 µs later on a rotating data channel, every
+160 ms, carrying the 128-byte marker used by
+[`ch585-ext-scan`](../ch585-ext-scan/README.md). It builds the PDUs through
+the shared `wchble::ll::adv::ExtAdvState` and schedules both packets with
+`tx_basic`, so the AUX gap is the AuxPtr offset the scanner expects.
+
+`--features x2-periodic-beacon` (or `x2-periodic-beacon-2m`) additionally
+builds a periodic train: the `AUX_ADV_IND` of the last primary channel
+carries `SyncInfo`, and one `AUX_SYNC_IND` (128-slot / 160 ms interval,
+announced AA/CRC/channel) follows it 4.98 ms later. The train sends exactly
+one packet per 160 ms round, which is what a syncing receiver expects.
+
+This exists only to give the CH585 scanner a second radio; it is not a
+CH32V208 Host/role claim and has no HCI surface. `X2STATS` (`llvm-nm` on the
+ELF) is 12 words: 0 stage (1 = running), 1 rounds, 2 primary TX ok, 3 AUX TX
+ok, 4 primary errors, 5 AUX errors, 6 last AUX channel, 7 last AUX PHY,
+8 periodic TX ok, 9 last periodic channel, 10 last periodic event counter,
+11 last periodic TX error code (0 none, 1 busy, 2 late, 3 timeout). Do not
+`wlink dump` the running board: WCH-Link activity disturbs this radio.
+
+The 2026-12-12 final round flashed image `cc81f78c…` (1M) / `6e001e1e…` (2M)
+for the plain beacon, and `050d31af…` / `625296d7…` for the periodic beacon;
+the CH585 scanner reported the marker byte-for-byte and established periodic
+sync on both PHYs. The default image (`d45396ed…`) was restored afterwards.
+Every primary PDU is retransmitted at LE 1M explicitly: an AUX at 2M leaves
+the radio on the secondary PHY, and the next primary would otherwise go out at
+2M. That defect existed from the first 2M beacon and was fixed on 2026-12-12
+after the per-channel counters showed zero extended primaries on 38/39.
+
 ## DLE milestone (2026-12-07)
 
 Image SHA256 `325a911a299fdb6818a00b43deb155a9bd6e5fb407074f420604cdb1a56a2406`
