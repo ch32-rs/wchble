@@ -14,12 +14,12 @@ grade and gap for each row.
 
 | Chip / feature | Backend | Example and evidence entry | Roadmap |
 | --- | --- | --- | --- |
-| CH32V208 / `ch32v208` | [ch32v208.rs](src/rf/family/ch32v208.rs) | [RF smoke](examples/ch32v208-rf-smoke/README.md); [Trouble advertising](examples/ch32v208-trouble-adv/); [shared link + NUS GATT](examples/ch32v208-ble/README.md) | No dedicated roadmap currently identified |
+| CH32V208 / `ch32v208` | [ch32v208.rs](src/rf/family/ch32v208.rs) | [RF smoke](examples/ch32v208-rf-smoke/README.md); [Trouble advertising](examples/ch32v208-trouble-adv/); [shared link + NUS GATT](examples/ch32v208-ble/README.md); [DTM TX fixture](examples/ch32v208-dtm/README.md) | No dedicated roadmap currently identified |
 | CH571 | No separate backend feature | No current CH571 board or acceptance implied | No active roadmap identified |
 | CH572 / `ch572` | [ch572.rs](src/rf/family/ch572.rs) (stub) | No CH572 on-target example in this repository; not the connected CH573 board | No active roadmap identified |
 | CH573 / `ch573` | [ch573.rs](src/rf/family/ch573.rs) | [RF smoke](examples/ch573-rf-smoke/README.md), [observer](examples/ch573-observer/README.md), [peripheral](examples/ch573-peripheral/README.md), [Trouble advertising / Host connection](examples/ch573-trouble-adv/README.md); [P4 status / P5](BACKLOG.md#ch573-p4--experimental-delivery-and-remaining-acceptance) | CH573 local roadmap below |
 | CH582M / `ch583` | [ch583.rs](src/rf/family/ch583.rs) | [CH582M RF smoke](examples/ch582-rf-smoke/README.md); this board result does not independently validate every CH583 variant | No dedicated roadmap currently identified |
-| CH585 / `ch585` | [ch585.rs](src/rf/family/ch585.rs) | [RF smoke](examples/ch585-rf-smoke/README.md), [Trouble GATT](examples/ch585-trouble-gatt/README.md), [central](examples/ch585-central/README.md); [BACKLOG](BACKLOG.md) | CH585 local roadmap below |
+| CH585 / `ch585` | [ch585.rs](src/rf/family/ch585.rs) | [RF smoke](examples/ch585-rf-smoke/README.md), [Trouble GATT](examples/ch585-trouble-gatt/README.md), [central](examples/ch585-central/README.md), [extended scanner](examples/ch585-ext-scan/README.md), [DTM](examples/ch585-dtm/README.md); [BACKLOG](BACKLOG.md) | CH585 local roadmap below |
 | CH592 / `ch592` | [ch592.rs](src/rf/family/ch592.rs) | [RF smoke](examples/ch592-rf-smoke/README.md) | No dedicated roadmap currently identified |
 | CH595 / `ch595` | [ch595.rs](src/rf/family/ch595.rs) (stub) | No CH595 on-target example in this repository | No dedicated roadmap currently identified |
 
