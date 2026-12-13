@@ -993,6 +993,11 @@ impl SoftRunner {
         self.test_mode.map(|t| t.stop_requested).unwrap_or(false)
     }
 
+    /// True while an HCI Reset is waiting for the RF owner and its slots.
+    pub fn reset_pending(&self) -> bool {
+        self.reset_pending
+    }
+
     /// Increment the Test End counter after a CRC-OK RX or a finished TX.
     pub fn dtm_note_packet(&mut self) {
         if let Some(dtm) = self.test_mode.as_mut() {
@@ -1082,7 +1087,14 @@ impl SoftRunner {
     }
 
     fn le_test_end(&mut self) -> [u8; 2] {
-        let count = self.test_mode.map(|t| t.count).unwrap_or(0);
+        // Core §7.8.30: Num_Packets counts received packets; a transmitter
+        // test reports 0x0000. EVT returns its TX count instead — we follow
+        // Core and keep the TX count in the fixture's STATS.
+        let count = self
+            .test_mode
+            .filter(|t| t.config.mode == DtmMode::Rx)
+            .map(|t| t.count)
+            .unwrap_or(0);
         // Keep the mode with stop_requested until the RF owner acks, so Enable
         // Adv/Scan stays Command Disallowed through the last on-air packet.
         if let Some(dtm) = self.test_mode.as_mut() {
@@ -3550,6 +3562,11 @@ impl SoftRunner {
         }
         if p[0] != 0 {
             return HCI_UNKNOWN_ADV_IDENTIFIER;
+        }
+        // This writes the shared random address that scanning and initiating
+        // resolve; refuse while those roles own it (§7.8.4 spirit).
+        if self.scan.enabled || self.ext_scan.enabled || self.pending_connect.is_some() {
+            return HCI_COMMAND_DISALLOWED;
         }
         self.random_addr = Some([p[1], p[2], p[3], p[4], p[5], p[6]]);
         // A live set picks the new address up immediately (Core 7.8.52).
@@ -7545,6 +7562,11 @@ mod tests {
             runner.serve_one().await;
             expect_command_complete(0x2005, HCI_COMMAND_DISALLOWED, &[]);
 
+            // 0x2035 writes the same shared random address; refuse it too.
+            inject_cmd(0x2035, &[0, 0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x22]);
+            runner.serve_one().await;
+            expect_command_complete(0x2035, HCI_COMMAND_DISALLOWED, &[]);
+
             let fal = [0u8, 1, 2, 3, 4, 5, 0];
             inject_cmd(0x2011, &fal);
             runner.serve_one().await;
@@ -7576,6 +7598,11 @@ mod tests {
             expect_command_status(0x200d, HCI_SUCCESS);
             assert!(!runner.ext_scan_state().enabled);
             assert!(runner.pending_connect().is_some());
+
+            // 0x2035 is refused while initiating.
+            inject_cmd(0x2035, &[0, 0xC1, 0xFF, 0xEE, 0x00, 0x00, 0x22]);
+            runner.serve_one().await;
+            expect_command_complete(0x2035, HCI_COMMAND_DISALLOWED, &[]);
 
             // Extended Adv also refuses Set Random Address.
             inject_cmd(0x200e, &[]);
@@ -8553,6 +8580,16 @@ mod tests {
             assert_eq!(cfg.ble_channel, 38);
             assert_eq!(cfg.length, 10);
             assert_eq!(cfg.payload_type, 1);
+
+            // TX Test End reports 0x0000 (Core §7.8.30), not the TX count.
+            runner.dtm_note_packet();
+            runner.dtm_note_packet();
+            runner.dtm_note_packet();
+            inject_cmd(0x201f, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+            runner.dtm_ack_stopped();
+            assert!(!runner.dtm_active());
         });
     }
 
@@ -8612,6 +8649,7 @@ mod tests {
             expect_command_complete(0x201d, HCI_SUCCESS, &[]);
             inject_cmd(0x0c03, &[]);
             assert!(runner.pump_once());
+            assert!(runner.reset_pending());
             assert!(runner.dtm_stop_requested());
             assert!(transport::try_receive_controller_packet().is_none());
             runner.dtm_ack_stopped();
@@ -8621,6 +8659,7 @@ mod tests {
             assert!(runner.pump_once());
             expect_command_complete(0x0c03, HCI_SUCCESS, &[]);
             assert!(!runner.dtm_active());
+            assert!(!runner.reset_pending());
         });
     }
 }

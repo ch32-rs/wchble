@@ -335,17 +335,28 @@ fn main() -> ! {
         }
     }
 
-    let (end_ok, end_count) = command(&mut soft, 0x201f, &[]);
-    if !end_ok {
-        inc(COMMAND_FAIL);
+    if soft.reset_pending() {
+        // Reset supersedes Test End: retire the radio and the bridge so the
+        // Runner can emit 0x0c03, then finish the finite run.
+        if !stop(&mut radio, &clock) {
+            park();
+        }
+        soft.dtm_ack_stopped();
+        soft.bridge.reset_finished();
+        soft.pump_once();
+    } else {
+        let (end_ok, end_count) = command(&mut soft, 0x201f, &[]);
+        if !end_ok {
+            inc(COMMAND_FAIL);
+        }
+        put(TEST_END_COUNT, u32::from(end_count));
+        if !stop(&mut radio, &clock) {
+            park();
+        }
+        // Test End keeps SoftRunner busy until the RF owner acks the stop.
+        soft.dtm_ack_stopped();
+        soft.pump_once();
     }
-    put(TEST_END_COUNT, u32::from(end_count));
-    if !stop(&mut radio, &clock) {
-        park();
-    }
-    // Test End keeps SoftRunner busy until the RF owner acks the stop.
-    soft.dtm_ack_stopped();
-    soft.pump_once();
     // Restore whitening default for any later smoke reuse of this image.
     radio.set_whiten_disabled(false);
 

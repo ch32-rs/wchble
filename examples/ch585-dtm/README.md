@@ -33,6 +33,8 @@ python3 tools/dtm.py --out /tmp/ch585-dtm-run \
 - No vendor `0xFFxx` power / PA / LNA / single-carrier.
 - No Coded PHY DTM.
 - TX_FINISH alone is not an air pass; the RX board's CRC-OK / Test End count is.
+- TX tests return `Test End = 0x0000` (Core §7.8.30). WCH EVT returns its TX
+  count instead; this image keeps the TX count in `STATS.TX_COUNT`.
 
 ## STATS
 

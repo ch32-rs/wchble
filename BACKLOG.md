@@ -1402,6 +1402,18 @@ Host tests: `cargo test --features ch585,controller` 589 passed.
     2M (`/tmp/ch585-dtm-2m-r2`) CH585 `53f0674e785dd960…`, V208
     `be21245eb43f1767…`; `rx_ok=25831`, `crc_err=114`, `end=25831`.
     Smoke restored both rounds; V208 default `7945e318…` restored after.
+  - Codex round on `4af2a43` (review: `local-docs/tmp/pr57-phase4-codex-review.md`):
+    fixed TX `Test End` to report `0x0000` (Core §7.8.30; EVT returns its TX
+    count — documented divergence), the example now retires `bridge.reset_finished`
+    for Reset-during-DTM, and `0x2035` refuses while scan/initiating owns the
+    shared random address. Retest: 1M (`/tmp/ch585-dtm-1m-r4`) CH585
+    `63cded2c766a41b2…` → `rx_ok=17525`, `end=17525`; 2M (`/tmp/ch585-dtm-2m-r3`)
+    CH585 `21aa9951a63b30bc…` → `rx_ok=25961`, `end=25961`; V208 TX binaries
+    unchanged (`9c383225…` / `be21245e…`). Host suite 590.
+  - Remaining known divergence (kept by decision): `LE Test End` Command
+    Complete is emitted before the RF owner's stop ack; subsequent radio
+    enables stay Command Disallowed until `dtm_ack_stopped`. A strict tester
+    may expect the CC only after the stop.
 - [ ] **UART / USB H4 HCI transport.** SoftRunner+probe is the Phase 4 gate;
   EVT-style UART1 @ 115200 H4 is deferred.
 - [ ] **Vendor `0xFFxx` DTM extensions.** Power / XT32M / single-carrier / PA /
