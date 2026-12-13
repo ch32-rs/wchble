@@ -1410,6 +1410,11 @@ Host tests: `cargo test --features ch585,controller` 589 passed.
     `63cded2c766a41b2…` → `rx_ok=17525`, `end=17525`; 2M (`/tmp/ch585-dtm-2m-r3`)
     CH585 `21aa9951a63b30bc…` → `rx_ok=25961`, `end=25961`; V208 TX binaries
     unchanged (`9c383225…` / `be21245e…`). Host suite 590.
+  - Final review pass: `LE Test End` outside a running test now returns
+    `Command Disallowed` (Core §7.8.30; EVT returns success with 0 —
+    documented divergence). Final gate 1M (`/tmp/ch585-dtm-1m-r5`) CH585
+    `953a7512cb3692f5…` → `rx_ok=17515`, `end=17515`; 2M (`/tmp/ch585-dtm-2m-r4`)
+    CH585 `e0423940ebbe5400…` → `rx_ok=25747`, `end=25747`.
   - Remaining known divergence (kept by decision): `LE Test End` Command
     Complete is emitted before the RF owner's stop ack; subsequent radio
     enables stay Command Disallowed until `dtm_ack_stopped`. A strict tester

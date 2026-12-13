@@ -1086,21 +1086,23 @@ impl SoftRunner {
         Ok(&[])
     }
 
-    fn le_test_end(&mut self) -> [u8; 2] {
-        // Core §7.8.30: Num_Packets counts received packets; a transmitter
-        // test reports 0x0000. EVT returns its TX count instead — we follow
+    fn le_test_end(&mut self) -> Result<[u8; 2], u8> {
+        // Core §7.8.30: Test End outside a running test is Command Disallowed.
+        // Num_Packets counts received packets; a transmitter test reports
+        // 0x0000. EVT instead returns success with its TX count — we follow
         // Core and keep the TX count in the fixture's STATS.
-        let count = self
-            .test_mode
-            .filter(|t| t.config.mode == DtmMode::Rx)
-            .map(|t| t.count)
-            .unwrap_or(0);
+        let Some(dtm) = self.test_mode.as_mut() else {
+            return Err(HCI_COMMAND_DISALLOWED);
+        };
+        let count = if dtm.config.mode == DtmMode::Rx {
+            dtm.count
+        } else {
+            0
+        };
         // Keep the mode with stop_requested until the RF owner acks, so Enable
         // Adv/Scan stays Command Disallowed through the last on-air packet.
-        if let Some(dtm) = self.test_mode.as_mut() {
-            dtm.stop_requested = true;
-        }
-        count.to_le_bytes()
+        dtm.stop_requested = true;
+        Ok(count.to_le_bytes())
     }
 
     /// RL edits are only blocked while resolution is enabled (HCI §7.8.38–40).
@@ -2716,13 +2718,21 @@ impl SoftRunner {
             }
             0x201e => Err(HCI_INVALID_PARAMETERS),
             0x201f if params.is_empty() => {
-                let count = self.le_test_end();
-                self.log_command(opcode, HCI_SUCCESS);
-                self.pending_reply = Some(transport::command_complete_packet(
-                    opcode,
-                    HCI_SUCCESS,
-                    &count,
-                ));
+                match self.le_test_end() {
+                    Ok(count) => {
+                        self.log_command(opcode, HCI_SUCCESS);
+                        self.pending_reply = Some(transport::command_complete_packet(
+                            opcode,
+                            HCI_SUCCESS,
+                            &count,
+                        ));
+                    }
+                    Err(status) => {
+                        self.log_command(opcode, status);
+                        self.pending_reply =
+                            Some(error_command_complete(opcode, status, params));
+                    }
+                }
                 return;
             }
             0x201f => Err(HCI_INVALID_PARAMETERS),
@@ -8529,9 +8539,10 @@ mod tests {
         let mut runner = SoftRunner::new();
 
         pollster::block_on(async {
+            // Test End outside a running test is Command Disallowed (§7.8.30).
             inject_cmd(0x201f, &[]);
             runner.serve_one().await;
-            expect_command_complete(0x201f, HCI_SUCCESS, &[0, 0]);
+            expect_command_complete(0x201f, HCI_COMMAND_DISALLOWED, &[]);
 
             inject_cmd(0x201d, &[40]);
             runner.serve_one().await;
