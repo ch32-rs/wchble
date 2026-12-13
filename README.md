@@ -238,6 +238,14 @@ CoreBluetooth sees `wchble` (`RSSI ≈ -54`) via
 `examples/ch32v208-trouble-adv/tools/scan_wchble.swift`. Next: SCAN_RSP /
 connections (Phase C).
 
+**BLE capability parity Phases 1–4** (2026-12-13): merged in PR #57. The
+branch adds a four-slot 1P+3C link table (`multi-link`; host-tested, CH585
+board round peer-limited), extended scanning and periodic sync on CH585
+(board-verified against CH32V208 fixtures), and SoftRunner LE Direct Test
+Mode (CH585 RX vs V208 TX, 1M/2M). Capability grades and open items:
+[docs/ble-capability-parity.md](docs/ble-capability-parity.md) and
+[`BACKLOG.md`](BACKLOG.md).
+
 ## License
 
 Apache-2.0. See `LICENSE-APACHE`.

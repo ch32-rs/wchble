@@ -23,12 +23,15 @@ With `--features sync` the scanner also creates periodic sync: it takes the
 `SyncInfo` from the first `ADV_EXT_IND`/`AUX_ADV_IND` that carries one, sends
 `LE Periodic Advertising Create Sync` (0x2044), and then receives
 `AUX_SYNC_IND` on the announced channel/AA/CRC instead of continuing to scan.
-Board-verified on 2026-12-12 (`f231d5c5…`) against the V208 periodic beacon
-fixture (`examples/ch32v208-ble --features x2-periodic-beacon[-2m]`): 181 (1M,
-0 misses) and 148 (2M, 1 miss) periodic reports over a 30 s run, with the
-`Data` field of the actual HCI `LE Periodic Advertising Report` (0x0f) event
-matching the 128-byte X2a marker byte-for-byte. nRF Connect was not used as a
-second peer.
+Board-verified on 2026-12-12 (`f52bd484…`, final round after the Codex fixes)
+against the V208 periodic beacon fixture
+(`examples/ch32v208-ble --features x2-periodic-beacon[-2m]`): 165 (1M, 0
+misses) and 175 (2M, 4 misses) periodic reports over a 30 s run with
+`Periodic_Advertising_Interval` 128, and the `Data` field of the actual HCI
+`LE Periodic Advertising Report` (0x0f) event matching the 128-byte X2a
+marker byte-for-byte. Earlier rounds are kept in
+`local-docs/results/ch585-periodic-sync-20261212.md`. nRF Connect was not used
+as a second peer.
 
 ## Behaviour
 

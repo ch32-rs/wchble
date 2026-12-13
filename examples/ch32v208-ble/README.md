@@ -343,10 +343,11 @@ ok, 4 primary errors, 5 AUX errors, 6 last AUX channel, 7 last AUX PHY,
 11 last periodic TX error code (0 none, 1 busy, 2 late, 3 timeout). Do not
 `wlink dump` the running board: WCH-Link activity disturbs this radio.
 
-The 2026-12-12 final round flashed image `cc81f78c…` (1M) / `6e001e1e…` (2M)
-for the plain beacon, and `050d31af…` / `625296d7…` for the periodic beacon;
-the CH585 scanner reported the marker byte-for-byte and established periodic
-sync on both PHYs. The default image (`d45396ed…`) was restored afterwards.
+The 2026-12-12 final plain-beacon round flashed image `cc81f78c…` (1M) /
+`6e001e1e…` (2M); the periodic-sync rounds used `050d31af…` / `625296d7…`
+initially and `799e93e9…` / `b1638fb9…` after the Codex fixes. The CH585
+scanner reported the marker byte-for-byte and established periodic sync on
+both PHYs. The default image (`d45396ed…`) was restored afterwards.
 Every primary PDU is retransmitted at LE 1M explicitly: an AUX at 2M leaves
 the radio on the secondary PHY, and the next primary would otherwise go out at
 2M. That defect existed from the first 2M beacon and was fixed on 2026-12-12

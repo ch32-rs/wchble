@@ -1,7 +1,7 @@
 # BLE capability parity: WCH EVT examples vs wchble
 
-Status: 2026-12-12. Baseline: `main` @ `dfdbd82`. Work branch:
-`ble-capability-parity`.
+Status: 2026-12-13. Baseline: `main` @ `16ec2dc` (merge of PR #57). The phase
+work was developed on `ble-capability-parity` and merged on 2026-12-13.
 
 This document maps the BLE capability surface of the WCH official EVT
 examples to what this repository actually implements. It is deliberately
@@ -73,7 +73,7 @@ claim that every chip has the RAM to hold it in wchble.
 | Extended advertising (primary + AUX) | CH585 has no dedicated folder; `SYNC_ADV` uses periodic; vendor library supports extended sets | `ADV_EXT_IND` + `AUX_ADV_IND`; secondary PHY selectable | `board-verified` one set, non-connectable, non-scannable, 1M/2M AUX (`src/ll/adv.rs` `ExtAdvState`, `examples/ch585-trouble-gatt --features x2-ext-adv`) | No connectable/scannable ext set; no AUX chain |
 | Extended scanning | `SYNC_SCAN/APP/observer.c`; vendor `GAPRole_ObserverStartDiscovery` with extended info | Scans extended advertising, reads `periodicAdvInterval`, creates sync | `board-verified` on CH585 (2026-12-12, post-re-review round): 0x2041/0x2042, extended-header/AuxPtr parsing and 0x0d reports (`src/ll/scan.rs`, `src/hci/runner.rs`, `examples/ch585-ext-scan`); the `Data` field of the HCI event matched the 128-byte X2a marker on 1M (38/38 AUX) and 2M (35/35 AUX). Source was the CH32V208 beacon fixture (`examples/ch32v208-ble --features x2-ext-adv-beacon[-2m]`), a fixed 600 µs single-AUX source. Other chips are `code` through the shared controller | Passive 1M primary only; active scan/`AUX_SCAN_REQ` is not implemented; long AuxPtr offsets, ACAD, chains and the directed/anonymous on-air paths are code-only |
 | Periodic advertising | `SYNC_ADV/APP/broadcaster.c` | Periodic advertising enabled; `DEFAULT_PERIODIC_INTERVAL=80` (100 ms); ADI and TX power included | `host-tested` HCI/LL state & builders (`src/ll/adv.rs` `PeriodicAdvState`, `src/ll/sync.rs`, `src/hci/runner.rs` 0x203e/0x203f/0x2040). On-air TX in the 2026-12-12 board round used the CH32V208 fixture (`examples/ch32v208-ble --features x2-periodic-beacon[-2m]`), which calls `PeriodicAdvState` directly without HCI | HCI-driven on-air advertiser example and connection coexistence still open |
-| Periodic sync | `SYNC_SCAN/APP/observer.c` | `GAPRole_CreateSync`, periodic interval, sync timeout, periodic reports | `board-verified` on CH585 (2026-12-12, `examples/ch585-ext-scan --features sync`) for explicit-address `0x2044` + success `0x0e`/`0x0f` against the V208 periodic fixture: 181 (1M, 0 misses) and 148 (2M, 1 miss) reports over 30 s; the **last** HCI 0x0f `Data` matched the 128-byte X2a marker. `SyncInfo`/`SyncReceiver` (`src/ll/sync.rs`) and cancel/list/receive-enable/`0x10` are `host-tested` (`bt-hci` decoded). Other chips are `code` | Receive-only; no nRF Connect peer check; periodic list on-air path, `0x2046`/`0x2059` on air, and connection coexistence are not board-verified |
+| Periodic sync | `SYNC_SCAN/APP/observer.c` | `GAPRole_CreateSync`, periodic interval, sync timeout, periodic reports | `board-verified` on CH585 (2026-12-12, `examples/ch585-ext-scan --features sync`) for explicit-address `0x2044` + success `0x0e`/`0x0f` against the V208 periodic fixture: final round 165 (1M, 0 misses) and 175 (2M, 4 misses) reports over 30 s, `Periodic_Advertising_Interval` 128; the **last** HCI 0x0f `Data` matched the 128-byte X2a marker. `SyncInfo`/`SyncReceiver` (`src/ll/sync.rs`) and cancel/list/receive-enable/`0x10` are `host-tested` (`bt-hci` decoded). Other chips are `code` | Receive-only; no nRF Connect peer check; periodic list on-air path, `0x2046`/`0x2059` on air, and connection coexistence are not board-verified |
 | PAwR advertiser | `PAwR_ADV/APP/adv_periodic.c` | 4 subevents, 16 response slots, 32-byte subevent data; `GAPPawr_SetSubeventData` | `absent` | Phase 6 (stretch) |
 | PAwR responder | `PAwR_RSP/APP/rsp_sync.c`, `rsp_peripheral.c` | Syncs to periodic train, responds in its slot | `absent` | Phase 6 (stretch) |
 
@@ -109,7 +109,7 @@ connection. Coexistence must be tested separately.
 | Capability | Official source | What the source actually does | wchble status | Gap / disposition |
 | --- | --- | --- | --- | --- |
 | OTA / IAP | `BackupUpgrade_IAP`, `BackupUpgrade_JumpIAP`, `BackupUpgrade_OTA`, `OnlyUpdateApp_*`; OTA PDF | Vendor boot layout with fixed LIB and swappable APP; OTA transport is vendor-specific | `code` image header/boot selection (`src/ota/mod.rs`); boot-manager and slot examples (`examples/ch585-boot-manager`, `ch585-ota-layout`); no BLE DFU transport | Blocked: secure image 345,384 B > 216 KiB slot; user decision 2026-11-24 rejects CRC-only/lab DFU |
-| Direct Test Mode | `Direct_Test_Mode/APP/RF_dtm.c`, `RF_main.c` | HCI DTM over UART1 at 115200: 1M/2M RX/TX, Test End, enhanced 0x2033/0x2034, power/PA/LNA/single-carrier | SoftRunner path `board-verified` on CH585 RX vs V208 TX fixture (1M classic + 2M V2, whitening OFF / EVT AA+CRC); UART H4, vendor `0xFFxx`, and Coded DTM not claimed | Phase 4 SoftRunner done; UART HCI follow-up |
+| Direct Test Mode | `Direct_Test_Mode/APP/RF_dtm.c`, `RF_main.c` | HCI DTM over UART1 at 115200: 1M/2M RX/TX, Test End, enhanced 0x2033/0x2034, power/PA/LNA/single-carrier | SoftRunner path `board-verified` on CH585 RX vs V208 TX fixture (1M classic 17515 CRC-OK / Test End; 2M V2 25747; whitening OFF / EVT AA+CRC; CH585 `953a7512…` / `e0423940…`); UART H4, vendor `0xFFxx`, and Coded DTM not claimed | Phase 4 SoftRunner merged; UART HCI follow-up |
 | CH585 BLE Host | CH585 EVT examples | Full vendor Host/GATT roles | `board-verified` Host/GATT/central/HOGP (`examples/ch585-trouble-gatt`, `ch585-central`) | Primary target |
 | CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`) | Secondary target; Coded/PAwR not verified |
 | CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 paused | Do not resume P5 in this branch |
@@ -136,7 +136,7 @@ connection. Coexistence must be tested separately.
 | Multi-link 1P+3C | Phase 1: `code`/`host-tested` (four-slot table behind `multi-link`, example builds). CH585 board round is `peer-limited`: 1 inbound + 1 outbound reached, but three local macOS advertisers share one controller address, so a 1P+3C pass needs one advertiser controller per outbound link. V208/CH592/CH573 not enabled by default |
 | Extended scanning | Phase 2: `board-verified` on CH585 for the fixture's fixed 600 µs single-AUX case (1M and 2M secondary), with the HCI 0x0d event `Data` byte-checked. Passive 1M primary; active `AUX_SCAN_REQ` is not implemented; long AuxPtr offsets, ACAD, chains and directed/anonymous on-air paths are code-only. CH32V208 fixture is a test signal source, not a Host/role claim |
 | Periodic advertising + SYNC | Phase 3: periodic HCI commands (0x203e-0x2040, 0x2044-0x204a, 0x2059) and events (0x0e/0x0f/0x10) are `host-tested` (`bt-hci` wire-decoded); CH585 sync receive (`examples/ch585-ext-scan --features sync`) is `board-verified` on 1M/2M against the V208 periodic fixture for explicit-address create-sync + success reports (last 0x0f payload matched). HCI-driven periodic advertiser on air, periodic list on air, and connection coexistence remain open |
-| DTM | Phase 4 SoftRunner: `board-verified` CH585 RX↔V208 TX on 1M (`0x201d`/`0x201f`) and 2M V2 (`0x2033`/`0x2034`); UART H4 / vendor VS / Coded / CH573 board gate remain open |
+| DTM | Phase 4 SoftRunner: `board-verified` CH585 RX↔V208 TX on 1M (`0x201d`/`0x201f`, 17515) and 2M V2 (`0x2033`/`0x2034`, 25747); final CH585 images `953a7512…` / `e0423940…`. UART H4 / vendor VS / Coded / CH573 board gate remain open |
 | Profiles | Phase 5, CH585; ANCS `peer-limited` without iPhone; BLE_USB/NFC/IoCHub out |
 | PAwR | Phase 6 stretch, CH585; no claim if timing fails |
 | PHY honesty | Phase 7; reject Coded on CH585/CH592; verify V208; CH583 code-only |
@@ -209,6 +209,22 @@ connection. Coexistence must be tested separately.
   attached for a cross-check. The V208 default image `2b223454…` was restored
   afterwards. The earlier round (`1de04cc4…`, internal-buffer comparison)
   remains in `local-docs/results/ch585-ext-scan-20261212.md` as history.
+- Final Phase 2 round after the second Codex pass (2026-12-12, scanner
+  `64d59788…`; V208 `cc81f78c…` 1M / `6e001e1e…` 2M): 1M 38/38 and 2M 35/35
+  AUX followed, HCI 0x0d `Data` byte-matched the marker, no command, arm or
+  drop errors.
+- Phase 3 (2026-12-12): `src/ll/sync.rs` adds `SyncInfo` and `SyncReceiver`;
+  `src/ll/adv.rs` adds `PeriodicAdvState`; `SoftRunner` implements
+  0x203e-0x2040, 0x2044-0x204a and 0x2059 with 0x0e/0x0f/0x10 events. Final
+  board round (scanner `f52bd484…`; V208 `799e93e9…` 1M / `b1638fb9…` 2M):
+  165 (1M, 0 misses) and 175 (2M, 4 misses) HCI 0x0f reports, interval 128,
+  last payload matched the X2a marker.
+- Phase 4 (2026-12-12/13): `src/ll/dtm.rs` and SoftRunner LE Direct Test
+  Mode. Final CH585 RX vs V208 TX round: 1M `953a7512…` → 17515 CRC-OK /
+  Test End; 2M `e0423940…` → 25747. V208 TX fixtures `9c383225…` (1M) and
+  `be21245e…` (2M) unchanged.
+- Final branch tip `0bc5af0` (merged as `16ec2dc`): `cargo test` 77;
+  `--features ch585,controller` 590.
 
 ## Maintenance
 
