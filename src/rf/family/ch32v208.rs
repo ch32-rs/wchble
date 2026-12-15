@@ -536,11 +536,11 @@ impl Ch32v208Radio {
         link_section = ".highcode"
     )]
     fn phy_bits_tx(mode: PhyMode) -> u32 {
+        // LE Coded is not supported: set_phy never accepts it, and any stray
+        // value falls back to 1M instead of programming coded registers.
         match mode {
             PhyMode::Rate2m => rfctrl::PHY_2M,
-            PhyMode::RateCodedS8 => rfctrl::PHY_CODED,
-            PhyMode::RateCodedS2 => rfctrl::PHY_CODED | rfctrl::PHY_S2,
-            PhyMode::Rate1m => rfctrl::PHY_1M,
+            PhyMode::Rate1m | PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_1M,
         }
     }
 
@@ -551,13 +551,8 @@ impl Ch32v208Radio {
     fn phy_bits_rx(mode: PhyMode) -> u32 {
         match mode {
             PhyMode::Rate2m => rfctrl::PHY_2M,
-            PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_CODED,
-            PhyMode::Rate1m => rfctrl::PHY_1M,
+            PhyMode::Rate1m | PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_1M,
         }
-    }
-
-    fn phy_is_coded(mode: PhyMode) -> bool {
-        matches!(mode, PhyMode::RateCodedS2 | PhyMode::RateCodedS8)
     }
 
     /// Open `set_phy_tx_mode` — programs RFCTRL PHY bits + LLE TX window.
@@ -566,13 +561,14 @@ impl Ch32v208Radio {
         link_section = ".highcode"
     )]
     fn set_phy_tx_mode_timed<T: InstantUs>(&mut self, clock: &T, mode: PhyMode, payload_len: u8) {
-        let mut mask = rfctrl::PHY_MASK;
-        if Self::phy_is_coded(mode) {
-            mask |= rfctrl::CODING_MASK;
-        }
         let saved_guard;
         unsafe {
-            regs::rmw(BB_BASE, bb::RFCTRL, mask, Self::phy_bits_tx(mode));
+            regs::rmw(
+                BB_BASE,
+                bb::RFCTRL,
+                rfctrl::PHY_MASK | rfctrl::CODING_MASK,
+                Self::phy_bits_tx(mode),
+            );
             saved_guard = regs::read(LLE_BASE, lle::GUARD);
             regs::write(LLE_BASE, lle::GUARD, saved_guard & !0x2000);
         }
@@ -595,49 +591,26 @@ impl Ch32v208Radio {
     )]
     fn set_phy_rx_mode(&mut self, mode: PhyMode) {
         unsafe {
-            if Self::phy_is_coded(mode) {
-                regs::rmw(
-                    BB_BASE,
-                    bb::RFCTRL,
-                    rfctrl::PHY_MASK,
-                    Self::phy_bits_rx(mode),
-                );
-                regs::write(BB_BASE, bb::RXCFG20, rxcfg::CFG20_CODED);
-                regs::write(BB_BASE, bb::RXCFG14, rxcfg::CFG14_CODED);
-                regs::write(BB_BASE, bb::RXCFG18, rxcfg::CFG18_CODED);
-                regs::write(BB_BASE, bb::RXCFG28, rxcfg::CFG28_CODED);
-                regs::write(BB_BASE, bb::RXCFG24, rxcfg::CFG24_CODED);
-                regs::write(
-                    BB_BASE,
-                    bb::RXCFG10,
-                    if self.dtm {
-                        rxcfg::CFG10_CODED_DTM
-                    } else {
-                        rxcfg::CFG10_CODED
-                    },
-                );
-            } else {
-                regs::write(BB_BASE, bb::RXCFG20, rxcfg::CFG20_1M2M);
-                regs::write(BB_BASE, bb::RXCFG14, rxcfg::CFG14_1M2M);
-                regs::write(BB_BASE, bb::RXCFG18, rxcfg::CFG18_1M2M);
-                regs::rmw(
-                    BB_BASE,
-                    bb::RFCTRL,
-                    rfctrl::PHY_MASK,
-                    Self::phy_bits_rx(mode),
-                );
-                regs::write(BB_BASE, bb::RXCFG28, rxcfg::CFG28_1M2M);
-                regs::write(BB_BASE, bb::RXCFG24, rxcfg::CFG24_1M2M);
-                regs::write(
-                    BB_BASE,
-                    bb::RXCFG10,
-                    if self.dtm {
-                        rxcfg::CFG10_1M2M_DTM
-                    } else {
-                        rxcfg::CFG10_1M2M
-                    },
-                );
-            }
+            regs::write(BB_BASE, bb::RXCFG20, rxcfg::CFG20_1M2M);
+            regs::write(BB_BASE, bb::RXCFG14, rxcfg::CFG14_1M2M);
+            regs::write(BB_BASE, bb::RXCFG18, rxcfg::CFG18_1M2M);
+            regs::rmw(
+                BB_BASE,
+                bb::RFCTRL,
+                rfctrl::PHY_MASK | rfctrl::CODING_MASK,
+                Self::phy_bits_rx(mode),
+            );
+            regs::write(BB_BASE, bb::RXCFG28, rxcfg::CFG28_1M2M);
+            regs::write(BB_BASE, bb::RXCFG24, rxcfg::CFG24_1M2M);
+            regs::write(
+                BB_BASE,
+                bb::RXCFG10,
+                if self.dtm {
+                    rxcfg::CFG10_1M2M_DTM
+                } else {
+                    rxcfg::CFG10_1M2M
+                },
+            );
         }
     }
 
@@ -787,8 +760,16 @@ impl Radio for Ch32v208Radio {
         link_section = ".highcode"
     )]
     fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
-        self.phy_tx = tx;
-        self.phy_rx = rx;
+        // LE Coded is rejected explicitly: HCI never requests it and the
+        // backend keeps 1M rather than programming unverified coded registers.
+        let supported = |mode: PhyMode| matches!(mode, PhyMode::Rate1m | PhyMode::Rate2m);
+        if supported(tx) && supported(rx) {
+            self.phy_tx = tx;
+            self.phy_rx = rx;
+        } else {
+            self.phy_tx = PhyMode::Rate1m;
+            self.phy_rx = PhyMode::Rate1m;
+        }
     }
 
     fn set_whiten_disabled(&mut self, disabled: bool) {

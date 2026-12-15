@@ -282,8 +282,16 @@ macro_rules! ch58x_common {
             }
 
             fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
-                self.phy_tx = tx;
-                self.phy_rx = rx;
+                // CH585/CH592 expose only 1M/2M; reject Coded by keeping 1M.
+                let supported =
+                    |mode: PhyMode| matches!(mode, PhyMode::Rate1m | PhyMode::Rate2m);
+                if supported(tx) && supported(rx) {
+                    self.phy_tx = tx;
+                    self.phy_rx = rx;
+                } else {
+                    self.phy_tx = PhyMode::Rate1m;
+                    self.phy_rx = PhyMode::Rate1m;
+                }
             }
 
             fn set_whiten_disabled(&mut self, disabled: bool) {

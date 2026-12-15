@@ -478,8 +478,8 @@ impl Ch585Radio {
 
     /// Vendor `BLE_SetPHYTxMode` for the 1M/2M legacy paths.
     ///
-    /// Vendor phy numbering: mode `1` is 2M, everything else (including coded
-    /// on this path) takes the 1M branch. CH585 computes
+    /// Vendor phy numbering: mode `1` is 2M, everything else takes the 1M
+    /// branch; Coded is rejected by `set_phy`. CH585 computes
     /// `2*((len<<3) + adj + 0xEE)` / `2*((len<<2) + adj + 0xCA)`, identical to
     /// [`v208_tx_window_half_us`] with a zero DTM adjustment byte.
     #[cfg_attr(
@@ -516,8 +516,8 @@ impl Ch585Radio {
     /// Vendor `BLE_SetPHYRxMode` (also computes the post-capture reload).
     ///
     /// CH585 computes `16*(len+5)+0x3C` (1M) / `8*(len+5)+0x3C` (2M) and
-    /// stores it for the BB ISR; `LL_ScanSetRF` arms with `len = 255`. The same
-    /// two-branch split applies to coded modes here.
+    /// stores it for the BB ISR; `LL_ScanSetRF` arms with `len = 255`. Coded modes
+    /// are not supported and fall back to 1M.
     fn set_phy_rx_mode(&mut self, mode: PhyMode, rx_max_len: u16) {
         let is_2m = matches!(mode, PhyMode::Rate2m);
         let phy = if is_2m {

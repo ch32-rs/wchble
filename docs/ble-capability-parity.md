@@ -60,7 +60,7 @@ claim that every chip has the RAM to hold it in wchble.
 | Capability | Official source | What the source actually does | wchble status | Gap / disposition |
 | --- | --- | --- | --- | --- |
 | LE 2M | `Peripheral`, `Central`, `HID_*`, `SpeedTest_*`, `MultiCentPeri` call `GAPRole_UpdatePHY(..., GAP_PHY_BIT_LE_2M, ...)` | Requests 2M after connect; datasheets list 2M for CH585/CH583/CH592/CH595/CH572/V208 | `board-verified` CH585 single link (`x1b-2m`); `code` CH592/V208 | Multi-link 2M and ext-adv coexistence still open |
-| LE Coded (500K/125K) | `CH583EVT/EXAM/BLE/LIB/CH58xBLE_LIB.h` exposes Coded; `CH583DS1` lists 500K/125K. No CH585/CH592/V208 example enables it; one CH585 PAwR line is commented out | Vendor library can expose Coded on CH583; official examples do not demonstrate it | CH32V208 driver has Coded S2/S8 bits (`src/rf/family/ch32v208.rs`), unverified; CH585/CH592 silently map Coded to 1M (`ch585.rs`, `ch592.rs`); CH583 rejects non-1M (`ch583.rs`) | Phase 7: either implement with board evidence or reject explicitly; never advertise Coded without evidence |
+| LE Coded (500K/125K) | `CH583EVT/EXAM/BLE/LIB/CH58xBLE_LIB.h` exposes Coded; `CH583DS1` lists 500K/125K. No CH585/CH592/V208 example enables it; one CH585 PAwR line is commented out | Vendor library can expose Coded on CH583; official examples do not demonstrate it | **Rejected explicitly** in `set_phy` on CH32V208, CH585 and CH592: a Coded request keeps 1M and never programs coded registers; SoftRunner HCI rejects Coded masks/commands (`HCI_UNSUPPORTED_FEATURE`) | Phase 7 closed as rejection; no Coded board claim |
 | DLE | `CONFIG.h` `BLE_BUFF_MAX_LEN=251` on CH585/CH583/CH592/CH595; `27` on CH573/CH572 | Vendor buffer can hold 251-byte ACL; examples negotiate MTU | `board-verified` DLE path (`src/ll/dle.rs`, `examples/ch32v208-ble --features dle`) | No gap for DLE itself; throughput still unverified |
 | CSA #2 | Vendor library uses channel selection algorithm #2; `CONFIG.h` has no explicit switch | Official stack uses CSA #2 by default | `board-verified` CSA #2 (`src/ll/conn.rs`) | No gap |
 | Privacy / RPA / FAL | Vendor `GAPBondMgr` + privacy examples; `CONFIG.h` `BLE_SNV` | Bond storage, RPA, filter accept list | `board-verified` (`src/ll/privacy.rs`, `src/storage`, `examples/ch585-trouble-gatt --features privacy`) | No gap for implemented paths |
@@ -121,10 +121,10 @@ connection. Coexistence must be tested separately.
 
 | Chip | BLE version (datasheet) | PHY | Backend | Host/examples | Board evidence | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| CH585 | 5.4 | 2M/1M | Full `LinkRadio` | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
-| CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded bits unverified | Peripheral/NUS, secure, DLE, 2M | `board-verified` | Secondary target; 64 KiB SRAM; Coded needs evidence. The extended-adv beacon is a test fixture, not a role |
+| CH585 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
+| CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM SoftRunner | `board-verified` | Secondary target; 64 KiB SRAM. The extended-adv beacon is a test fixture, not a role |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable | `board-verified` | P5 paused; 18 KiB SRAM; 16 KiB DMA window |
-| CH592 | 5.4 | 2M/1M | Full `LinkRadio` | RF smoke only | Historical 2026-11-08 run on `F93D…`; probe serial now maps to CH585 | Code-only; 26 KiB SRAM; no Host example |
+| CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke only | Historical 2026-11-08 run on `F93D…`; probe serial now maps to CH585 | Code-only; 26 KiB SRAM; no Host example |
 | CH583 | 5.0 | 2M/1M/500K/125K | `Radio` only, no `LinkRadio`; 1M-only `check_mode` | RF smoke only | No current board | Code-only; Coded/2M driver gap |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
 | CH595 | 5.4 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
@@ -139,7 +139,7 @@ connection. Coexistence must be tested separately.
 | DTM | Phase 4 SoftRunner: `board-verified` CH585 RX↔V208 TX on 1M (`0x201d`/`0x201f`, 17515) and 2M V2 (`0x2033`/`0x2034`, 25747); final CH585 images `953a7512…` / `e0423940…`. UART H4 / vendor VS / Coded / CH573 board gate remain open |
 | Profiles | Phase 5, CH585; ANCS `peer-limited` without iPhone; BLE_USB/NFC/IoCHub out |
 | PAwR | Phase 6 stretch, CH585; no claim if timing fails |
-| PHY honesty | Phase 7; reject Coded on CH585/CH592; verify V208; CH583 code-only |
+| PHY honesty | Phase 7: Coded is rejected explicitly by CH32V208/CH585/CH592 `set_phy` and by HCI; no Coded board claim; CH583 code-only rejects non-1M |
 | OTA | Blocked; document size/layout conditions, do not build CRC-only DFU |
 | Mesh/LWNS/RF_Basic/RF_PHY | Out of scope |
 | CH572/CH595 | Out of scope until MMIO ported and board available |
@@ -152,9 +152,9 @@ connection. Coexistence must be tested separately.
    board identity must be re-confirmed before any current CH592 claim.
 2. **CH32V208 probe serial.** Older records use `2FC48F06B4A8`; the current
    map uses `7E238F0602BE`. Both are historical; re-check per session.
-3. **CH585/CH592 Coded.** `set_phy_tx_mode`/`set_phy_rx_mode` currently fall
-   through to 1M for Coded requests. The datasheets list only 2M/1M. This is a
-   protocol mismatch until Phase 7 makes the rejection explicit.
+3. **CH585/CH592/CH32V208 Coded.** `set_phy` now rejects Coded explicitly by
+   keeping 1M; the datasheets list only 2M/1M and no Coded board evidence exists.
+   The old fall-through behaviour is removed.
 4. **CH583 hardware vs driver.** The datasheet and vendor library expose
    2M/500K/125K, but `src/rf/family/ch583.rs` rejects every non-1M mode and
    does not implement `LinkRadio`. Do not infer CH583 capability from the
