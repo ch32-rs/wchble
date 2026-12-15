@@ -1573,9 +1573,13 @@ branch tip (`0bc5af0`): `cargo test --features ch585,controller` 590 passed.
 - [ ] **Vendor `0xFFxx` DTM extensions.** Power / XT32M / single-carrier / PA /
   LNA are out of scope.
 - [ ] **Coded PHY DTM.** HCI rejects Coded; no board claim.
-- [ ] **CH585 as TX DUT / V208 SoftRunner HCI DUT.** This round verified CH585
-  SoftRunner RX vs V208 continuous-TX fixture only; reciprocal roles and a
-  V208 SoftRunner HCI path are not board-verified.
+- [x] **CH585 as TX DUT / V208 SoftRunner HCI DUT (2026-12-16).**
+  `examples/ch32v208-dtm` now drives `0x201d`/`0x201e`/`0x201f` and
+  `0x2033`/`0x2034` through SoftRunner (`--features fixture` keeps the old
+  direct-drive source). Two-way board round on V208 probe
+  `1a86:8010:7E238F0602BE`: V208 RX 1M `rx_ok=15131`, 2M `rx_ok=20997`
+  against CH585 TX; V208 TX 1M/2M measured by CH585 RX `rx_ok=17339` /
+  `25467`. Evidence: `local-docs/results/ch32v208-parity-20261216/`.
 - [ ] **CH573 1M DTM board gate.** Not this phase; P5 stays paused.
 
 ## X2a extended advertising open items (2026-11-20)

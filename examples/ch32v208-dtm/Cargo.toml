@@ -7,11 +7,13 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["role-tx", "phy-1m"]
+default = ["role-rx", "phy-1m"]
 role-tx = []
 role-rx = []
 phy-1m = []
 phy-2m = []
+# Keep the earlier continuous TX/RX signal fixture.
+fixture = []
 
 [dependencies]
 ch32-hal = { path = "../../../ch32-hal", features = [
