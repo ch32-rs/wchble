@@ -235,7 +235,10 @@ bounded and does not include security or multi-role work.
 - [ ] Adapt small-ram regression coverage for single-link backpressure,
   lifecycle and reset handling, ACL credit recovery, and generation reuse.
   Some default-profile tests for these behaviors are gated in small-ram;
-  a passing small-ram suite does not establish equivalent coverage.
+  a passing small-ram suite does not establish equivalent coverage. The 54
+  two-slot scheduler tests and two two-slot link tests are also gated
+  (`not(feature = "small-ram")`); `--features ch585,controller,small-ram`
+  passes 504 tests (2026-12-15).
 - [ ] Record image hash, commands, probe, peer, failures and raw captures;
   keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
   CSA #2 and OTA.

@@ -2615,6 +2615,7 @@ fn cp_link_forwards_the_scheduled_contract_of_either_role() {
     assert!(link.as_central().is_none());
 }
 
+#[cfg(not(feature = "small-ram"))]
 #[test]
 fn a_two_slot_table_dispatches_cp_links_by_their_windows() {
     let stops = Rc::new(Cell::new(0));
@@ -3150,6 +3151,7 @@ fn central_without_the_encryption_bit_answers_ll_enc_req_with_unknown_rsp() {
     assert!(h.host.closes.is_empty());
 }
 
+#[cfg(not(feature = "small-ram"))]
 #[test]
 fn a_two_slot_table_dispatches_one_peripheral_and_one_central() {
     let stops = Rc::new(Cell::new(0));
