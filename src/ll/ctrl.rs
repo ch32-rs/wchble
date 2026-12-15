@@ -55,6 +55,14 @@ pub struct ControlPdu {
 }
 
 impl ControlPdu {
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub(crate) fn new(payload: &[u8]) -> Self {
         debug_assert!(payload.len() <= 27);
         let mut pdu = Self {
@@ -69,6 +77,14 @@ impl ControlPdu {
         Self::new(&[LlCtrlOpcode::TerminateInd as u8, reason])
     }
 
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn unknown(opcode: u8) -> Self {
         Self::new(&[LlCtrlOpcode::UnknownRsp as u8, opcode])
     }
@@ -233,6 +249,14 @@ impl ControlPdu {
 
     /// Payload only. Queue using `LinkSequence::queue(3, pdu.as_bytes())` so
     /// controls use exactly the same acknowledgment/retry path as ACL data.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
@@ -249,6 +273,14 @@ pub struct EncReq {
 }
 
 impl EncReq {
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn parse(payload: &[u8]) -> Result<Self, ConnError> {
         if payload.len() != 23 {
             return Err(ConnError::Length);
@@ -506,6 +538,14 @@ impl ControlState {
 
     /// Build the request once the Central's features are known. `None` while
     /// waiting for them, when a PDU slot is busy, or after a failure.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn conn_param_request_pdu(&mut self, reference_event: u16) -> Option<ControlPdu> {
         if self.conn_param_state != ConnParamState::WaitFeatures {
             return None;
@@ -566,6 +606,14 @@ impl ControlState {
     }
 
     /// Send one `LL_LENGTH_REQ` with the current local limits.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn length_request(&mut self) -> ControlPdu {
         self.data_length.mark_sent_request();
         ControlPdu::length_req(self.data_length.local_params())

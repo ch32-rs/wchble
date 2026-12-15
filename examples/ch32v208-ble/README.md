@@ -671,14 +671,62 @@ advertising enabled, 87/87/144/285 ADV TX with 0 errors and 0 stop failures.
 Neither the stage-2 stall nor the earlier 80 s silent start reproduced; the
 2026-12-06 silent case still points at the WCH-Link debug path.
 
-**Open observation.** Encrypted links report many duplicates/retransmits and
-late TXs while GATT, MIC and supervision stay clean: the 30-minute run has
-dup = retx = 21178, TX ok 34358, late 8009, TX error 0 (42367 attempts);
-the secure+DLE+2M run has 174/174 with TX ok 188, late 172 (360 attempts).
-Duplicate and retransmit rose identically
-in every run, so they likely count the same event, but the size is not
-explained; the deferred-ciphertext ACK design is a plausible contributor
-and this is not root-caused.
+**Open observation (2026-12-10, resolved 2026-12-15).** Encrypted links
+reported many duplicates/retransmits and late TXs while GATT, MIC and
+supervision stayed clean: the 30-minute run had dup = retx = 21178, TX ok
+34358, late 8009, TX error 0 (42367 attempts); the secure+DLE+2M run had
+174/174 with TX ok 188, late 172 (360 attempts). The root cause and the
+fixed images are in "Late-TX root cause and fix (2026-12-15)" below; those
+two runs remain the historical observation for the old images.
+
+## Late-TX root cause and fix (2026-12-15)
+
+Baseline: branch `docs/audit-20261213` at `228a45d` with the working-tree
+shared-engine and V208 changes described below (not yet committed when these
+images were built). Phone OnePlus CPH2411 (`dev.wchble.probe`), probe
+`1a86:8010:7E238F0602BE`, CH32V208WBU6. Every run resets the board first and
+dumps the counters once at the end; stored bonds remain unless noted.
+
+Root cause: the secure image grew past `0x20000` and pushed more hot code
+into the slow flash region than the earlier `connection_event` /
+`write_tx_pdu` fix covered. Measured before the fix, `RunnerHost` ACL
+wrappers sat above `0x20000` (for example `take_tx_acl` at `0x20084`,
+`can_receive_acl` at `0x20152`, `ack_tx` at `0x202e6`), as did LL helpers
+called from them (`supervision_expired`, `next_event`,
+`ChannelSelection::next_channel`) and `SoftRunner::bridge_slot_mut`.
+Separately, the encrypted event path ran slow-flash `memset(0xfb)` and
+`memcpy(0xfb)` to zero and move `DeferredRx`'s 251-byte array, moved a
+268-byte `EncTx` out of `pending_enc_control` / `pending_enc_acl` with
+`take()`, and copied `DeferredControl`'s 27-byte array through a temporary.
+
+Fix:
+- Put the hot `RunnerHost` ACL/link wrappers, LL connection/control/DLE/enc
+  timing helpers, `SoftRunner` bridge/slot accessors and V208 PHY-bit helpers
+  in `.highcode` (`src/hci/link.rs`, `src/hci/runner.rs`, `src/ll/conn.rs`,
+  `src/ll/ctrl.rs`, `src/ll/dle.rs`, `src/ll/enc.rs`,
+  `src/rf/family/ch32v208.rs`). The shared attributes skip CH573
+  (`not(feature = "ch573")`): its 18 KiB SRAM leaves no room to copy more
+  code to `.highcode`, and its peripheral example stopped linking without
+  the gate.
+- Keep `DeferredRx`, `DeferredControl` and the prepared encrypted transmit
+  slot in place: copy only the received bytes and read `EncTx` by reference
+  instead of moving its 251-byte buffer (`src/ll/link.rs`,
+  `src/ll/link/central.rs`). The shared host suite passes 590 tests.
+- With the earlier highcode-only image (`2e581728…`) a 12 s secure link had
+  10 late / 10 dup / 10 retx over 297 events (357 RX), and a ~23 s run had
+  16/16/16 over 611 events (644 RX); the in-place copies removed the
+  remainder.
+
+| Build | SHA256 | Board run (Android, hold) | Counters |
+| --- | --- | --- | --- |
+| default | `7da8c339…` | 16 s | 350 events, 350 RX, 346 TX ok, 4 late, 5 dup, 5 retx, 0 TX error, GATT `(1,0,1,1,0,5,23,0)`, close `0x13` |
+| `secure` | `bf87a893…` | 23 s | 454 events, 549 RX, 549 TX ok, 0 late, 0 dup, 0 retx, 0 TX error, SEC `enc_tx/rx 4/7, active 1, MIC 0`, close `0x13`, `TERMINATED_ACK` 1 |
+| `secure,dle,2m` | `e287e547…` | 24 s | 458 events, 554 RX, 553 TX ok, 1 late, 2 dup, 2 retx, 0 TX error, SEC active 1, MIC 0, `V208[69/71/72/73/74]` = 1/1/2/2/0, close `0x13`, `TERMINATED_ACK` 1 |
+
+Raw logs, counter dumps and ELF copies: `local-docs/results/ch32v208-late-20261215/`.
+The default build still shows 4 late in 350 events, the same residual scale as
+the earlier plaintext/DLE observations (`6` per short connection in the DLE
+milestone); the encrypted path no longer adds a large late/retransmit tail.
 
 ## Build / flash
 
@@ -693,8 +741,9 @@ wlink -d 1a86:8010:<SERIAL> flash \
 
 `secure` pulls `trouble-host/security` and the RustCrypto backends (AES-128
 ECB/CMAC, P-256 ECDH) from the same pinned Embassy revision as the local
-Trouble checkout. `dle`, `2m` and `secure` can be combined; the combination is
-unverified on air (see the list above).
+Trouble checkout. `dle`, `2m` and `secure` can be combined; the combined
+`secure,dle,2m` build was board-verified on 2026-12-10 and again on
+2026-12-15 (see above), while long-duration and the other open items remain.
 
 Requires sibling checkouts of [`ch32-hal`](https://github.com/ch32-rs/ch32-hal)
 at `../../../ch32-hal` and [`embassy-rs/trouble`](https://github.com/embassy-rs/trouble)

@@ -446,6 +446,25 @@ peripheral connection run below, and a minimal NUS GATT server in
   `flash -e` cycles and four boots did not reproduce the stage-2 stall or the
   80 s silent start. Evidence:
   `local-docs/results/ch32v208-closeout-20261210/`.
+- [x] Encrypted-link duplicate/retransmit/late root cause (2026-12-15,
+  branch `docs/audit-20261213` base `228a45d` plus the local shared-engine
+  changes). The 2026-12-10 observation (30-minute run dup = retx = 21178,
+  8009 late / 42367 attempts; secure+DLE+2M 174/174, 172 late / 360) was
+  caused by more hot code landing in the slow >128 KiB region as the secure
+  image grew, plus whole-array copies in the event window. `RunnerHost` ACL
+  wrappers, LL connection/control/DLE/enc helpers, `SoftRunner` bridge
+  accessors and the V208 PHY-bit helpers now sit in `.highcode` (skipped for
+  CH573, whose 18 KiB SRAM has no room for more); `DeferredRx`
+  and `DeferredControl` copy only the received bytes in place, and the
+  prepared encrypted TX slot is queued by reference instead of moving its
+  251-byte buffer. Final Android-probe runs (CPH2411, probe
+  `1a86:8010:7E238F0602BE`): `secure` `bf87a893…` 454 events / 549 RX /
+  549 TX ok, late 0, dup 0, retx 0, SEC active 1, GATT 1/1, close `0x13`;
+  `secure,dle,2m` `e287e547…` 458 events / 554 RX / 553 TX ok, late 1,
+  dup 2, retx 2, PHY 2/2, `DataLengthUpdated` 1, close `0x13`; default
+  `7da8c339…` 350 events / 350 RX / 346 TX ok, late 4, dup/retx 5, close
+  `0x13`. Host tests 590 passed. Evidence:
+  `local-docs/results/ch32v208-late-20261215/`.
 - [ ] Open for this role: encrypted reads from Android; a central that
   completes the Peripheral-initiated CP procedure with the 0x10 RSP (Android
   lacks feature bit 1; the macOS central sends no 0x10, its 0x00 is only
@@ -454,9 +473,7 @@ peripheral connection run below, and a minimal NUS GATT server in
   the local close at the cap itself (the peer ACK arrived first); a real stop
   failure (none observed; the engine can stop at deadlines before the RX
   completes, so a false return is not ruled out; currently fault-injection and
-  host-test only); the high duplicate/retransmit/late
-  counts on encrypted links (dup = retx = 21178 and 8009 late in the 30-minute
-  run; clean GATT/MIC, not root-caused); the one-off entropy-gate boot failure
+  host-test only); the one-off entropy-gate boot failure
   after `wlink erase` (seen once, not reproduced in this round's four boots).
   The budget terminate path also passed with two shortened budgets: 8 s
   (Android, status 22) and 20 s (`85e48050…`, macOS `CBErrorDomain` 7, close

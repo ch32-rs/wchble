@@ -391,6 +391,22 @@ struct DeferredControl {
     bytes: [u8; 27],
 }
 
+impl DeferredControl {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; 27],
+        }
+    }
+
+    /// Copy only the received bytes so the event window avoids zeroing and
+    /// moving the whole 27-byte buffer.
+    fn store(&mut self, payload: &[u8]) {
+        self.bytes[..payload.len()].copy_from_slice(payload);
+        self.len = payload.len() as u8;
+    }
+}
+
 /// A received encrypted PDU held until AES can run outside the IFS window.
 struct DeferredRx {
     header: u8,
@@ -400,6 +416,31 @@ struct DeferredRx {
     /// The event's TX carried the NESN that acknowledges this PDU. A late or
     /// retransmitted TX only repeats an older NESN, so the peer resends.
     acked: bool,
+    pending: bool,
+}
+
+impl DeferredRx {
+    const fn empty() -> Self {
+        Self {
+            header: 0,
+            payload: [0; MAX_ENCRYPTED],
+            len: 0,
+            end: 0,
+            acked: false,
+            pending: false,
+        }
+    }
+
+    /// Store only the received bytes; the event window must not clear or copy
+    /// the whole maximum-size array before replying.
+    fn store(&mut self, header: u8, payload: &[u8], end: u32) {
+        self.header = header;
+        self.payload[..payload.len()].copy_from_slice(payload);
+        self.len = payload.len() as u8;
+        self.end = end;
+        self.acked = false;
+        self.pending = true;
+    }
 }
 
 /// Control PDUs that carry no Instant and may be answered one event later.
@@ -547,8 +588,8 @@ pub struct Session<E: AesEngine> {
     length_rsp_rx: u32,
     x1_last_error: u32,
     dl_reported: Option<(u16, u16, u16, u16)>,
-    deferred_rx: Option<DeferredRx>,
-    deferred_control: Option<DeferredControl>,
+    deferred_rx: DeferredRx,
+    deferred_control: DeferredControl,
     enc_rsp_random: [u8; 12],
     enc_rsp_payload: [u8; 13],
     pending_enc_req: Option<[u8; 23]>,
@@ -619,8 +660,8 @@ impl<E: AesEngine> Session<E> {
             length_rsp_rx: 0,
             x1_last_error: 0,
             dl_reported: None,
-            deferred_rx: None,
-            deferred_control: None,
+            deferred_rx: DeferredRx::empty(),
+            deferred_control: DeferredControl::empty(),
             enc_rsp_random,
             enc_rsp_payload,
             pending_enc_req: None,
@@ -1229,7 +1270,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // The bridge stores plaintext, so reserve room for the fragment
             // without the MIC, not for the on-air ciphertext.
             let plain_len = payload.len().saturating_sub(BLE_MIC_LEN);
-            s.deferred_rx.is_none()
+            !s.deferred_rx.pending
                 && match llid {
                     1 | 2 => s.pending_acl_reply.is_none() && host.can_receive_acl(llid, plain_len),
                     3 => true,
@@ -1294,15 +1335,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 if ciphertext {
                     // AES-CCM cannot fit in the 150 us response window; hold
                     // the PDU and decrypt it after the event.
-                    let mut copy = [0u8; MAX_ENCRYPTED];
-                    copy[..payload.len()].copy_from_slice(payload);
-                    s.deferred_rx = Some(DeferredRx {
-                        header,
-                        payload: copy,
-                        len: payload.len() as u8,
-                        end: packet.end,
-                        acked: false,
-                    });
+                    s.deferred_rx.store(header, payload, packet.end);
                 } else if llid == 3 {
                     host.stat_inc(STAT_CONTROL_RX);
                     host.stat_put(STAT_LAST_CONTROL, u32::from(payload[0]));
@@ -1339,15 +1372,10 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                             // post-event idle gap rather than inside the
                             // window.
                             if deferrable_control(payload[0])
-                                && s.deferred_control.is_none()
+                                && s.deferred_control.len == 0
                                 && payload.len() <= 27
                             {
-                                let mut bytes = [0u8; 27];
-                                bytes[..payload.len()].copy_from_slice(payload);
-                                s.deferred_control = Some(DeferredControl {
-                                    len: payload.len() as u8,
-                                    bytes,
-                                });
+                                s.deferred_control.store(payload);
                             } else {
                                 match s.control.on_pdu(&mut s.conn, payload, LOCAL_VERSION) {
                                     Ok(action) => {
@@ -1426,29 +1454,44 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         let retry = s.link.has_outstanding();
         if !retry {
             if s.enc_active {
-                // Every new PDU was encrypted before the event; the IFS budget
-                // only covers copying it into the link layer.
-                if let Some(tx) = s
-                    .pending_enc_control
-                    .take()
-                    .or_else(|| s.pending_enc_acl.take())
-                {
+                // The IFS budget only covers copying the prepared PDU into the
+                // link layer, so borrow its slot in place instead of moving it.
+                let mut queued = 0u8;
+                let mut terminate = None;
+                if let Some(tx) = s.pending_enc_control.as_ref() {
                     s.link
                         .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
                         .unwrap();
                     s.acl_tag = tx.tag;
-                    if tx.terminate.is_some() {
-                        s.terminating = tx.terminate;
+                    terminate = tx.terminate;
+                    queued = 1;
+                } else if let Some(tx) = s.pending_enc_acl.as_ref() {
+                    s.link
+                        .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
+                        .unwrap();
+                    s.acl_tag = tx.tag;
+                    queued = 2;
+                }
+                if queued != 0 {
+                    match queued {
+                        1 => s.pending_enc_control = None,
+                        _ => s.pending_enc_acl = None,
+                    }
+                    if terminate.is_some() {
+                        s.terminating = terminate;
                     }
                     host.sec_inc(SEC_ENCRYPTED_TX);
                 }
-            } else if let Some(tx) = s.pending_start_rsp.take() {
+            } else if s.pending_start_rsp.is_some() {
                 // The Central's encrypted LL_START_ENC_RSP was the previous
                 // event's PDU: answer with our precomputed encrypted response.
-                s.link
-                    .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
-                    .unwrap();
-                s.acl_tag = tx.tag;
+                if let Some(tx) = s.pending_start_rsp.as_ref() {
+                    s.link
+                        .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
+                        .unwrap();
+                    s.acl_tag = tx.tag;
+                }
+                s.pending_start_rsp = None;
                 s.enc_active = true;
                 s.enc_change_pending = true;
                 // TX grows by the MIC now that our PDUs are encrypted.
@@ -1532,8 +1575,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         }
         // Only a fresh PDU carries the NESN that ACKs the deferred one; a
         // retransmission repeats the older NESN and leaves it unacknowledged.
-        if let Some(rx) = s.deferred_rx.as_mut() {
-            rx.acked = sent && !retry;
+        if s.deferred_rx.pending {
+            s.deferred_rx.acked = sent && !retry;
         }
         host.stat_put(STAT_SEQUENCE_US, sequence_us);
         host.stat_put(STAT_HANDLED_US, handled_us);
@@ -1779,11 +1822,17 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
     if s.pending_control.is_some() {
         return None;
     }
-    let Some(deferred) = s.deferred_control.take() else {
+    if s.deferred_control.len == 0 {
         return None;
-    };
-    let payload = &deferred.bytes[..usize::from(deferred.len)];
-    match s.control.on_pdu(&mut s.conn, payload, LOCAL_VERSION) {
+    }
+    let deferred_len = usize::from(s.deferred_control.len);
+    let result = s.control.on_pdu(
+        &mut s.conn,
+        &s.deferred_control.bytes[..deferred_len],
+        LOCAL_VERSION,
+    );
+    s.deferred_control.len = 0;
+    match result {
         Ok(action) => {
             // DLE takes effect once the request or response has been received.
             s.apply_data_length(host);
@@ -2083,12 +2132,18 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     s: &mut Session<E>,
 ) -> Option<u8> {
-    let rx = s.deferred_rx.take()?;
+    if !s.deferred_rx.pending {
+        return None;
+    }
+    let header = s.deferred_rx.header;
+    let payload_len = usize::from(s.deferred_rx.len);
+    let end = s.deferred_rx.end;
+    let acked = s.deferred_rx.acked;
+    s.deferred_rx.pending = false;
     let mut plain = [0u8; MAX_PLAINTEXT];
-    let payload = &rx.payload[..usize::from(rx.len)];
     let len = {
         let enc = s.enc.as_mut()?;
-        match enc.decrypt(rx.header, payload, &mut plain) {
+        match enc.decrypt(header, &s.deferred_rx.payload[..payload_len], &mut plain) {
             Ok(len) => len,
             Err(EncError::MicFailure) => {
                 host.sec_inc(SEC_MIC_FAILURE);
@@ -2102,7 +2157,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
         }
     };
     host.sec_inc(SEC_ENCRYPTED_RX);
-    let llid = rx.header & 3;
+    let llid = header & 3;
     if !s.enc_active {
         // The link's first encrypted PDU must be the Central's START_ENC_RSP;
         // our own encrypted response is queued for the next event.
@@ -2156,7 +2211,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             // retransmitted TX makes the peer resend the
                             // terminate; close on that event instead.
                             s.pending_acl_reply = None;
-                            if rx.acked {
+                            if acked {
                                 host.stat_inc(STAT_TERMINATED_ACK);
                                 return Some(reason);
                             }
@@ -2173,7 +2228,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                     if matches!(plain.first(), Some(0x14) | Some(0x15)) {
                         s.x1_last_error = 0x1e;
                     }
-                    s.request_terminate(host, termination_reason(error), rx.end)
+                    s.request_terminate(host, termination_reason(error), end)
                 }
             }
             None

@@ -449,6 +449,14 @@ impl SoftRunner {
 
     /// Bridge for `slot`, or `None` when the slot is out of range. Slots are
     /// fixed; only their links come and go.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn link_bridge(&self, slot: u8) -> Option<&ConnectionBridge> {
         match slot {
             0 => Some(&self.bridge),
@@ -465,6 +473,14 @@ impl SoftRunner {
         })
     }
 
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn link_bridge_mut(&mut self, slot: u8) -> Option<&mut ConnectionBridge> {
         match slot {
             0 => Some(&mut self.bridge),
@@ -473,10 +489,26 @@ impl SoftRunner {
     }
 
     /// Internal accessors: callers only pass slots from a `LinkKey`.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub(crate) fn bridge_slot(&self, slot: u8) -> &ConnectionBridge {
         self.link_bridge(slot).unwrap_or(&self.bridge)
     }
 
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub(crate) fn bridge_slot_mut(&mut self, slot: u8) -> &mut ConnectionBridge {
         if slot == 0 {
             &mut self.bridge
@@ -485,6 +517,14 @@ impl SoftRunner {
         }
     }
 
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     fn links(&self) -> [&ConnectionBridge; MAX_LINKS] {
         core::array::from_fn(|i| {
             if i == 0 {
@@ -505,6 +545,14 @@ impl SoftRunner {
     }
 
     /// Live link for `handle`, if any. Handles are shared by all slots.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub(crate) fn live_key(&self, handle: u16) -> Option<LinkKey> {
         self.links()
             .into_iter()

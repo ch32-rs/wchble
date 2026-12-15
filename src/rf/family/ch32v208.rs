@@ -531,6 +531,10 @@ impl Ch32v208Radio {
             .saturating_sub(u32::from(timing::lo_inject_khz(phy)));
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn phy_bits_tx(mode: PhyMode) -> u32 {
         match mode {
             PhyMode::Rate2m => rfctrl::PHY_2M,
@@ -540,6 +544,10 @@ impl Ch32v208Radio {
         }
     }
 
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
     fn phy_bits_rx(mode: PhyMode) -> u32 {
         match mode {
             PhyMode::Rate2m => rfctrl::PHY_2M,
