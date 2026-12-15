@@ -10,7 +10,8 @@ use crate::ll::acl::{DataPdu, LinkSequence, RxStatus};
 use crate::ll::central::CentralConnection;
 use crate::ll::conn::{time_reached, ConnError, ConnectParams, ConnectionUpdate};
 use crate::ll::ctrl::{
-    termination_reason, ControlAction, ControlPdu, ControlState, FEATURE_LE_ENCRYPTION,
+    termination_reason, CentralControlAction, ControlAction, ControlPdu, ControlState,
+    FEATURE_LE_ENCRYPTION,
 };
 use crate::ll::enc::{
     CentralStage, CentralStart, EncError, Encryption, MAX_ENCRYPTED, MAX_PLAINTEXT,
@@ -479,6 +480,36 @@ fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     None
 }
 
+/// Dispatch a peer control PDU on a Central link. A peer-initiated
+/// Connection Parameters Request becomes an update; a collision with an
+/// update already in progress is rejected with 0x23.
+fn on_peer_control<E: AesEngine>(
+    l: &mut CentralLink<E>,
+    payload: &[u8],
+) -> Result<ControlAction, ConnError> {
+    if payload.first() == Some(&0x0f)
+        && l.control.conn_param_supported()
+        && (l.update_request.is_some() || l.update_report.is_some() || l.update_failure.is_some())
+    {
+        return Ok(ControlAction::Reply(ControlPdu::reject_ext_ind(0x0f, 0x23)));
+    }
+    match l
+        .control
+        .on_central_pdu(&mut l.conn, payload, LOCAL_VERSION)?
+    {
+        CentralControlAction::Action(action) => Ok(action),
+        CentralControlAction::ConnParam(params) => {
+            l.update_request = Some((
+                params.interval_min,
+                params.interval_max,
+                params.latency,
+                params.timeout,
+            ));
+            Ok(ControlAction::None)
+        }
+    }
+}
+
 /// Decrypt the PDU deferred by the last event and dispatch it. MIC failure
 /// terminates with 0x3d.
 fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
@@ -532,7 +563,7 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
         }
         host.stat_put(STAT_LAST_CONTROL, u32::from(payload[0]));
         host.diag_control_opcode(payload[0]);
-        match l.control.on_pdu(&mut l.conn, payload, LOCAL_VERSION) {
+        match on_peer_control(l, payload) {
             Ok(action) => {
                 l.apply_data_length(host);
                 match action {
@@ -1026,6 +1057,17 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             None => EventEnd::Continue,
         };
     }
+    // A deferred encrypted terminate closes on the first fresh TX: its NESN
+    // acknowledges the peer's terminate even if the peer sends nothing after.
+    if !retry {
+        if let Some(reason) = l.deferred_terminate.take() {
+            host.stat_inc(STAT_TERMINATED_ACK);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
+            return EventEnd::Close(reason);
+        }
+    }
     if l.arm_rx_on_send {
         // Our encrypted LL_START_ENC_RSP is on air: the peer's next PDU is
         // its encrypted response. RX stays off until exactly this point.
@@ -1221,7 +1263,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                     None => host.note_bad_pdu(header, payload.len()),
                                 }
                             }
-                            _ => match l.control.on_pdu(&mut l.conn, payload, LOCAL_VERSION) {
+                            _ => match on_peer_control(l, payload) {
                                 Ok(action) => {
                                     l.apply_data_length(host);
                                     match action {
@@ -1282,17 +1324,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             return EventEnd::Stopped;
         }
         return EventEnd::Close(reason);
-    }
-    // A deferred terminate whose ACK was late closes on the first fresh TX:
-    // this event's response carried the NESN that acknowledges the resend.
-    if !retry {
-        if let Some(reason) = l.deferred_terminate.take() {
-            host.stat_inc(STAT_TERMINATED_ACK);
-            if !radio.stop(clock) {
-                return EventEnd::Stopped;
-            }
-            return EventEnd::Close(reason);
-        }
     }
     match l.expiration(host, clock.now_us()) {
         Some(reason) => EventEnd::Close(reason),

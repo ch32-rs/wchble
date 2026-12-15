@@ -1296,11 +1296,14 @@ async fn advertise_task(
                                 GattConnectionEvent::Gatt { event } => {
                                     // Trouble answers an over-long write with an ATT
                                     // error; only a committed write may be echoed.
-                                    let write = match &event {
-                                        GattEvent::Write(w) if w.handle() == rx.handle => {
-                                            w.validate(0, RX_CAPACITY).is_ok()
+                                    let (read, write) = match &event {
+                                        GattEvent::Read(r) if r.handle() == rx.handle => {
+                                            (true, false)
                                         }
-                                        _ => false,
+                                        GattEvent::Write(w) if w.handle() == rx.handle => {
+                                            (false, w.validate(0, RX_CAPACITY).is_ok())
+                                        }
+                                        _ => (false, false),
                                     };
                                     match event.accept() {
                                         Ok(reply) => reply.send().await,
@@ -1310,6 +1313,9 @@ async fn advertise_task(
                                         }
                                     }
                                     gatt_set(6, u32::from(connection.raw().att_mtu()));
+                                    if read {
+                                        gatt_inc(1);
+                                    }
                                     if write {
                                         let bytes = match connection.get(&rx) {
                                             Ok(bytes) => bytes,

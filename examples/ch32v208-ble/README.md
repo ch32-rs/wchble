@@ -99,7 +99,7 @@ queued in the controller.
 | Slot | Meaning |
 | --- | --- |
 | 0 | connections accepted by the GATT loop |
-| 1 | reads (not counted yet) |
+| 1 | accepted NUS RX reads |
 | 2 / 3 | NUS RX writes / TX notifications sent |
 | 4 | writes while TX was not subscribed |
 | 5 | last write length |
@@ -563,9 +563,12 @@ queued traffic until that ACK leaves
 (`an_encrypted_remote_terminate_waits_for_a_late_ack`). The `0x13` closes
 above are the board check. The Central transmits before it receives, so its
 deferred terminate closes after the next fresh TX instead of running its own
-terminate handshake (`central_encrypted_terminate_closes_on_the_next_ack`).
-A Central Host update whose completion the HCI queue refuses is retained and
-retried (`central_retries_a_refused_update_completion`), not dropped.
+terminate handshake; that close now happens immediately after the fresh TX
+without waiting for another peer packet
+(`central_encrypted_terminate_closes_on_the_next_ack`, updated to a missed-RX
+next event). A Central Host update whose completion the HCI queue refuses is
+retained and retried (`central_retries_a_refused_update_completion`), not
+dropped.
 
 Connection parameters: only the Central sends `LL_CONNECTION_UPDATE_IND`
 (Core 5.4 Vol 6 Part B 5.1.1). A Host `LE Connection Update` on the
@@ -578,9 +581,17 @@ not issue the command, so normal board runs only show the Central's own
 `LL_CONNECTION_UPDATE_IND` (LINK opcode-mask bit 0). The opt-in
 `cp-trigger` diagnostic queues one update request and puts 0x0F on air; see
 the closeout section for what the available centrals do with it.
+The shared `CentralLink` now answers a Peripheral-initiated 0x0F per Core 5.4
+Vol 6 Part B 5.1.7.2: it validates the request fields/offsets, chooses an
+interval with `PreferredPeriodicity`, and sends `LL_CONNECTION_UPDATE_IND`
+(or `LL_REJECT_EXT_IND` with 0x1E/0x23, or `LL_UNKNOWN_RSP` without feature
+bit 1), never `LL_CONNECTION_PARAM_RSP`. Plaintext and encrypted host tests
+cover these paths. The Central roles here are host-tested only; there is no
+Central board role in this example.
 
-Not verified: encrypted reads from Android (the probe app only writes) and
-the Central-side encrypted terminate; both were outside this round.
+Not verified: the Central-side paths on hardware (no encrypted Central board
+role here). Android encrypted GATT reads are now board-verified; see
+"Encrypted read and Central-path follow-up (2026-12-15)" below.
 
 ## Closeout round (2026-12-09/10)
 
@@ -727,6 +738,46 @@ Raw logs, counter dumps and ELF copies: `local-docs/results/ch32v208-late-202612
 The default build still shows 4 late in 350 events, the same residual scale as
 the earlier plaintext/DLE observations (`6` per short connection in the DLE
 milestone); the encrypted path no longer adds a large late/retransmit tail.
+
+## Encrypted read and Central-path follow-up (2026-12-15)
+
+Baseline: branch `docs/audit-20261213` at `228a45d` with the working-tree
+changes above. Board/probe/phone as in the late-TX section; every run resets
+first and reads counters once at the end.
+
+- **Android encrypted GATT read.** `examples/ch32v208-ble/src/main.rs` counts
+  accepted `GattEvent::Read` on the NUS RX handle in `GATTSTATS[1]`. A copy
+  of the probe app (`local-docs/research/android-probe-read`, original left
+  untouched) adds the `read` extra and logs `read_requested`/`read_callback`.
+  Image `9d51da92…` (`secure`, 15 s): Android got status 0, hex
+  `4142434445`, `matches:true`; `GATTSTATS (1,1,1,1,0,5,23,0)`, SEC
+  encrypted TX/RX 5/10, active 1, MIC failures 0, `LINKSTATS` 357 events /
+  487 RX / 487 TX ok, late/dup/retx 0, close `0x13`, `TERMINATED_ACK` 1.
+  Raw logs, stats, probe copy and ELF:
+  `local-docs/results/ch32v208-followup-20261215/`.
+- **Central completes a Peripheral-initiated Connection Parameters Request.**
+  `ControlState::on_central_pdu` and `CentralLink::on_peer_control` now follow
+  Core 5.4 Vol 6 Part B 5.1.7.2. A valid 0x0F schedules
+  `LL_CONNECTION_UPDATE_IND`; out-of-range fields/offsets return
+  `LL_REJECT_EXT_IND` 0x1E; an update collision returns 0x23; missing feature
+  bit 1 returns `LL_UNKNOWN_RSP`. Host tests cover plaintext and encrypted
+  requests. Board result: unverified (no suitable Central board fixture).
+- **Central-side encrypted terminate.** Fixed the deferred close so a missed
+  next RX (`RxResult::Missed`) no longer skips it: close on the first fresh TX
+  after the decrypted peer terminate, even when the peer sends no packet.
+  Updated host test uses a missed-RX next event. Host suite: 598 passed;
+  board result: unverified (no encrypted Central board role).
+- The read counter changed `main.rs` for every build, so the default
+  (`5f560608…`) and `secure,dle,2m` (`788e108e…`) images rebuilt from the
+  formatted tree have not been run on the board. Formatting the shared source
+  shifted panic-location line numbers: the `secure` rebuild is `c2f81124…`,
+  whose `.text` and `.highcode_low` are byte-identical to the board-tested
+  `9d51da92…` (its `.rodata` differs only in those 60 line-number bytes).
+- Host tests: `cargo test --features ch585,controller` 598 passed;
+  `--features ch585,controller,multi-link` 600 passed;
+  `--features ch585,controller,small-ram` 504 passed (the 54 two-slot
+  scheduler tests and two two-slot link tests are gated under small-ram);
+  `cargo fmt --check` is clean.
 
 ## Build / flash
 

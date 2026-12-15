@@ -334,6 +334,14 @@ pub enum ControlAction {
     Terminate(u8),
 }
 
+/// Outcome of a Central receiving an `LL` control PDU. The Central answers a
+/// Connection Parameters Request with `LL_CONNECTION_UPDATE_IND`, never RSP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CentralControlAction {
+    Action(ControlAction),
+    ConnParam(ConnParamParams),
+}
+
 /// Feature bit indices (Core 5.4, Vol 6, Part B, 4.6). Bit numbering is
 /// LSB-first across the eight response octets, so index 14 is octet 1 bit 6.
 pub const FEATURE_LE_ENCRYPTION: u8 = 0;
@@ -375,6 +383,89 @@ pub struct ConnParamParams {
     pub interval_max: u16,
     pub latency: u16,
     pub timeout: u16,
+}
+
+/// Parsed 24-byte `LL_CONNECTION_PARAM_REQ` payload.
+struct ConnParamRequest {
+    params: ConnParamParams,
+    preferred_periodicity: u8,
+    offsets: [u16; 6],
+}
+
+impl ConnParamRequest {
+    fn parse(payload: &[u8]) -> Result<Self, ConnError> {
+        if payload.len() != 24 {
+            return Err(ConnError::Length);
+        }
+        if payload[0] != LlCtrlOpcode::ConnectionParamReq as u8 {
+            return Err(ConnError::Header);
+        }
+        let mut offsets = [0u16; 6];
+        for (index, chunk) in payload[12..24].chunks_exact(2).enumerate() {
+            offsets[index] = le16(chunk);
+        }
+        Ok(Self {
+            params: ConnParamParams {
+                interval_min: le16(&payload[1..]),
+                interval_max: le16(&payload[3..]),
+                latency: le16(&payload[5..]),
+                timeout: le16(&payload[7..]),
+            },
+            preferred_periodicity: payload[9],
+            offsets,
+        })
+    }
+
+    /// Validate the Core 5.4 Vol 6 Part B 2.4.2.16 ranges and offsets.
+    fn validate(&self) -> Result<(), u8> {
+        let p = self.params;
+        if p.interval_min < 0x0006
+            || p.interval_max > 0x0c80
+            || p.interval_min > p.interval_max
+            || p.latency > 499
+            || p.timeout < 10
+            || p.timeout > 0x0c80
+            || u32::from(p.timeout) * 4 <= u32::from(p.interval_max) * u32::from(p.latency + 1)
+            || u16::from(self.preferred_periodicity) > p.interval_max
+        {
+            return Err(0x1e); // Invalid LL Parameters.
+        }
+        let mut valid = [0u16; 6];
+        let mut count = 0;
+        let mut invalid_seen = false;
+        for &offset in &self.offsets {
+            if offset == 0xffff {
+                invalid_seen = true;
+                continue;
+            }
+            if invalid_seen || offset >= p.interval_max || valid[..count].contains(&offset) {
+                return Err(0x1e);
+            }
+            valid[count] = offset;
+            count += 1;
+        }
+        Ok(())
+    }
+
+    /// Pick an interval inside the requested band, preferring a multiple of
+    /// `PreferredPeriodicity` when one fits.
+    fn choose(&self) -> ConnParamParams {
+        let p = self.params;
+        let mut interval = p.interval_min.max(0x0006);
+        if self.preferred_periodicity != 0 {
+            let period = u16::from(self.preferred_periodicity);
+            let multiple = (interval + period - 1) / period * period;
+            if multiple <= p.interval_max {
+                interval = multiple;
+            }
+        }
+        ConnParamParams {
+            interval_min: interval,
+            interval_max: interval,
+            latency: p.latency,
+            timeout: p.timeout,
+        }
+    }
 }
 
 /// Peripheral side of the Connection Parameters Request procedure. Only the
@@ -881,6 +972,43 @@ impl ControlState {
         };
         Ok(ControlAction::Reply(reply))
     }
+
+    /// Central-role control dispatch. A Peripheral-initiated Connection
+    /// Parameters Request is validated here and answered by the owner with
+    /// `LL_CONNECTION_UPDATE_IND` or `LL_REJECT_EXT_IND` (Core 5.4 Vol 6
+    /// Part B 5.1.7.2).
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
+    pub fn on_central_pdu<C: LinkTiming>(
+        &mut self,
+        conn: &mut C,
+        payload: &[u8],
+        local: LocalVersion,
+    ) -> Result<CentralControlAction, ConnError> {
+        if payload.first() == Some(&(LlCtrlOpcode::ConnectionParamReq as u8)) {
+            if !self.conn_param_supported() {
+                return Ok(CentralControlAction::Action(ControlAction::Reply(
+                    ControlPdu::unknown(LlCtrlOpcode::ConnectionParamReq as u8),
+                )));
+            }
+            let req = ConnParamRequest::parse(payload)?;
+            if req.validate().is_err() {
+                return Ok(CentralControlAction::Action(ControlAction::Reply(
+                    ControlPdu::reject_ext_ind(LlCtrlOpcode::ConnectionParamReq as u8, 0x1e),
+                )));
+            }
+            return Ok(CentralControlAction::ConnParam(req.choose()));
+        }
+        Ok(CentralControlAction::Action(
+            self.on_pdu(conn, payload, local)?,
+        ))
+    }
 }
 
 fn exact_len(payload: &[u8], len: usize) -> Result<(), ConnError> {
@@ -1138,6 +1266,78 @@ mod tests {
         assert!(ctrl.conn_param_request_pdu(0).is_none());
         assert_eq!(ctrl.take_conn_param_status(), Some(0x1a));
         assert!(!ctrl.conn_param_busy());
+    }
+
+    #[test]
+    fn a_central_accepts_a_parameters_request_as_an_update() {
+        let mut c = connection();
+        let mut ctrl = ControlState::new();
+        ctrl.local_features = feature_bits(&[FEATURE_LE_CONNECTION_PARAM_REQ]);
+        let mut req = conn_param_req_pdu();
+        req[9] = 0x10; // 20 ms periodicity; 32 ms is the next multiple in 24..40.
+        assert_eq!(
+            ctrl.on_central_pdu(&mut c, &req, LOCAL),
+            Ok(CentralControlAction::ConnParam(ConnParamParams {
+                interval_min: 0x0020,
+                interval_max: 0x0020,
+                latency: 0,
+                timeout: 0x0190,
+            }))
+        );
+        // No multiple of 21 ms fits in 24..40, so Interval_Min stays.
+        req[9] = 0x15;
+        assert_eq!(
+            ctrl.on_central_pdu(&mut c, &req, LOCAL),
+            Ok(CentralControlAction::ConnParam(ConnParamParams {
+                interval_min: 0x0018,
+                interval_max: 0x0018,
+                latency: 0,
+                timeout: 0x0190,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_central_rejects_out_of_range_parameters() {
+        let mut c = connection();
+        let mut ctrl = ControlState::new();
+        ctrl.local_features = feature_bits(&[FEATURE_LE_CONNECTION_PARAM_REQ]);
+        let base = conn_param_req_pdu();
+        let mut cases = [base; 9];
+        cases[0][1..3].copy_from_slice(&5u16.to_le_bytes());
+        cases[1][3..5].copy_from_slice(&0x0017u16.to_le_bytes());
+        cases[2][5..7].copy_from_slice(&500u16.to_le_bytes());
+        cases[3][7..9].copy_from_slice(&9u16.to_le_bytes());
+        // 100 ms timeout cannot cover 2 * 40 * 1.25 ms.
+        cases[4][7..9].copy_from_slice(&10u16.to_le_bytes());
+        cases[5][9] = 0x29;
+        cases[6][12..14].copy_from_slice(&0x0028u16.to_le_bytes());
+        cases[7][12..14].copy_from_slice(&10u16.to_le_bytes());
+        cases[7][14..16].copy_from_slice(&10u16.to_le_bytes());
+        cases[8][12..14].copy_from_slice(&10u16.to_le_bytes());
+        cases[8][14..16].copy_from_slice(&[0xff, 0xff]);
+        cases[8][16..18].copy_from_slice(&11u16.to_le_bytes());
+        for req in cases {
+            assert_eq!(
+                ctrl.on_central_pdu(&mut c, &req, LOCAL),
+                Ok(CentralControlAction::Action(ControlAction::Reply(
+                    ControlPdu::reject_ext_ind(0x0f, 0x1e)
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn a_central_without_the_feature_bit_reports_unknown() {
+        let mut c = connection();
+        let mut ctrl = ControlState::new();
+        let req = conn_param_req_pdu();
+        assert_eq!(
+            ctrl.on_central_pdu(&mut c, &req, LOCAL),
+            Ok(CentralControlAction::Action(ControlAction::Reply(
+                ControlPdu::unknown(0x0f)
+            )))
+        );
     }
 
     #[test]
