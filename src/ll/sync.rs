@@ -228,7 +228,8 @@ mod tests {
 
     #[test]
     fn receiver_skips_past_events_and_advances() {
-        let info = info(); // offset 6 ms, interval 100 ms
+        // offset 6 ms, interval 100 ms
+        let info = info();
         // Construction with grace keeps a just-due first event.
         let mut rx = SyncReceiver::new(info, 0x0041, 1_000, 30, 7_200, 500).unwrap();
         assert_eq!(rx.next_event(), Some((7_000, 25, 0)));

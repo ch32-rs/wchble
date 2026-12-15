@@ -1428,7 +1428,8 @@ impl SoftRunner {
         matched: Option<(u8, [u8; 6], u8)>,
     ) -> bool {
         self.create_sync = None;
-        let (addr_kind, addr, adv_sid) = matched.unwrap_or((request.addr_kind, request.addr, request.adv_sid));
+        let (addr_kind, addr, adv_sid) =
+            matched.unwrap_or((request.addr_kind, request.addr, request.adv_sid));
         if status == HCI_SUCCESS {
             self.sync = Some(SyncHandleState {
                 handle,
@@ -2729,8 +2730,7 @@ impl SoftRunner {
                     }
                     Err(status) => {
                         self.log_command(opcode, status);
-                        self.pending_reply =
-                            Some(error_command_complete(opcode, status, params));
+                        self.pending_reply = Some(error_command_complete(opcode, status, params));
                     }
                 }
                 return;
@@ -3433,15 +3433,7 @@ impl SoftRunner {
         let Some(request) = self.create_sync.take() else {
             return Err(HCI_COMMAND_DISALLOWED);
         };
-        let _ = self.sync_established(
-            HCI_OPERATION_CANCELLED_BY_HOST,
-            0,
-            &request,
-            0,
-            0,
-            0,
-            None,
-        );
+        let _ = self.sync_established(HCI_OPERATION_CANCELLED_BY_HOST, 0, &request, 0, 0, 0, None);
         Ok(&[])
     }
 
