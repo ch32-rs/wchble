@@ -1465,10 +1465,18 @@ fixture's fixed 600 µs single-AUX case.
 - [ ] **No active extended scan.** `AUX_SCAN_REQ` / scannable extended sets are
   not implemented; `Scan_Type` is passive only. Needed before scanning
   scannable extended sets, not needed for X2a.
-- [ ] **Other chips are code-only.** CH32V208/CH592/CH573 share the controller
-  code but have no extended-scan example or board run; do not infer capability
-  from the shared path. The V208 `x2-ext-adv-beacon` image only transmits a
-  fixture, it does not scan.
+- [x] **CH32V208 extended scanner board round (2026-12-16).** Added
+  `examples/ch32v208-ext-scan` (plain and `--features sync`) and raw-HCI
+  ext-adv sources `examples/ch585-ext-adv` / `examples/ch32v208-ext-adv`.
+  Probe `1a86:8010:7E238F0602BE` (V208) and `1a86:8010:F93D8F067E10` (CH585):
+  plain 1M `203e181e…` got 30 reports / 30 of 32 AUX, plain 2M 58 / 61 (both
+  HCI 0x0d markers matched); sync scanner `7ac7d43b…` against CH585 periodic
+  source got 186 reports / 0 misses (1M) and 181 / 1 (2M), interval 128, last
+  0x0f payload matched. Evidence:
+  `local-docs/results/ch32v208-parity-20261216/ext-scan/`.
+- [ ] **CH592/CH573 extended scanning are code-only.** They share the
+  controller code but have no extended-scan example or board run; do not infer
+  capability from the shared path or the V208 result.
 
 ## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
 
@@ -1502,10 +1510,16 @@ sync), 0x2059 (receive enable), and 0x0e/0x0f/0x10 events (decoded with
   A second Codex pass (`phase3-rereview.md`) still failed F3/F5/F7; after the
   residual fixes, scanner `f52bd48400e39b46` retested 165/0 (1M) and 175/4 (2M)
   with the same fixtures and interval 128.
-- [ ] **HCI-driven periodic advertiser on air.** `PeriodicAdvState` and HCI
-  0x203e-0x2040 are host-tested, and `PeriodicAdvState` built the on-air PDUs
-  in the V208 fixture, but there is no standalone HCI-driven CH585 periodic
-  advertiser example yet.
+- [x] **HCI-driven periodic advertiser and V208 sync receive (2026-12-16).**
+  `examples/ch585-ext-adv` and `examples/ch32v208-ext-adv` configure set 0
+  through HCI 0x2005/0x2036/0x2037/0x203e/0x203f/0x2039/0x2040 and send one
+  `AUX_SYNC_IND` per 160 ms round. Cross-board 1M/2M matrix on probes
+  `1a86:8010:F93D8F067E10` and `1a86:8010:7E238F0602BE`: V208 scanner
+  `7ac7d43b…` got 186/0 (1M) and 181/1 (2M) periodic reports from CH585
+  images `d6ec6240…` / `2a7c8602…`; CH585 scanner `6880df83…` got 179/4 and
+  171/6 from V208 images `8665eb06…` / `7af9aed0…`. All matched the 128-byte
+  X2a marker, interval 128. Evidence:
+  `local-docs/results/ch32v208-parity-20261216/ext-scan/` and `ext-adv/`.
 - [ ] **Periodic train + connection coexistence.** `src/ll/sched.rs` still has
   a single background slot; periodic advertising/sync coexisting with an active
   connection is not implemented or board-verified and is not claimed.

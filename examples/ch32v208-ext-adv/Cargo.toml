@@ -1,0 +1,32 @@
+[workspace]
+
+[package]
+name = "ch32v208-ext-adv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+# Add SyncInfo to AUX_ADV_IND and transmit one AUX_SYNC_IND per 160 ms round.
+periodic = []
+# Carry AUX_ADV_IND and AUX_SYNC_IND on LE 2M.
+phy-2m = []
+
+[dependencies]
+ch32-hal = { path = "../../../ch32-hal", features = [
+    "ch32v208wbu6",
+    "memory-x",
+    "embassy",
+    "rt",
+], default-features = false }
+wchble = { path = "../..", features = ["ch32v208", "controller"] }
+qingke-rt = "0.8"
+qingke = "0.8"
+panic-halt = "1.0"
+static_cell = "2.1"
+
+[profile.release]
+strip = false
+lto = true
+opt-level = 3
