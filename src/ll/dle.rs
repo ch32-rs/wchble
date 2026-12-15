@@ -50,6 +50,14 @@ pub struct LengthParams {
 impl LengthParams {
     /// Prefer a requested size but keep every field inside the valid DLE
     /// ranges. Every request or response we send goes through this.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub const fn clamped(self) -> Self {
         Self {
             max_rx_octets: clamp(self.max_rx_octets, LL_LEGACY_PAYLOAD, LL_MAX_PAYLOAD),
@@ -60,6 +68,14 @@ impl LengthParams {
     }
 
     /// Parse the eight payload octets (opcode excluded).
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn from_octets(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 8 {
             return None;
@@ -72,6 +88,14 @@ impl LengthParams {
         })
     }
 
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn to_octets(self) -> [u8; 8] {
         let mut out = [0; 8];
         out[0..2].copy_from_slice(&self.max_rx_octets.to_le_bytes());
@@ -212,6 +236,14 @@ impl DataLength {
 
     /// Store a peer `LL_LENGTH_REQ` and return our response. A request and a
     /// response carry identical fields, so both use this.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            not(feature = "small-ram"),
+            not(feature = "ch573")
+        ),
+        link_section = ".highcode"
+    )]
     pub fn on_peer_length(&mut self, peer: LengthParams) -> LengthParams {
         let peer = peer.clamped();
         self.peer_rx_octets = Some(peer.max_rx_octets);

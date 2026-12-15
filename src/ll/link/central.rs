@@ -10,7 +10,8 @@ use crate::ll::acl::{DataPdu, LinkSequence, RxStatus};
 use crate::ll::central::CentralConnection;
 use crate::ll::conn::{time_reached, ConnError, ConnectParams, ConnectionUpdate};
 use crate::ll::ctrl::{
-    termination_reason, ControlAction, ControlPdu, ControlState, FEATURE_LE_ENCRYPTION,
+    termination_reason, CentralControlAction, ControlAction, ControlPdu, ControlState,
+    FEATURE_LE_ENCRYPTION,
 };
 use crate::ll::enc::{
     CentralStage, CentralStart, EncError, Encryption, MAX_ENCRYPTED, MAX_PLAINTEXT,
@@ -73,7 +74,7 @@ pub struct CentralLink<E: AesEngine> {
     /// Encrypted PDU prepared outside the event.
     pending_enc_tx: Option<EncTx>,
     /// Ciphertext received last event; decrypted in the next gap.
-    deferred_rx: Option<DeferredRx>,
+    deferred_rx: DeferredRx,
     /// HCI Encryption Change to report: `(status, enabled)`.
     enc_change: Option<(u8, u8)>,
     /// A Host Enable Encryption request that arrived while TX was busy.
@@ -126,7 +127,7 @@ impl<E: AesEngine> CentralLink<E> {
             rx_encrypted: false,
             arm_rx_on_send: false,
             pending_enc_tx: None,
-            deferred_rx: None,
+            deferred_rx: DeferredRx::empty(),
             enc_change: None,
             pending_enable: None,
             enc_rsp_seen: false,
@@ -160,7 +161,7 @@ impl<E: AesEngine> CentralLink<E> {
             self.start.abort();
             self.enc = None;
             self.pending_enc_tx = None;
-            self.deferred_rx = None;
+            self.deferred_rx.pending = false;
             self.rx_encrypted = false;
             self.arm_rx_on_send = false;
             self.pending_host = None;
@@ -240,7 +241,7 @@ impl<E: AesEngine> CentralLink<E> {
             && self.terminate_requested.is_none()
             && self.terminating.is_none()
             && self.pending_enc_tx.is_none()
-            && self.deferred_rx.is_none()
+            && !self.deferred_rx.pending
             && !self.start.owns_link()
             && !self.link.has_outstanding()
     }
@@ -479,6 +480,36 @@ fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     None
 }
 
+/// Dispatch a peer control PDU on a Central link. A peer-initiated
+/// Connection Parameters Request becomes an update; a collision with an
+/// update already in progress is rejected with 0x23.
+fn on_peer_control<E: AesEngine>(
+    l: &mut CentralLink<E>,
+    payload: &[u8],
+) -> Result<ControlAction, ConnError> {
+    if payload.first() == Some(&0x0f)
+        && l.control.conn_param_supported()
+        && (l.update_request.is_some() || l.update_report.is_some() || l.update_failure.is_some())
+    {
+        return Ok(ControlAction::Reply(ControlPdu::reject_ext_ind(0x0f, 0x23)));
+    }
+    match l
+        .control
+        .on_central_pdu(&mut l.conn, payload, LOCAL_VERSION)?
+    {
+        CentralControlAction::Action(action) => Ok(action),
+        CentralControlAction::ConnParam(params) => {
+            l.update_request = Some((
+                params.interval_min,
+                params.interval_max,
+                params.latency,
+                params.timeout,
+            ));
+            Ok(ControlAction::None)
+        }
+    }
+}
+
 /// Decrypt the PDU deferred by the last event and dispatch it. MIC failure
 /// terminates with 0x3d.
 fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
@@ -486,13 +517,18 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
     l: &mut CentralLink<E>,
     now: u32,
 ) -> Option<u8> {
-    let rx = l.deferred_rx.take()?;
+    if !l.deferred_rx.pending {
+        return None;
+    }
+    let header = l.deferred_rx.header;
+    let payload_len = usize::from(l.deferred_rx.len);
+    l.deferred_rx.pending = false;
     let mut plain = [0u8; MAX_PLAINTEXT];
     let decrypted = {
         let Some(enc) = l.enc.as_mut() else {
             return Some(0x1e);
         };
-        enc.decrypt(rx.header, &rx.payload[..usize::from(rx.len)], &mut plain)
+        enc.decrypt(header, &l.deferred_rx.payload[..payload_len], &mut plain)
     };
     let len = match decrypted {
         Ok(len) => len,
@@ -507,7 +543,7 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
         }
     };
     host.sec_inc(SEC_ENCRYPTED_RX);
-    let llid = rx.header & 3;
+    let llid = header & 3;
     let payload = &plain[..len];
     if llid == 3 {
         if !l.enc_active() {
@@ -527,7 +563,7 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
         }
         host.stat_put(STAT_LAST_CONTROL, u32::from(payload[0]));
         host.diag_control_opcode(payload[0]);
-        match l.control.on_pdu(&mut l.conn, payload, LOCAL_VERSION) {
+        match on_peer_control(l, payload) {
             Ok(action) => {
                 l.apply_data_length(host);
                 match action {
@@ -1021,6 +1057,17 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             None => EventEnd::Continue,
         };
     }
+    // A deferred encrypted terminate closes on the first fresh TX: its NESN
+    // acknowledges the peer's terminate even if the peer sends nothing after.
+    if !retry {
+        if let Some(reason) = l.deferred_terminate.take() {
+            host.stat_inc(STAT_TERMINATED_ACK);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
+            return EventEnd::Close(reason);
+        }
+    }
     if l.arm_rx_on_send {
         // Our encrypted LL_START_ENC_RSP is on air: the peer's next PDU is
         // its encrypted response. RX stays off until exactly this point.
@@ -1109,7 +1156,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     // empty PDUs are never encrypted.
     let ciphertext = l.rx_encrypted && !(llid == 1 && payload.is_empty());
     let capacity = if ciphertext {
-        l.deferred_rx.is_none()
+        !l.deferred_rx.pending
             && match llid {
                 // The bridge stores plaintext: reserve without the MIC.
                 1 | 2 => host.can_receive_acl(llid, payload.len().saturating_sub(BLE_MIC_LEN)),
@@ -1158,15 +1205,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             if ciphertext {
                 // AES-CCM cannot fit in the response window; hold the PDU and
                 // decrypt it after the event.
-                let mut copy = [0u8; MAX_ENCRYPTED];
-                copy[..payload.len()].copy_from_slice(payload);
-                l.deferred_rx = Some(DeferredRx {
-                    header,
-                    payload: copy,
-                    len: payload.len() as u8,
-                    end: packet.end,
-                    acked: false,
-                });
+                l.deferred_rx.store(header, payload, packet.end);
             } else {
                 match llid {
                     1 if payload.is_empty() => {}
@@ -1224,7 +1263,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                     None => host.note_bad_pdu(header, payload.len()),
                                 }
                             }
-                            _ => match l.control.on_pdu(&mut l.conn, payload, LOCAL_VERSION) {
+                            _ => match on_peer_control(l, payload) {
                                 Ok(action) => {
                                     l.apply_data_length(host);
                                     match action {
@@ -1285,17 +1324,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             return EventEnd::Stopped;
         }
         return EventEnd::Close(reason);
-    }
-    // A deferred terminate whose ACK was late closes on the first fresh TX:
-    // this event's response carried the NESN that acknowledges the resend.
-    if !retry {
-        if let Some(reason) = l.deferred_terminate.take() {
-            host.stat_inc(STAT_TERMINATED_ACK);
-            if !radio.stop(clock) {
-                return EventEnd::Stopped;
-            }
-            return EventEnd::Close(reason);
-        }
     }
     match l.expiration(host, clock.now_us()) {
         Some(reason) => EventEnd::Close(reason),

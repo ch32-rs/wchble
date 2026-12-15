@@ -235,7 +235,10 @@ bounded and does not include security or multi-role work.
 - [ ] Adapt small-ram regression coverage for single-link backpressure,
   lifecycle and reset handling, ACL credit recovery, and generation reuse.
   Some default-profile tests for these behaviors are gated in small-ram;
-  a passing small-ram suite does not establish equivalent coverage.
+  a passing small-ram suite does not establish equivalent coverage. The 54
+  two-slot scheduler tests and two two-slot link tests are also gated
+  (`not(feature = "small-ram")`); `--features ch585,controller,small-ram`
+  passes 504 tests (2026-12-15).
 - [ ] Record image hash, commands, probe, peer, failures and raw captures;
   keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
   CSA #2 and OTA.
@@ -443,17 +446,59 @@ peripheral connection run below, and a minimal NUS GATT server in
   `flash -e` cycles and four boots did not reproduce the stage-2 stall or the
   80 s silent start. Evidence:
   `local-docs/results/ch32v208-closeout-20261210/`.
-- [ ] Open for this role: encrypted reads from Android; a central that
-  completes the Peripheral-initiated CP procedure with the 0x10 RSP (Android
-  lacks feature bit 1; the macOS central sends no 0x10, its 0x00 is only
-  recorded as a received opcode, and one capture shows that indication
-  carrying the requested values); the Central-side encrypted terminate;
-  the local close at the cap itself (the peer ACK arrived first); a real stop
-  failure (none observed; the engine can stop at deadlines before the RX
-  completes, so a false return is not ruled out; currently fault-injection and
-  host-test only); the high duplicate/retransmit/late
-  counts on encrypted links (dup = retx = 21178 and 8009 late in the 30-minute
-  run; clean GATT/MIC, not root-caused); the one-off entropy-gate boot failure
+- [x] Encrypted-link duplicate/retransmit/late root cause (2026-12-15,
+  branch `docs/audit-20261213` base `228a45d` plus the local shared-engine
+  changes). The 2026-12-10 observation (30-minute run dup = retx = 21178,
+  8009 late / 42367 attempts; secure+DLE+2M 174/174, 172 late / 360) was
+  caused by more hot code landing in the slow >128 KiB region as the secure
+  image grew, plus whole-array copies in the event window. `RunnerHost` ACL
+  wrappers, LL connection/control/DLE/enc helpers, `SoftRunner` bridge
+  accessors and the V208 PHY-bit helpers now sit in `.highcode` (skipped for
+  CH573, whose 18 KiB SRAM has no room for more); `DeferredRx`
+  and `DeferredControl` copy only the received bytes in place, and the
+  prepared encrypted TX slot is queued by reference instead of moving its
+  251-byte buffer. Final Android-probe runs (CPH2411, probe
+  `1a86:8010:7E238F0602BE`): `secure` `bf87a893…` 454 events / 549 RX /
+  549 TX ok, late 0, dup 0, retx 0, SEC active 1, GATT 1/1, close `0x13`;
+  `secure,dle,2m` `e287e547…` 458 events / 554 RX / 553 TX ok, late 1,
+  dup 2, retx 2, PHY 2/2, `DataLengthUpdated` 1, close `0x13`; default
+  `7da8c339…` 350 events / 350 RX / 346 TX ok, late 4, dup/retx 5, close
+  `0x13`. Host tests 590 passed. Evidence:
+  `local-docs/results/ch32v208-late-20261215/`.
+- [x] Android encrypted GATT read (2026-12-15, branch
+  `docs/audit-20261213` base `228a45d` plus working-tree changes). The NUS RX
+  handler now counts accepted `GattEvent::Read` in `GATTSTATS[1]`; a probe-app
+  copy with a `read` extra (`local-docs/research/android-probe-read`) read the
+  written value after encryption. Image `9d51da92…` (`secure`, 15 s,
+  CPH2411): Android `read_callback` status 0, hex `4142434445`,
+  `matches:true`; `GATTSTATS (1,1,1,1,0,5,23,0)`, SEC encrypted TX/RX 5/10,
+  active 1, MIC failures 0, `LINKSTATS` 357 events / 487 RX / 487 TX ok,
+  late/dup/retx 0, close `0x13`, `TERMINATED_ACK` 1. Evidence:
+  `local-docs/results/ch32v208-followup-20261215/`.
+- [x] Central completes a Peripheral-initiated Connection Parameters Request
+  (2026-12-15). Per Core 5.4 Vol 6 Part B 5.1.7.2 the Central must answer
+  `LL_CONNECTION_PARAM_REQ` (0x0F) with `LL_CONNECTION_UPDATE_IND` (0x00) or
+  `LL_REJECT_EXT_IND` (0x11), never `LL_CONNECTION_PARAM_RSP` (0x10). The
+  earlier open wording expecting a 0x10 RSP was nonconformant. Shared
+  `ControlState::on_central_pdu` now validates fields/offsets and chooses an
+  interval using `PreferredPeriodicity`; `CentralLink` schedules the update,
+  rejects invalid parameters with 0x1E, active-update collisions with 0x23,
+  and unsupported feature bit 1 with `LL_UNKNOWN_RSP`. Plaintext/encrypted
+  host tests cover these paths; board verification is unverified because the
+  V208 example is Peripheral-only and the CH585 Central fixture lacks a peer
+  CP setup.
+- [x] Central-side encrypted terminate (2026-12-15). Fixed the deferred
+  terminate so the close on the first fresh TX runs before waiting for RX and
+  is not skipped by `RxResult::Missed` when the peer sends no packet after its
+  encrypted `LL_TERMINATE_IND`; retry events still wait. Host test updated to
+  a missed-RX next event. Host suite: 598 passed. Board verification is
+  unverified (no encrypted Central board role). The historical 2026-12-10
+  macOS/Android CP captures and their notes above remain as recorded.
+- [ ] Open for this role: the local close at the cap itself (the peer ACK
+  arrived first); a real stop failure (none observed; the engine can stop at
+  deadlines before the RX completes, so a false return is not ruled out;
+  currently fault-injection and host-test only); the one-off entropy-gate boot
+  failure
   after `wlink erase` (seen once, not reproduced in this round's four boots).
   The budget terminate path also passed with two shortened budgets: 8 s
   (Android, status 22) and 20 s (`85e48050…`, macOS `CBErrorDomain` 7, close

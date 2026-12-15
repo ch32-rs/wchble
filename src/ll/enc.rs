@@ -149,6 +149,14 @@ impl SessionKey {
 }
 
 /// Build the 13-octet CCM nonce for a packet counter and direction.
+#[cfg_attr(
+    all(
+        target_arch = "riscv32",
+        not(feature = "small-ram"),
+        not(feature = "ch573")
+    ),
+    link_section = ".highcode"
+)]
 pub fn nonce(iv: &[u8; 8], counter: u64, direction_bit: bool) -> [u8; 13] {
     let mut n = [0; 13];
     n[..5].copy_from_slice(&counter.to_le_bytes()[..5]);

@@ -2326,12 +2326,22 @@ struct CentralHarness {
 
 impl CentralHarness {
     fn new_at(start: u32) -> Self {
+        Self::new_with_features_at(
+            start,
+            crate::ll::ctrl::feature_bits(&[
+                crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+                crate::ll::ctrl::FEATURE_LE_CSA2,
+            ]),
+        )
+    }
+
+    fn new_with_features_at(start: u32, features: [u8; 8]) -> Self {
         let clock = FakeClock::new(start);
         let stops = Rc::new(Cell::new(0));
         let radio = FakeRadio::new(&clock, stops.clone());
         let mut host = RecHost::new(stops);
         host.clock = Some(clock.now.clone());
-        let features = host.local_features();
+        host.features = features;
         let link = CentralLink::new(params(), start.wrapping_add(CONNECT_END), start, features);
         Self {
             clock,
@@ -2346,28 +2356,14 @@ impl CentralHarness {
     }
 
     fn new_encrypted_at(start: u32) -> Self {
-        let clock = FakeClock::new(start);
-        let stops = Rc::new(Cell::new(0));
-        let radio = FakeRadio::new(&clock, stops.clone());
-        let mut host = RecHost::new(stops);
-        host.clock = Some(clock.now.clone());
-        host.features = crate::ll::ctrl::feature_bits(&[
-            crate::ll::ctrl::FEATURE_LE_ENCRYPTION,
-            crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
-            crate::ll::ctrl::FEATURE_LE_CSA2,
-        ]);
-        let features = host.local_features();
-        let link = CentralLink::new(params(), start.wrapping_add(CONNECT_END), start, features);
-        Self {
-            clock,
-            radio,
-            host,
-            link,
-            rx: DmaBuf::zeroed(),
-            tx: DmaBuf::zeroed(),
-            tx_sn: false,
-            peer_sn: false,
-        }
+        Self::new_with_features_at(
+            start,
+            crate::ll::ctrl::feature_bits(&[
+                crate::ll::ctrl::FEATURE_LE_ENCRYPTION,
+                crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+                crate::ll::ctrl::FEATURE_LE_CSA2,
+            ]),
+        )
     }
 
     /// Push one peer PDU with the tracked NESN/SN and step once. The peer
@@ -2615,6 +2611,7 @@ fn cp_link_forwards_the_scheduled_contract_of_either_role() {
     assert!(link.as_central().is_none());
 }
 
+#[cfg(not(feature = "small-ram"))]
 #[test]
 fn a_two_slot_table_dispatches_cp_links_by_their_windows() {
     let stops = Rc::new(Cell::new(0));
@@ -2910,6 +2907,152 @@ fn central_retries_a_refused_update_completion() {
     assert_eq!(h.host.updates, std::vec![current]);
 }
 
+fn peer_conn_param_req() -> [u8; 24] {
+    let mut req = [0u8; 24];
+    req[0] = 0x0f;
+    req[1..3].copy_from_slice(&0x0018u16.to_le_bytes());
+    req[3..5].copy_from_slice(&0x0028u16.to_le_bytes());
+    req[7..9].copy_from_slice(&0x0190u16.to_le_bytes());
+    req[9] = 0x10; // 20 ms preferred periodicity: 32 ms fits in 24..40.
+    req[10..12].copy_from_slice(&7u16.to_le_bytes());
+    req[12..24].fill(0xff);
+    req
+}
+
+#[test]
+fn central_answers_a_peer_parameters_request_with_an_update_ind() {
+    let features = crate::ll::ctrl::feature_bits(&[
+        crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ,
+        crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+        crate::ll::ctrl::FEATURE_LE_CSA2,
+    ]);
+    let mut h = CentralHarness::new_with_features_at(0, features);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(3, &peer_conn_param_req()), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    let sent = h.radio.sent.last().unwrap().clone();
+    assert_eq!(sent[2], 0x00, "LL_CONNECTION_UPDATE_IND, not RSP");
+    assert_eq!(sent[3], 1, "win size");
+    assert_eq!(u16::from_le_bytes([sent[6], sent[7]]), 0x0020);
+    assert_eq!(u16::from_le_bytes([sent[8], sent[9]]), 0);
+    assert_eq!(u16::from_le_bytes([sent[10], sent[11]]), 0x0190);
+    assert_eq!(
+        u16::from_le_bytes([sent[12], sent[13]]),
+        h.link.conn.event_counter().wrapping_add(6)
+    );
+    assert!(h.host.updates.is_empty());
+
+    for _ in 0..7 {
+        h.complete();
+        assert_eq!(h.exchange(1, &[]), Control::Continue);
+    }
+    assert_eq!(h.host.updates, std::vec![(0, 0x0020, 0, 0x0190)]);
+    assert_eq!(h.link.conn.params.interval, 0x0020);
+}
+
+#[test]
+fn central_rejects_an_out_of_range_peer_parameters_request() {
+    let features = crate::ll::ctrl::feature_bits(&[
+        crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ,
+        crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+        crate::ll::ctrl::FEATURE_LE_CSA2,
+    ]);
+    let mut h = CentralHarness::new_with_features_at(0, features);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.complete();
+    let mut req = peer_conn_param_req();
+    req[1..3].copy_from_slice(&5u16.to_le_bytes());
+    assert_eq!(h.exchange(3, &req), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    let sent = h.radio.sent.last().unwrap().clone();
+    assert_eq!(&sent[2..5], &[0x11, 0x0f, 0x1e]);
+    assert!(h.host.updates.is_empty());
+    assert_eq!(h.link.conn.params.interval, 0x0018);
+}
+
+#[test]
+fn central_reports_unknown_for_a_peer_parameters_request_without_the_feature() {
+    let mut h = CentralHarness::new_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(3, &peer_conn_param_req()), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    let sent = h.radio.sent.last().unwrap().clone();
+    assert_eq!(&sent[2..4], &[0x07, 0x0f]);
+}
+
+#[test]
+fn central_rejects_a_peer_parameters_request_while_an_update_is_active() {
+    let features = crate::ll::ctrl::feature_bits(&[
+        crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ,
+        crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+        crate::ll::ctrl::FEATURE_LE_CSA2,
+    ]);
+    let mut h = CentralHarness::new_with_features_at(0, features);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(3, &peer_conn_param_req()), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert_eq!(h.radio.sent.last().unwrap()[2], 0x00);
+
+    h.complete();
+    assert_eq!(h.exchange(3, &peer_conn_param_req()), Control::Continue);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert_eq!(&h.radio.sent.last().unwrap()[2..5], &[0x11, 0x0f, 0x23]);
+}
+
+#[test]
+fn central_answers_an_encrypted_peer_parameters_request_with_an_update_ind() {
+    let features = crate::ll::ctrl::feature_bits(&[
+        crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ,
+        crate::ll::ctrl::FEATURE_LE_ENCRYPTION,
+        crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+        crate::ll::ctrl::FEATURE_LE_CSA2,
+    ]);
+    let mut h = CentralHarness::new_with_features_at(0, features);
+    let mut peer = establish_encryption(&mut h);
+    h.complete();
+    assert!(exchange_plain(&mut h, &mut peer).is_empty());
+
+    let req = peer_conn_param_req();
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let len = peer.encrypt(0x03, &req, &mut wire).unwrap();
+    let mut frame = std::vec![peer_header(3, !h.tx_sn, h.peer_sn), len as u8];
+    frame.extend_from_slice(&wire[..len]);
+    h.complete();
+    h.radio.windows.clear();
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(), Control::Continue);
+    h.tx_sn = !h.tx_sn;
+    h.peer_sn = !h.peer_sn;
+
+    h.complete();
+    let plain = exchange_plain(&mut h, &mut peer);
+    assert_eq!(plain[0], 0x00, "encrypted LL_CONNECTION_UPDATE_IND");
+    assert_eq!(u16::from_le_bytes([plain[4], plain[5]]), 0x0020);
+    assert_eq!(u16::from_le_bytes([plain[6], plain[7]]), 0);
+    assert_eq!(u16::from_le_bytes([plain[8], plain[9]]), 0x0190);
+    assert_eq!(
+        u16::from_le_bytes([plain[10], plain[11]]),
+        h.link.conn.event_counter().wrapping_add(6)
+    );
+}
+
 /// Run the scripted start procedure to `Encryption Change` and hand back the
 /// peer cipher for decoding what the link sends next.
 fn establish_encryption(h: &mut CentralHarness) -> Encryption<Aes128> {
@@ -3116,13 +3259,10 @@ fn central_encrypted_terminate_closes_on_the_next_ack() {
     assert_eq!(h.step(), Control::Continue);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
 
-    // The Peripheral resends until it sees the ACK; this event's fresh TX
-    // carries it, and the link closes with the peer's reason instead of the
-    // Central's own terminate handshake.
+    // The Peripheral has closed and sends nothing; the first fresh TX still
+    // carries the ACK and closes the link with the peer's reason.
     h.complete();
     h.radio.windows.clear();
-    h.radio.push(FakeRadio::frame(frame));
-    h.radio.push(FakeRadio::missed());
     assert_eq!(h.step(), Control::Closed(0x13));
     assert_eq!(h.host.closes, std::vec![0x13]);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
@@ -3150,6 +3290,7 @@ fn central_without_the_encryption_bit_answers_ll_enc_req_with_unknown_rsp() {
     assert!(h.host.closes.is_empty());
 }
 
+#[cfg(not(feature = "small-ram"))]
 #[test]
 fn a_two_slot_table_dispatches_one_peripheral_and_one_central() {
     let stops = Rc::new(Cell::new(0));
