@@ -1716,6 +1716,15 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   `reads=6`/`writes=3`, Host `cycles_completed=3`.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
   CH585 `hogp` remains the reference.
+- [x] **CP dual-role example (2026-12-16).** `examples/ch32v208-trouble-gatt`
+  ported from CH585, with V208 HAL/clock/radio/flash adaptations. The CP build
+  (`--features secure,privacy,cp`) links: flash ends at `0x06F40C` with
+  3,060 bytes free before the bond store at `0x70000`; BSS 29,444 bytes,
+  ~35 KiB stack free — SRAM is not a blocker. Not board-verified.
+- [ ] **HOGP on V208 is flash-blocked (2026-12-16).** `--features hogp` does
+  not link: the HOGP report-map parser pushes the image past the bond store at
+  `0x70000`. Unblock requires either moving the bond store, shrinking the
+  image, or reducing code size in the HOGP parser. SRAM is fine (~35 KiB).
 - [x] **Multi-link 1P+3C SRAM honesty on V208 (2026-12-16).** Shared
   `multi-link` table builds (`cargo test --features ch32v208,controller,multi-link`
   600). Measuring `examples/ch32v208-ble` with `wchble/multi-link`: default
