@@ -448,7 +448,18 @@ fn receive_scan(
                     connect_done = Some(done);
                     put(48, done.wrapping_sub(end));
                 }
-                Err(_) => inc(17),
+                Err(_) => {
+                    inc(17);
+                    // Snapshot LLE/BB state after an arm timeout for the next
+                    // bring-up round (MODE/IRQSTAT/WINDOW/CMD).
+                    unsafe {
+                        let debug = core::ptr::addr_of_mut!(IND_DEBUG).cast::<u32>();
+                        debug.add(0).write_volatile(reg(LLE_BASE, lle::MODE));
+                        debug.add(1).write_volatile(reg(LLE_BASE, lle::IRQSTAT));
+                        debug.add(2).write_volatile(reg(LLE_BASE, lle::WINDOW));
+                        debug.add(3).write_volatile(reg(LLE_BASE, lle::CMD));
+                    }
+                }
             }
             let arm = arm_at.wrapping_sub(end);
             put(47, clock.now_us().wrapping_sub(end));

@@ -653,9 +653,16 @@ impl Ch32v208Radio {
         let hw_window = unsafe { regs::read(LLE_BASE, lle::WINDOW) };
 
         unsafe {
+            // Vendor LLE IRQ on RX_DONE does `AUTOCFG = (AUTOCFG & ~3) | 1`
+            // before `ll_initiate_tx`. Polling paths must mirror that arm bit
+            // or TX_TRIG alone leaves the initiator window idle.
             let pending = regs::read(LLE_BASE, lle::IRQSTAT);
-            regs::write(LLE_BASE, lle::IRQSTAT, pending & 0x0f);
+            regs::write(LLE_BASE, lle::IRQSTAT, pending & lle_irq::TX_DONE);
+            let cfg = regs::read(BB_BASE, bb::AUTOCFG);
+            regs::write(BB_BASE, bb::AUTOCFG, (cfg & !autocfg::ARM_MASK) | 0x1);
             regs::write(LLE_BASE, lle::TXBUFPTR, tx_ptr as u32);
+            regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
+            regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
             regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::TX_TRIG);
             regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
         }
@@ -663,10 +670,12 @@ impl Ch32v208Radio {
         let started = clock.now_us();
         let deadline = started.wrapping_add(hw_window / 2).wrapping_add(200);
         loop {
+            // Basic TX on V208 completes with IRQ bit1; do not treat WINDOW
+            // expiry alone as success (that falsely advanced the link state).
             let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
-            if st & 0x0f != 0 {
+            if st & lle_irq::TX_DONE != 0 {
                 unsafe {
-                    regs::write(LLE_BASE, lle::IRQSTAT, st & 0x0f);
+                    regs::write(LLE_BASE, lle::IRQSTAT, lle_irq::TX_DONE);
                 }
                 return Ok(clock.now_us());
             }

@@ -1702,9 +1702,18 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   `set_initiator_rx`, `initiate_tx`, `examples/ch32v208-central`) builds and
   passes offline `tools/test_run.py`. Status is `code`/`host-tested` until a
   Mac/Android positive phase is recorded.
-- [ ] **Central board round.** Flash short-run/release on the V208 probe with
-  Mac or Android source `wch208-c1`; archive counters + image hash under the
-  parity evidence root; only then raise the Central row to `board-verified`.
+- [ ] **Central board round — blocked on initiate TX_DONE (2026-12-16).**
+  Short-run Mac positive on probe `1a86:8010:7E238F0602BE` with source
+  `wch208-c1`: scan/CRC/target match work (`target_matches=3`), but
+  `Ch32v208Radio::initiate_tx` does not raise LLE `TX_DONE` after
+  `TX_TRIG` in MODE `0xD9` (arm +1 µs, timeout ~717 µs).
+  Treating WINDOW expiry as success falsely yields `connect_sent` and
+  18 empty-PDU events with `first_rx=0`; Mac keeps advertising
+  (`no_traffic`). Evidence:
+  `local-docs/results/ch32v208-parity-20261216/central/mac-positive-*`.
+  Next: finish RE of CH583 `ll_initiate_tx` / IRQ AUTOCFG arm against the
+  live V208 register snapshot; do not raise the Central row until a peer
+  accepts CONNECT_IND.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
   CH585 `hogp` remains the reference.
 - [ ] **Multi-link 1P+3C on 64 KiB SRAM.** Shared `multi-link` table builds for
