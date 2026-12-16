@@ -154,7 +154,10 @@ impl LinkSequence {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn queue(&mut self, llid: u8, payload: &[u8]) -> Result<(), TxError> {
@@ -194,7 +197,10 @@ impl LinkSequence {
     /// The returned length and the PDU length octet delimit the valid bytes;
     /// the retained backing store may contain stale bytes after that boundary.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     #[inline(never)]
@@ -223,7 +229,10 @@ impl LinkSequence {
     /// Header RFU bits 6 and 7 are ignored. CP=1 (a third CTEInfo header byte)
     /// is not supported by this two-byte-header legacy path.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn on_rx(&mut self, header: u8, payload: &[u8], crc_ok: bool, accept: bool) -> RxOutcome {

@@ -25,7 +25,10 @@ pub const SAMPLE_SLOTS: usize = 32;
 /// ChaCha20 block function (RFC 8439 §2.3): 64 keystream bytes for
 /// `counter`/`nonce` under `key`.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
@@ -129,7 +132,10 @@ impl ChaCha20Drbg {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn rekey(&mut self) {
@@ -142,7 +148,10 @@ impl ChaCha20Drbg {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn next_block(&mut self) -> [u8; 64] {
@@ -158,7 +167,10 @@ impl ChaCha20Drbg {
     /// discarded at the end of the call, so a short request advances the
     /// generator by a whole block.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn fill(&mut self, out: &mut [u8]) {
@@ -170,7 +182,10 @@ impl ChaCha20Drbg {
 
     /// One 32-bit value for LL access addresses / CRCInit.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn next_u32(&mut self) -> u32 {
@@ -211,7 +226,10 @@ impl EntropyPool {
     /// Absorb one raw sample. Samples wrap around the slot array, so a long
     /// run keeps mixing instead of saturating.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn add_sample(&mut self, sample: u32) {
@@ -236,7 +254,10 @@ impl EntropyPool {
 
     /// Condition the accumulated samples into a 32-byte seed.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn seed(&self) -> [u8; SEED_LEN] {

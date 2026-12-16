@@ -58,7 +58,7 @@ impl ControlPdu {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -80,7 +80,7 @@ impl ControlPdu {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -252,7 +252,7 @@ impl ControlPdu {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -276,7 +276,7 @@ impl EncReq {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -632,7 +632,7 @@ impl ControlState {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -700,7 +700,7 @@ impl ControlState {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -755,7 +755,10 @@ impl ControlState {
     /// LL_LENGTH_REQ took 52 us here (ch585-trouble-gatt, tx_late events);
     /// the crypto/AES paths use the same section for the same reason.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn on_pdu<C: LinkTiming>(
@@ -980,7 +983,7 @@ impl ControlState {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"

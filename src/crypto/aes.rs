@@ -14,7 +14,10 @@
 /// S-box accesses dominate the hot path; on RISC-V place the table next to
 /// the code so both are copied to `.highcode` RAM at boot.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 static SBOX: [u8; 256] = [
@@ -37,7 +40,10 @@ static SBOX: [u8; 256] = [
 ];
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 static INV_SBOX: [u8; 256] = [
@@ -85,7 +91,10 @@ impl crate::hci::link::AesFromKey for Aes128 {
 
 impl Aes128 {
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn new(key: &[u8; 16]) -> Self {
@@ -117,7 +126,10 @@ impl Aes128 {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
@@ -134,7 +146,10 @@ impl Aes128 {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
@@ -152,7 +167,10 @@ impl Aes128 {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn add_round_key(s: &mut [u8; 16], rk: &[u8; 16]) {
@@ -162,7 +180,10 @@ fn add_round_key(s: &mut [u8; 16], rk: &[u8; 16]) {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn sub_bytes(s: &mut [u8; 16]) {
@@ -172,7 +193,10 @@ fn sub_bytes(s: &mut [u8; 16]) {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn inv_sub_bytes(s: &mut [u8; 16]) {
@@ -183,7 +207,10 @@ fn inv_sub_bytes(s: &mut [u8; 16]) {
 
 /// State is column-major: `s[4 * column + row]`.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn shift_rows(s: &mut [u8; 16]) {
@@ -196,7 +223,10 @@ fn shift_rows(s: &mut [u8; 16]) {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn inv_shift_rows(s: &mut [u8; 16]) {
@@ -209,7 +239,10 @@ fn inv_shift_rows(s: &mut [u8; 16]) {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn xtime(x: u8) -> u8 {
@@ -217,7 +250,10 @@ fn xtime(x: u8) -> u8 {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn gmul(mut a: u8, mut b: u8) -> u8 {
@@ -233,7 +269,10 @@ fn gmul(mut a: u8, mut b: u8) -> u8 {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn mix_columns(s: &mut [u8; 16]) {
@@ -248,7 +287,10 @@ fn mix_columns(s: &mut [u8; 16]) {
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn inv_mix_columns(s: &mut [u8; 16]) {

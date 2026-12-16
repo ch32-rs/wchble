@@ -34,7 +34,10 @@ pub trait AesEngine {
 
 impl AesEngine for Aes128 {
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn encrypt_block(&mut self, block: &mut [u8; 16]) -> Result<(), AesEngineError> {

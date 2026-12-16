@@ -470,7 +470,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn guard_enter(&mut self) -> u32 {
@@ -483,7 +486,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn guard_exit(&mut self, saved: u32) {
@@ -496,7 +502,10 @@ impl Ch32v208Radio {
 
     /// Open `engine_stop` / `phy_status_clear`.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn engine_stop(&mut self) {
@@ -509,7 +518,10 @@ impl Ch32v208Radio {
 
     /// Open `dev_set_channel` — BLE channel-number mode (no RFEND+0x44 synth).
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn program_channel(&mut self, channel: Channel, phy: PhyMode) {
@@ -532,7 +544,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn phy_bits_tx(mode: PhyMode) -> u32 {
@@ -545,7 +560,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn phy_bits_rx(mode: PhyMode) -> u32 {
@@ -557,7 +575,10 @@ impl Ch32v208Radio {
 
     /// Open `set_phy_tx_mode` — programs RFCTRL PHY bits + LLE TX window.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_phy_tx_mode_timed<T: InstantUs>(&mut self, clock: &T, mode: PhyMode, payload_len: u8) {
@@ -586,7 +607,10 @@ impl Ch32v208Radio {
 
     /// Open `set_phy_rx_mode` — demod CFG group + RFCTRL PHY bits.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_phy_rx_mode(&mut self, mode: PhyMode) {
@@ -615,7 +639,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn apply_aa_crc_regs(&self) {
@@ -712,7 +739,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn shut(&mut self) {
@@ -729,7 +759,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_channel(&mut self, channel: Channel) -> Result<()> {
@@ -747,7 +780,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_aa_crc(&mut self, access_address: u32, crc_init: u32) {
@@ -756,7 +792,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
@@ -785,7 +824,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     unsafe fn tx_basic<T: InstantUs>(
@@ -920,7 +962,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     unsafe fn rx_basic<T: InstantUs>(
@@ -1017,7 +1062,10 @@ impl Radio for Ch32v208Radio {
 /// Primitives the shared connection-event loop polls between arm and capture.
 impl LinkRadio for Ch32v208Radio {
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn clear_rx_status(&mut self) {
@@ -1027,7 +1075,10 @@ impl LinkRadio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn rx_state(&mut self) -> RxState {
@@ -1066,7 +1117,10 @@ impl LinkRadio for Ch32v208Radio {
     // Every RX/TX ends here, inside the response window. `.highcode` reaches
     // RAM only when the image links with the highcode script.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     #[inline(never)]

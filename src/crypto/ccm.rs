@@ -35,7 +35,10 @@ pub enum CcmError {
 /// Encrypt `plaintext` under `nonce` and `aad`, writing the ciphertext to
 /// `out` and the MIC to `mic`. `out.len()` must be at least `plaintext.len()`.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 pub fn encrypt<const M: usize>(
@@ -59,7 +62,10 @@ pub fn encrypt<const M: usize>(
 /// and verifying `mic`. On [`CcmError::AuthFailed`] `out` contains the
 /// unauthenticated plaintext and must be discarded by the caller.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 pub fn decrypt<const M: usize>(
@@ -89,7 +95,10 @@ pub fn decrypt<const M: usize>(
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn validate<const M: usize>(aad: &[u8], msg: &[u8], out: &[u8]) -> Result<(), CcmError> {
@@ -108,7 +117,10 @@ fn validate<const M: usize>(aad: &[u8], msg: &[u8], out: &[u8]) -> Result<(), Cc
 /// CBC-MAC over `B0 || AAD (length-prefixed, zero padded) || msg`, plus the
 /// CTR block `S0` used to mask the MAC.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn mac_and_s0<const M: usize>(
@@ -177,7 +189,10 @@ fn mac_and_s0<const M: usize>(
 
 /// CTR mode starting at counter 1.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn ctr(
@@ -207,7 +222,10 @@ fn ctr(
 }
 
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn xor_block(dst: &mut [u8; BLOCK], src: &[u8; BLOCK]) {
