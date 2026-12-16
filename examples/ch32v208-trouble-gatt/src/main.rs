@@ -41,6 +41,9 @@ use wchble::storage::bond::{decode_bonds, encode_bonds, PersistedBond, MAX_BONDS
 use wchble::storage::DualCopyStore;
 use wchble::time::InstantUs;
 
+#[cfg(all(feature = "multi-link", feature = "hogp"))]
+compile_error!("`multi-link` drives three plain Central links; HOGP runs one HID cycle");
+
 #[cfg(feature = "secure")]
 mod bond;
 #[cfg(feature = "secure")]
@@ -87,8 +90,17 @@ pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") {
 const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
 #[no_mangle]
 static mut STATS: [u32; 64] = [0; 64];
+/// Multi-link scan evidence: per target index, peer address and matched UUID.
+#[cfg(feature = "multi-link")]
+#[no_mangle]
+static mut SCAN_MATCH: [u32; 12] = [0; 12];
 #[no_mangle]
 static mut HOST_STATS: [u32; host::HOST_STATS_WORDS] = [0; host::HOST_STATS_WORDS];
+/// Multi-link BSS already owns SoftRunner + 4×CpLink; keep the ring short.
+#[cfg(feature = "multi-link")]
+#[no_mangle]
+static mut TRACE: [u32; 16 * 8] = [0; 16 * 8];
+#[cfg(not(feature = "multi-link"))]
 #[no_mangle]
 static mut TRACE: [u32; 128 * 8] = [0; 128 * 8];
 #[no_mangle]
@@ -361,11 +373,12 @@ impl InstantUs for Clock {
 }
 
 fn trace(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8, a: u32, b: u32) {
+    const TRACE_ROWS: usize = if cfg!(feature = "multi-link") { 16 } else { 128 };
     let count = get(39) as usize;
-    let row = if count < 128 {
+    let row = if count < TRACE_ROWS {
         count
     } else {
-        64 + (count - 128) % 64
+        (TRACE_ROWS / 2) + (count - TRACE_ROWS) % (TRACE_ROWS / 2).max(1)
     };
     let words = [
         now_us,
@@ -386,7 +399,7 @@ fn trace(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8, a
         }
     }
     put(39, (count + 1) as u32);
-    if count >= 128 {
+    if count >= TRACE_ROWS {
         inc(40);
     }
 }
@@ -1069,6 +1082,9 @@ const CP_FAL_MAX: usize = wchble::ll::privacy::MAX_FILTER_ACCEPT_LIST;
 const CP_WIN_SIZE: u8 = 8;
 #[cfg(feature = "cp")]
 const CP_WIN_OFFSET: u16 = 0;
+/// V208 cannot auto-TIFS initiate; schedule CONNECT_IND at RX_DONE + this.
+#[cfg(feature = "cp")]
+const CONNECT_OFFSET_US: u32 = 120;
 #[cfg(feature = "cp")]
 const CP_CONNECT_CHM: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x1f];
 #[cfg(feature = "cp")]
@@ -1217,7 +1233,8 @@ fn cp_receive_scan(
         return None;
     }
     let mut capture = None;
-    let crc_ok = loop {
+    // Stamp RX_DONE immediately; V208 CONNECT_IND is scheduled from this.
+    let (end, crc_ok) = loop {
         let status = radio.rx_state();
         let now = clock.now_us();
         if reached(now, expires) {
@@ -1227,7 +1244,7 @@ fn cp_receive_scan(
             return None;
         }
         if status.done {
-            break status.crc_ok;
+            break (now, status.crc_ok);
         }
         if capture.is_none() && status.captured {
             radio.note_capture(now);
@@ -1260,18 +1277,6 @@ fn cp_receive_scan(
             let adv_random = header & 0x40 != 0;
             let mut adv_addr = [0u8; 6];
             adv_addr.copy_from_slice(&rx.0[2..8]);
-            init_put(7, u32::from(header));
-            init_put(
-                8,
-                u32::from(adv_addr[0])
-                    | u32::from(adv_addr[1]) << 8
-                    | u32::from(adv_addr[2]) << 16
-                    | u32::from(adv_addr[3]) << 24,
-            );
-            init_put(
-                9,
-                u32::from(adv_addr[4]) | u32::from(adv_addr[5]) << 8 | u32::from(adv_random) << 16,
-            );
             if header & 0x0f == 0 {
                 init_inc(3);
             }
@@ -1293,6 +1298,7 @@ fn cp_receive_scan(
             } else {
                 adv_random == init.request.peer_random && adv_addr == init.request.peer_addr
             };
+            // Arm CONNECT_IND before any slow diag; offset matches ch32v208-central.
             if header & 0x0f == 0 && matched {
                 packet.peer_chsel = header & 0x20 != 0;
                 packet.peer_addr = adv_addr;
@@ -1316,7 +1322,7 @@ fn cp_receive_scan(
                 match radio.initiate_tx(
                     clock,
                     &conn_buf.0 .0[ind..ind + init.ind_len],
-                    clock.now_us(),
+                    end.wrapping_add(CONNECT_OFFSET_US),
                 ) {
                     Ok(done) => {
                         init_inc(5);
@@ -1328,6 +1334,18 @@ fn cp_receive_scan(
                     }
                 }
             }
+            init_put(7, u32::from(header));
+            init_put(
+                8,
+                u32::from(adv_addr[0])
+                    | u32::from(adv_addr[1]) << 8
+                    | u32::from(adv_addr[2]) << 16
+                    | u32::from(adv_addr[3]) << 24,
+            );
+            init_put(
+                9,
+                u32::from(adv_addr[4]) | u32::from(adv_addr[5]) << 8 | u32::from(adv_random) << 16,
+            );
         }
     }
     if !LinkRadio::stop(radio, clock) {
@@ -1873,6 +1891,9 @@ fn main() -> ! {
         park();
     }
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+    // Scheduled CONNECT_IND path; keep initiator RX disarmed like ch32v208-central.
+    #[cfg(feature = "cp")]
+    radio.set_initiator_rx(false);
     stop(&mut radio, &clock);
     let controller = wchble::hci::new();
     let soft = init_soft();

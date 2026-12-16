@@ -6,73 +6,57 @@ Peripheral side hosts the same vendor / NUS / DIS GATT table as
 `ch32v208-hid-keyboard`; the Central side drives a HOGP host client when built
 with `--features hogp`.
 
-The RF/Host plumbing uses the `examples/ch32v208-ble` pump adapted for V208
-HAL/clock/radio (`hot-low.x` linker script, SysTick µs clock, software
-`Aes128`). `SoftRunner` lives in static RAM via `new_in_place`. The example
-is built **without** `small-ram` because dual-role needs ≥2 link slots.
+The RF/Host plumbing uses the V208 HAL/clock/radio (`hot-low.x`, SysTick µs,
+software `Aes128`). `SoftRunner` lives in static RAM via `new_in_place`. The
+example is built **without** `small-ram` because dual-role needs ≥2 link slots.
 
 ## Build
 
 ```sh
 cd examples/ch32v208-trouble-gatt
-cargo build --release --features secure,privacy,cp    # CP dual-role (links)
-cargo build --release --features secure               # single-link peripheral
-cargo build --release                                 # plain link, no encryption
+cargo build --release --features cp                    # 1P+1C dual-role
+cargo build --release --features secure,privacy,cp     # CP + LESC/privacy
+cargo build --release --features multi-link            # 1P+3C (SRAM-limited)
+cargo build --release --features hogp                  # FAILS: flash-blocked
 ```
 
-### HOGP (flash-blocked)
+Central initiate on V208 uses scheduled `tx_basic` at `RX_DONE + 120 µs`
+(`CONNECT_OFFSET_US`), matching `ch32v208-central`. Passive-only matching is
+not enough against macOS fixtures: outbound scan also matches 16-bit ADV
+UUIDs (`FFF1` for CP / `FFF1`–`FFF3` for multi-link).
 
-```sh
-cargo build --release --features hogp                 # FAILS: see below
-```
+## Board status (2026-12-16)
 
-The `hogp` feature (`cp` + `privacy` + `wchble/hogp`) does **not** link on
-V208. The CP image (`secure,privacy,cp`) ends at flash address `0x06F40C`,
-leaving only 3,060 bytes free before the bond store at `0x70000`. The HOGP
-report-map parser exceeds that budget, and the linker asserts:
-
-```
-error: image overlaps the bond slots at 0x70000
-```
-
-This is a **flash size blocker**, not an SRAM problem. The CP build uses
-~29 KiB BSS with ~35 KiB stack free — well above the ≥8 KiB threshold.
-HOGP on V208 requires either moving the bond store higher (reducing available
-bond pages), shrinking the image (stripping features), or a code-size
-reduction in the HOGP parser.
-
-## SRAM budget (CP build, `secure,privacy,cp`)
-
-| Resource | Value |
+| Feature | Status |
 | --- | --- |
-| Flash end | `0x06F40C` (445 KiB) |
-| Free before 0x70000 | 3,060 bytes |
-| BSS | 29,444 bytes |
-| Stack headroom | ~35 KiB |
+| `cp` (1P+1C) | **board-verified** outbound GATT vs Mac `wch208-c1`/`FFF1` (read/subscribe/write/notify). Probe `1a86:8010:7E238F0602BE`. |
+| `hogp` | **flash-blocked** at link time (image overlaps bond store at `0x70000`; ~3 KiB free on CP). |
+| `multi-link` (1P+3C) | **SRAM-limited**. SoftRunner (4 bridges) ~32 KiB BSS; `LinkTable<CpLink,4>` ~10.8 KiB; stack free ~26 KiB after a shorter TRACE. Dual-role Host stays at phase ADVERTISING with `hci_log_len=1` (Set Random Address only) and `rx_arm=0`. Peers (Mac+Android+CH585) advertised; failure is firmware budget, not peer-limited. Evidence under `local-docs/results/ch32v208-parity-20261216/multi-link/`. |
 
-## Probe
+## Tools
 
-Board probe: `1a86:8010:7E238F0602BE` (CH32V20X via wlink). Re-check per
-session.
+- `tools/multi_link_run.py` — flash multi-link, start Mac/Android/CH585
+  advertisers, gate HOST_STATS/STATS. Offline: `tools/test_multi_link_run.py`.
+- Probe: `1a86:8010:7E238F0602BE` (re-check each session).
+
+## SRAM / flash budgets
+
+| Build | Flash vs `0x70000` | BSS / stack (approx.) |
+| --- | --- | --- |
+| `cp` | links with headroom | SoftRunner ~18 KiB; stack free ~37 KiB |
+| `secure,privacy,cp` | ~3 KiB free before bond store | BSS ~29 KiB; stack ~35 KiB |
+| `multi-link` | links | SoftRunner ~32 KiB; stack ~26 KiB — Host/RF do not come up |
+| `hogp` | **does not link** | — |
+
+`LinkTable::new_in_place` exists for placing the 4-slot table without a
+full-size stack temporary; V208 still needs more headroom (or a smaller
+SoftRunner) before 1P+3C is honest board parity.
 
 ## Differences from CH585
 
-- **Radio**: `Ch32v208Radio` with `LinkRadio::stop()` (3-arg `initiate_tx`).
-- **AES**: software `Aes128` (hardware AES at `0x4002_4300` does not complete
-  the KAT on this chip).
-- **Flash**: `V208Flash` at `0x70000`–`0x70400` (256-byte pages); erase/program
-  must run from `.highcode` or the core faults.
-- **Clock**: SysTick-based µs counter (no `ExtendingTicks`).
-- **No `small-ram`**: the CP table needs ≥2 link slots.
-- **No `multi-link`, `x2-ext-adv`, PHY stats, or `pp`-related features**.
-- Peripheral address `c1:ff:ee:00:00:2a`, local name `wch208-g1`
-  (CP `wch208-c1` / HOGP `wch208-h1`).
-
-## Status
-
-- **CP (`secure,privacy,cp`)**: builds and links. Not board-verified (no
-  hardware round yet).
-- **HOGP (`hogp`)**: flash-blocked at link time (see above). No board round
-  possible until the flash budget is resolved.
-- **Single-link (default / `secure`)**: builds and links. Shares the V208
-  peripheral pump from `ch32v208-ble`.
+- **Radio**: `Ch32v208Radio`; initiate is scheduled (`CONNECT_OFFSET_US=120`),
+  not auto-TIFS.
+- **AES**: software `Aes128`.
+- **Flash**: `V208Flash` at `0x70000`–`0x70400`; erase/program from `.highcode`.
+- **No `small-ram`**: CP needs ≥2 link slots.
+- Names: peripheral `wch208-g1`; CP target `wch208-c1`; HOGP `wch208-h1`.

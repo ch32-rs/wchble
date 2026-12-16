@@ -23,6 +23,8 @@ fal-filter = ["privacy"]
 cp = ["trouble-host/central", "trouble-host/scan", "dep:embassy-time-driver"]
 # D1 HOGP central against a real HID device. Reuses CP dual-role Host.
 hogp = ["cp", "privacy", "wchble/hogp"]
+# X3.5b: one Peripheral link plus three Central links (MAX_LINKS=4).
+multi-link = ["wchble/multi-link", "cp"]
 
 [dependencies]
 ch32-hal = { path = "../../../ch32-hal", features = [

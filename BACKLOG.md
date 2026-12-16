@@ -1717,21 +1717,23 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
   CH585 `hogp` remains the reference.
 - [x] **CP dual-role example (2026-12-16).** `examples/ch32v208-trouble-gatt`
-  ported from CH585, with V208 HAL/clock/radio/flash adaptations. The CP build
-  (`--features secure,privacy,cp`) links: flash ends at `0x06F40C` with
-  3,060 bytes free before the bond store at `0x70000`; BSS 29,444 bytes,
-  ~35 KiB stack free — SRAM is not a blocker. Not board-verified.
+  ported from CH585, with V208 HAL/clock/radio/flash adaptations and
+  `CONNECT_OFFSET_US=120` initiate. `--features cp` outbound GATT vs Mac
+  `wch208-c1`/`FFF1` is **board-verified** (read/subscribe/write/notify).
+  `--features secure,privacy,cp` links (flash ends `0x06F40C`, ~3 KiB free
+  before `0x70000`; ~35 KiB stack).
 - [ ] **HOGP on V208 is flash-blocked (2026-12-16).** `--features hogp` does
   not link: the HOGP report-map parser pushes the image past the bond store at
   `0x70000`. Unblock requires either moving the bond store, shrinking the
   image, or reducing code size in the HOGP parser. SRAM is fine (~35 KiB).
-- [x] **Multi-link 1P+3C SRAM honesty on V208 (2026-12-16).** Shared
-  `multi-link` table builds (`cargo test --features ch32v208,controller,multi-link`
-  600). Measuring `examples/ch32v208-ble` with `wchble/multi-link`: default
-  2-slot BSS 35160 B (~30 KiB stack free); 4-slot BSS 49860 B (~15 KiB free);
-  4-slot+`secure` BSS 53052 B (~12 KiB free). The peripheral Host **links** on
-  64 KiB; there is still no V208 1P+3C Host example or board round (CH585
-  remains peer-limited). Do not claim CH585-grade multi-link parity.
+- [x] **Multi-link 1P+3C on V208 — SRAM-limited (2026-12-16).** Example
+  `--features multi-link` + `tools/multi_link_run.py` (Mac+Android+CH585
+  peers). SoftRunner (4 bridges) ~32 KiB BSS; `LinkTable<CpLink,4>` ~10.8 KiB;
+  stack free ~26 KiB with a shortened TRACE. Board: Host stays
+  ADVERTISING, `hci_log_len=1`, `rx_arm=0` despite peers advertising — not
+  peer-limited. `LinkTable::new_in_place` added for future `.bss` placement.
+  Do not claim 1P+3C board parity on 64 KiB until SoftRunner/Host fit with
+  real RF. Evidence: `local-docs/results/ch32v208-parity-20261216/multi-link/`.
 - [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
   stay **absent** on both chips; inventory honesty only (see
   `docs/ble-capability-parity.md`). Not a V208-specific gap.
