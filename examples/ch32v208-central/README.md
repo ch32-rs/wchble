@@ -1,0 +1,118 @@
+# CH32V208 C1 central (LE 1M initiator + GATT client)
+
+This finite example is the CH32V208 **central** counterpart to
+`examples/ch585-central`. It scans with the real soft HCI, selects one
+controlled peripheral by local name, initiates a legacy LE 1M connection, runs
+a real Trouble `GattClient` service discovery / read / write / read-back,
+disconnects, and repeats three times. It is a prototype for single-link central
+operation, not a qualified BLE controller.
+
+The advertised name is exactly `wch208-c1`. The controlled sources are
+`tools/peripheral.swift` (macOS CoreBluetooth, bring-up) and
+`tools/android-gatt/` (`BluetoothGattServer` + `BluetoothLeAdvertiser`, formal
+acceptance).
+
+**Test-only link parameters.** The connection uses the constant access address
+`0x12345678` and CRCInit `0x00555555`, channel map = all 37 channels, hop 5,
+SCA 0, `WinSize=8`, `WinOffset=0`. They are exported as ELF symbols (`AA`,
+`CRC_INIT`, `WIN_SPEC`, `CONNECT_OFFSET`) and checked by the runner before it
+touches the probe. This example does not use a CSRNG and must not be treated as
+an interoperable production configuration.
+
+## CONNECT_IND is hardware-timed
+
+The initiator follows the vendor controller path, not a software deadline.
+When the scan window receives the target advertisement, the prepared 36-byte
+CONNECT_IND is armed inside the link-layer engine while it is still in its RX
+window (`Ch32v208Radio::initiate_tx` mirrors `LL_InitiateSetRF` +
+`ll_initiate_tx`): store the TX buffer, set the BB `START_TX` bit, clear
+`AUTOCFG[1:0]`, and wait for the IRQ nibble. The LLE performs the RX→TX
+transition and starts the packet at hardware T_IFS. There is no `MODE=TX` write
+and no software deadline, so the `CONNECT_OFFSET` metadata is `0`.
+Pending scan windows use initiator RX mode `0xD9` via `set_initiator_rx`.
+The arm code and PHY TX-mode helper run from `.highcode` / `.highcode_low`.
+
+**This is not a measurement of air IFS.** The counters show the LLE accepted
+and completed the packets; they do not prove 150 µs spacing or conformance.
+Independent over-the-air instrumentation is still required.
+
+## GATT test
+
+Per connection the host discovers service `00001000-b0cd-11ec-871f-d45ddf138840`,
+resolves characteristic `00001001-...` as `Characteristic<u32>`, reads the
+initial value `0x0000002A`, writes `0x0000002B`, and reads it back. The expected
+value is tracked across cycles because the peer keeps its characteristic value
+after a disconnect.
+
+Android's `BluetoothGattServer` does **not** synthesize the Client
+Characteristic Configuration descriptor for a `PROPERTY_NOTIFY` characteristic;
+the app publishes `0x2902` explicitly. Without it a spec-following client that
+resolves `cccd_handle` during discovery fails with NotFound even though read and
+write would work.
+
+## Build
+
+The firmware is built from this directory so the target/linker configuration
+applies. The tools do not build firmware. `hot-low.x` places `.highcode_low`
+below `0x20000` and asserts that the loadable image ends at or before
+`0x70000`.
+
+```sh
+cd examples/ch32v208-central
+cargo build --release                 # 60 s run
+cargo build --release --features short-run   # 25 s run
+cargo build --release --features bogus-peer  # nonexistent-peer negative image
+```
+
+All builds share `target/riscv32imac-unknown-none-elf/release/ch32v208-central`.
+The `bogus-peer` image has a different `BOGUS_PEER` symbol value; copy it aside
+before rebuilding the default image and pass it with `--bogus-elf`.
+
+## Run
+
+Probe is fixed to the CH32V208 board `1a86:8010:7E238F0602BE`. Re-check the
+board and probe for every hardware session.
+
+```sh
+# Mac bring-up, positive phase
+python3 -I tools/run.py --source mac --phase positive \
+    --out local-docs/research/experiments/v208-c1-mac
+
+# Android formal acceptance: all phases
+python3 -I tools/run.py --source android --phase all \
+    --elf  target/riscv32imac-unknown-none-elf/release/ch32v208-central \
+    --bogus-elf target/riscv32imac-unknown-none-elf/release/ch32v208-central-bogus \
+    --out local-docs/research/experiments/v208-c1-android
+```
+
+The runner checks the image identity (name, AA, CRCInit, service UUID, run
+length, bogus flag) and the V208 `.highcode_low` layout, flashes through
+`tools/v208_io.py`, never reads the probe before `RUN_SECONDS + 3`, and restores
+`ch32v208-rf-smoke` afterwards.
+
+Phases: `positive` (3 connect/GATT/disconnect cycles, both sides checked),
+`negative-nosource`, `negative-wrong-name`, `negative-no-service`,
+`negative-bogus-peer` (initiator timeout, no CONNECT_IND, Host receives
+`0x3e`), and `peer-vanish` (hold the first ATT read, turn the phone's Bluetooth
+off, require exactly one disconnection and a clean idle end). `peer-vanish`
+needs the Android source and records whether the link ended by supervision or a
+peer terminate in `end_mechanism`.
+
+Offline evaluation/preflight checks:
+
+```sh
+python3 -I tools/test_run.py
+```
+
+## Validation status
+
+**Code / host-tested (2026-12-16).** Backend initiator support
+(`RX_INITIATE=0xD9`, `set_initiator_rx`, `initiate_tx`) and this example build
+release / short-run / bogus-peer. Offline `tools/test_run.py` passes. No board
+run has been recorded yet on probe `1a86:8010:7E238F0602BE`, so the central
+row remains `code` / host-tested until a Mac or Android positive phase lands.
+
+Not delivered here: encryption/pairing/SMP, CSA#2 beyond the shared stack,
+DLE, 2M/Coded, extended or periodic advertising, multiple simultaneous links,
+notification acceptance, production randomness, throughput/power, and
+calibrated air IFS.

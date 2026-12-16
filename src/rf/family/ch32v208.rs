@@ -101,6 +101,8 @@ pub struct Ch32v208Radio {
     encrypt: bool,
     /// DTM demod variant (open `wch_rf_dtm_set`); affects RXCFG10 only.
     dtm: bool,
+    /// Vendor `LL_InitiateSetRF`: RX window arms in initiator mode (`0xD9`).
+    initiator_rx: bool,
     access_address: u32,
     crc_init: u32,
     /// Last synth bookkeeping value (carrier − LO inject); channel mode does not
@@ -135,6 +137,7 @@ impl Ch32v208Radio {
             whiten_disabled: false,
             encrypt: false,
             dtm: false,
+            initiator_rx: false,
             access_address: 0x8e89_bed6,
             crc_init: 0x55_5555,
             synth_khz: 0,
@@ -164,6 +167,12 @@ impl Ch32v208Radio {
     /// Select DTM demod CFG10 variant (open `wch_rf_dtm_set`).
     pub fn set_dtm(&mut self, enabled: bool) {
         self.dtm = enabled;
+    }
+
+    /// Arm RX windows in vendor initiator mode (`0xD9`) while a connect request
+    /// is pending, so the LLE can perform the RX-to-TX CONNECT_IND transition.
+    pub fn set_initiator_rx(&mut self, enabled: bool) {
+        self.initiator_rx = enabled;
     }
 
     /// BB / LLE IRQ entry points for the HAL vector table (`BB_IRQn` / `LLE_IRQn`).
@@ -605,6 +614,68 @@ impl Ch32v208Radio {
         }
     }
 
+    /// Vendor `LL_InitiateSetRF` + `ll_initiate_tx`: arm the prepared
+    /// CONNECT_IND inside the initiator RX window and let the LLE start the
+    /// packet at hardware T_IFS. No `MODE=TX` write and no `CMD=2`.
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
+        link_section = ".highcode"
+    )]
+    #[inline(never)]
+    pub fn initiate_tx<T: InstantUs>(&mut self, clock: &T, frame: &[u8]) -> Result<u32> {
+        if !tx_frame_valid(frame) || self.channel > 39 {
+            return Err(Error::InvalidState);
+        }
+        let tx_ptr = if frame.as_ptr() as usize & 0x3 == 0 {
+            frame.as_ptr()
+        } else {
+            self.tx_bounce.0[..frame.len()].copy_from_slice(frame);
+            self.tx_bounce.0.as_ptr()
+        };
+
+        // `ll_initiate_generated_req_pdu` repacks TX power into AUTOCFG.
+        unsafe {
+            let cfg = regs::read(BB_BASE, bb::AUTOCFG);
+            let power = (cfg >> autocfg::CFG_SHIFT) & 0x3f;
+            regs::write(
+                BB_BASE,
+                bb::AUTOCFG,
+                (cfg & autocfg::CFG_MASK) | (power << autocfg::CFG_SHIFT),
+            );
+        }
+
+        // `BLE_SetPHYTxMode(mode, 34)` replaces the RX timer with the TX
+        // completion window and clears the window-armed bit.
+        self.set_phy_tx_mode_timed(clock, self.phy_tx, frame[1]);
+        let hw_window = unsafe { regs::read(LLE_BASE, lle::WINDOW) };
+
+        unsafe {
+            let pending = regs::read(LLE_BASE, lle::IRQSTAT);
+            regs::write(LLE_BASE, lle::IRQSTAT, pending & 0x0f);
+            regs::write(LLE_BASE, lle::TXBUFPTR, tx_ptr as u32);
+            regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::TX_TRIG);
+            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
+        }
+
+        let started = clock.now_us();
+        let deadline = started.wrapping_add(hw_window / 2).wrapping_add(200);
+        loop {
+            let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+            if st & 0x0f != 0 {
+                unsafe {
+                    regs::write(LLE_BASE, lle::IRQSTAT, st & 0x0f);
+                }
+                return Ok(clock.now_us());
+            }
+            if clock.now_us().wrapping_sub(deadline) as i32 >= 0 {
+                return Err(Error::Timeout);
+            }
+        }
+    }
+
     /// Open `set_phy_rx_mode` — demod CFG group + RFCTRL PHY bits.
     #[cfg_attr(
         all(
@@ -649,7 +720,12 @@ impl Ch32v208Radio {
         unsafe {
             regs::write(BB_BASE, bb::ACCESSADDR, self.access_address);
             regs::write(BB_BASE, bb::CRCINIT, self.crc_init & 0x00ff_ffff);
-            regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 0x1, 0);
+            // `LL_InitiateSetRF` sets bit 0; basic RX/TX leave it clear.
+            if self.initiator_rx {
+                regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 0, 0x1);
+            } else {
+                regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 0x1, 0);
+            }
         }
     }
 }
@@ -1033,7 +1109,12 @@ impl Radio for Ch32v208Radio {
             regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
             regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
             regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
-            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+            let mode = if self.initiator_rx {
+                lle_mode::RX_INITIATE
+            } else {
+                lle_mode::RX
+            };
+            regs::write(LLE_BASE, lle::MODE, mode);
             regs::write(LLE_BASE, lle::WINDOW, window_half_us);
             regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
         }

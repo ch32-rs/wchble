@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "ch32v208-central"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+long-run = []
+# Bring-up/first-event tests: a 25 s budget instead of 60 s.
+short-run = []
+# Test-only: make the Host connect to a fixed address that never advertises.
+bogus-peer = []
+
+[dependencies]
+bt-hci = { version = "0.11", features = ["uuid"] }
+ch32-hal = { path = "../../../ch32-hal", features = ["ch32v208wbu6", "memory-x", "rt"], default-features = false }
+wchble = { path = "../..", features = ["ch32v208", "controller", "small-ram"] }
+qingke-rt = "0.8"
+qingke = "0.8"
+panic-halt = "1.0"
+static_cell = "2.1"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+trouble-host = { path = "../../../trouble/host", default-features = false, features = ["central", "scan", "gatt", "default-packet-pool", "default-packet-pool-mtu-27"] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", default-features = false }
+embassy-time-driver = "0.2"
+heapless = "0.9"
+
+[profile.release]
+strip = false
+lto = true
+opt-level = 3

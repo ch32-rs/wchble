@@ -1688,6 +1688,34 @@ opt-z+ICF is retired project-wide and every example builds plain release
 - X6b is unaffected: the boot manager and A/B slots are size-valid for
   non-secure images, and R1–R8 pass.
 
+## CH32V208 capability-parity follow-ups (2026-12-16)
+
+Branch `ch32v208-parity` continues aligning V208 Host/examples with the CH585
+board-verified surface. Probe remains `1a86:8010:7E238F0602BE` (re-check each
+session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
+
+- [x] SoftRunner DTM, extended scan/sync, raw-HCI extended/periodic advertising
+  board rounds (see Phase 2–4 sections above).
+- [x] Encrypted HID keyboard example (`examples/ch32v208-hid-keyboard`)
+  board-verified; keeps `.highcode` under `small-ram`.
+- [x] Central initiator backend + example (`RX_INITIATE=0xD9`,
+  `set_initiator_rx`, `initiate_tx`, `examples/ch32v208-central`) builds and
+  passes offline `tools/test_run.py`. Status is `code`/`host-tested` until a
+  Mac/Android positive phase is recorded.
+- [ ] **Central board round.** Flash short-run/release on the V208 probe with
+  Mac or Android source `wch208-c1`; archive counters + image hash under the
+  parity evidence root; only then raise the Central row to `board-verified`.
+- [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
+  CH585 `hogp` remains the reference.
+- [ ] **Multi-link 1P+3C on 64 KiB SRAM.** Shared `multi-link` table builds for
+  `ch32v208,controller,multi-link`, but a Host+4-slot image is expected to miss
+  the SRAM budget; record the measured BSS/stack failure honestly rather than
+  claiming CH585 parity.
+- [ ] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
+  stay absent on both chips; inventory honesty only.
+- [ ] **Host privacy / RPA / FAL example on V208.** Peripheral secure/privacy
+  paths exist in-tree for CH585; V208 Host privacy example still open.
+
 ## Explicitly outside this milestone
 
 Multiple connections, Coded PHY and product profiles beyond HOGP are not
