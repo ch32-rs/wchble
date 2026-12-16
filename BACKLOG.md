@@ -1726,8 +1726,11 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
 - [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
   stay **absent** on both chips; inventory honesty only (see
   `docs/ble-capability-parity.md`). Not a V208-specific gap.
-- [ ] **Host privacy / RPA / FAL example on V208.** Peripheral secure/privacy
-  paths exist in-tree for CH585; V208 Host privacy example still open.
+- [ ] **Host privacy / RPA / FAL board round on V208.** Code is in
+  `examples/ch32v208-hid-keyboard` (`--features privacy[,rpa-fast|fal-filter]`);
+  release builds succeed on 64 KiB. Runtime acceptance (RPA rotate/reconnect,
+  FAL refuse) is still open — README marks those paths build-only; CH585
+  `secure_run.py --mode privacy|fal` remains the reference runner.
 
 ## Explicitly outside this milestone
 
