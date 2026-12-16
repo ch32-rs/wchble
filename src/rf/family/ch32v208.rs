@@ -619,8 +619,9 @@ impl Ch32v208Radio {
     /// CH583/CH585 use hardware auto-TIFS (`MODE=0xD9`/`RX` + `TX_TRIG`). On
     /// V208 that path never raises `TX_DONE`: initiator `MODE` collapses
     /// `0xD9`→`0x51` at RX_DONE and a following TX_TRIG puts nothing on air.
-    /// Callers pass `rx_done_us + 150` (T_IFS) and must not keep initiator RX
-    /// armed for the scan window (`set_initiator_rx(false)`).
+    /// Callers pass a calibrated `rx_done_us + offset` (see central
+    /// `CONNECT_OFFSET_US`) and must not keep initiator RX armed for the scan
+    /// window (`set_initiator_rx(false)`).
     #[cfg_attr(
         all(
             target_arch = "riscv32",

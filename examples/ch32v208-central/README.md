@@ -29,11 +29,13 @@ timeout ~716 µs with `IRQSTAT=0x5`).
 
 This example therefore scans in plain RX (`set_initiator_rx(false)`) and
 sends the prepared CONNECT_IND with scheduled `tx_basic` at
-`rx_done_us + 150` via `Ch32v208Radio::initiate_tx`. `CONNECT_OFFSET` metadata
-stays `0`. The arm path runs from `.highcode` / `.highcode_low`.
+`rx_done_us + CONNECT_OFFSET` via `Ch32v208Radio::initiate_tx`.
+`CONNECT_OFFSET` is `140` (software deadline from the RX_DONE poll stamp; true
+ADV air end is a few µs earlier, so `150` landed late and Mac intermittently
+ignored the IND). The arm path runs from `.highcode` / `.highcode_low`.
 
 **This is not a measurement of air IFS.** Firmware counters and Mac GATT show
-the peer accepted some CONNECT_INDs; they do not prove 150 µs spacing.
+whether the peer accepted CONNECT_INDs; they do not prove 150 µs spacing.
 
 ## GATT test
 
@@ -105,18 +107,18 @@ python3 -I tools/test_run.py
 
 ## Validation status
 
-**Board-observed initiate path (2026-12-16), short-run positive not clean.**
-Probe `1a86:8010:7E238F0602BE`, Mac source `wch208-c1`, short-run 25 s / 3
-cycles (`mac-positive-20261216-181312`):
+**Mac short-run positive board-verified (2026-12-16).** Probe
+`1a86:8010:7E238F0602BE`, Mac source `wch208-c1`, short-run 25 s / 3 cycles,
+`CONNECT_OFFSET=140` (`mac-positive-20261216-182338`, `…-182520`):
 
 - Auto-TIFS `MODE=0xD9` path: `connect_sent=0`, sniffer CONNECT_IND=0.
-- Scheduled `tx_basic` initiate: `connect_sent=3`, Mac GATT traffic
-  (`reads=4`, `writes=2`), `first_rx=2` / `conn_complete=2` / `disconn=2`.
-  One create-conn timeout left the runner short of 3 full GATT cycles.
+- Scheduled `tx_basic` initiate: `connect_sent=3`, `first_rx=3`,
+  `create_conn_timeouts=0`, Mac GATT `reads=6` / `writes=3`, Host
+  `cycles_completed=3` on both confirmation runs.
 
 Offline `tools/test_run.py` passes. Release / short-run / bogus-peer build.
-Do not treat this as a clean CH585-grade positive gate until 3/3 cycles pass
-without create-conn timeouts.
+Android formal positive is still open; do not claim full CH585-grade central
+until that lands.
 
 Not delivered here: encryption/pairing/SMP, CSA#2 beyond the shared stack,
 DLE, 2M/Coded, extended or periodic advertising, multiple simultaneous links,

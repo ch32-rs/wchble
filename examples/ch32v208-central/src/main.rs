@@ -109,9 +109,11 @@ const CONNECT_SCA: u8 = 0;
 const CONNECT_CHM: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x1f];
 const WIN_SIZE: u8 = 8;
 const WIN_OFFSET: u16 = 0;
-/// Retained for the runner's image metadata; the initiator now lets the LLE
-/// start the packet at hardware T_IFS instead of using a software deadline.
-const CONNECT_OFFSET_US: u32 = 0;
+/// Software CONNECT_IND air offset from the RX_DONE poll stamp (`end`).
+/// True ADV air end precedes that stamp by a few µs, so `150` lands late and
+/// Mac intermittently ignores the IND (six empty events → HCI 0x3e). `140`
+/// keeps `tx_basic`'s 5 µs lead; not a calibrated air-IFS claim.
+const CONNECT_OFFSET_US: u32 = 140;
 /// Program the event's first packet this long before the scheduled anchor so
 /// `tx_basic` is not late. A constant error cancels because the peer anchors on
 /// our actual packets. Not an air-IFS claim.
@@ -431,8 +433,8 @@ fn receive_scan(
     }
 
     // Arm CONNECT_IND right after the matching ADV. On V208 that is a
-    // scheduled `tx_basic` at end+150 µs (auto-TIFS initiate is dead on this
-    // silicon); nothing slow may run between RX_DONE and this arm.
+    // scheduled `tx_basic` at end+CONNECT_OFFSET_US (auto-TIFS initiate is
+    // dead on this silicon); nothing slow may run between RX_DONE and this arm.
     let mut target_matched = false;
     let mut peer_chsel = false;
     let mut connect_done = None;
@@ -449,11 +451,11 @@ fn receive_scan(
             let arm_at = clock.now_us();
             let ind = if peer_chsel { CONN_IND_CSEL_OFFSET } else { 0 };
             // V208 cannot use CH583-style auto-TIFS initiate (MODE 0xD9 dies at
-            // RX_DONE). Schedule CONNECT_IND at ADV end + T_IFS via tx_basic.
+            // RX_DONE). Schedule CONNECT_IND via tx_basic; see CONNECT_OFFSET_US.
             match radio.initiate_tx(
                 clock,
                 &conn_buf.0 .0[ind..ind + init.ind_len],
-                end.wrapping_add(150),
+                end.wrapping_add(CONNECT_OFFSET_US),
             ) {
                 Ok(done) => {
                     inc(15);
