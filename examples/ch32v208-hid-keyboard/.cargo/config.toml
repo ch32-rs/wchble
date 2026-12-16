@@ -1,0 +1,6 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+# Select the probe attached to a CH32V208 (wlink list).
+runner = "wlink -v flash --enable-sdi-print"

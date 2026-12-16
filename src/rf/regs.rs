@@ -191,6 +191,8 @@ pub mod lle_mode {
     pub const BASE: u32 = 0x58;
     pub const TX: u32 = 0x5a;
     pub const RX: u32 = 0x59;
+    /// Vendor `LL_InitiateSetRF` RX word: basic RX plus initiator bit 7.
+    pub const RX_INITIATE: u32 = 0xd9;
     pub const CAL: u32 = 0x5d;
     pub const CCM: u32 = 0x20;
     pub const CCM_ARMED: u32 = 0x80;

@@ -141,7 +141,7 @@ impl<'a, X: LinkExtras> RunnerHost<'a, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -205,7 +205,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -241,7 +241,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -252,7 +252,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -263,7 +263,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -277,7 +277,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -288,7 +288,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -374,7 +374,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -403,7 +403,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -417,7 +417,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"

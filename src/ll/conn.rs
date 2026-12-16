@@ -177,7 +177,7 @@ pub trait LinkTiming {
 #[cfg_attr(
     all(
         target_arch = "riscv32",
-        not(feature = "small-ram"),
+        any(not(feature = "small-ram"), feature = "ch32v208"),
         not(feature = "ch573")
     ),
     link_section = ".highcode"
@@ -219,7 +219,7 @@ pub fn valid_access_address(aa: u32) -> bool {
 #[cfg_attr(
     all(
         target_arch = "riscv32",
-        not(feature = "small-ram"),
+        any(not(feature = "small-ram"), feature = "ch32v208"),
         not(feature = "ch573")
     ),
     link_section = ".highcode"
@@ -235,7 +235,7 @@ pub fn validate_channel_map(map: [u8; 5]) -> Result<(), ConnError> {
 #[cfg_attr(
     all(
         target_arch = "riscv32",
-        not(feature = "small-ram"),
+        any(not(feature = "small-ram"), feature = "ch32v208"),
         not(feature = "ch573")
     ),
     link_section = ".highcode"
@@ -432,7 +432,7 @@ impl ChannelSelection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -449,7 +449,7 @@ impl ChannelSelection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -676,7 +676,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -693,7 +693,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -708,7 +708,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -722,7 +722,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -737,7 +737,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -752,7 +752,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -769,7 +769,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -783,7 +783,10 @@ impl PeripheralConnection {
     /// A later packet in the same event refreshes supervision, not the anchor.
     /// Returns false for an invalid length or a link that already expired.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn on_rx_anchor(&mut self, rx_done_us: u32, payload_len: u8) -> bool {
@@ -794,7 +797,10 @@ impl PeripheralConnection {
     /// establishes the link and determines the first anchor (Core 5.4 Vol 6
     /// Part B §4.5.5); it does not refresh supervision.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn on_rx_anchor_crc(&mut self, rx_done_us: u32, payload_len: u8) -> bool {
@@ -802,7 +808,10 @@ impl PeripheralConnection {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn received_packet(&mut self, rx_done_us: u32, payload_len: u8, crc_ok: bool) -> bool {
@@ -865,7 +874,7 @@ impl PeripheralConnection {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"

@@ -210,7 +210,10 @@ impl<E: AesEngine> CentralLink<E> {
 
     /// Copy negotiated DLE limits into the link, the RX window and the Host.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
@@ -288,7 +291,10 @@ impl<E: AesEngine> ScheduledLink for CentralLink<E> {
 /// Queue the next LL fragment of the Host ACL packet. Returns false when
 /// nothing was queued.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn queue_next_host_fragment<E: AesEngine, H: LinkHost>(
@@ -333,7 +339,10 @@ fn queue_next_host_fragment<E: AesEngine, H: LinkHost>(
 
 /// Ask for DLE once features are known and the link is otherwise idle.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn service_dle<E: AesEngine, H: LinkHost>(host: &mut H, l: &mut CentralLink<E>) -> Option<u8> {
@@ -392,7 +401,10 @@ fn report_connection<E: AesEngine, H: LinkHost>(
 /// Encrypt and stage one PDU for the next event. Returns a termination reason
 /// when the cipher refused a block.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
@@ -949,7 +961,10 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
 /// `stop` confirms idle or the device resets; the radio must not be moved,
 /// reused or dropped in the meantime, and its `stop` must be truthful.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 #[inline(never)]

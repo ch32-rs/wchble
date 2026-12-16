@@ -100,7 +100,10 @@ impl SessionKey {
     /// the wire, and the Host supplies the LTK as HCI little-endian octets.
     /// `iv` is already the nonce form (`IVm || IVs`, wire octets as received).
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn derive(ltk: &[u8; 16], skd: &[u8; 16], iv: &[u8; 8]) -> Self {
@@ -152,7 +155,7 @@ impl SessionKey {
 #[cfg_attr(
     all(
         target_arch = "riscv32",
-        not(feature = "small-ram"),
+        any(not(feature = "small-ram"), feature = "ch32v208"),
         not(feature = "ch573")
     ),
     link_section = ".highcode"
@@ -249,7 +252,10 @@ impl<E: AesEngine> Encryption<E> {
     /// the returned length includes the MIC, ready for `LinkSequence::queue`.
     /// Call once per new PDU; a retransmission must reuse the queued bytes.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn encrypt(
@@ -297,7 +303,10 @@ impl<E: AesEngine> Encryption<E> {
     /// once. On [`EncError::MicFailure`] the caller must terminate the link
     /// with reason 0x3d.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     pub fn decrypt(

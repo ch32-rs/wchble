@@ -452,7 +452,7 @@ impl SoftRunner {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -476,7 +476,7 @@ impl SoftRunner {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -492,7 +492,7 @@ impl SoftRunner {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -504,7 +504,7 @@ impl SoftRunner {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -520,7 +520,7 @@ impl SoftRunner {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"
@@ -548,7 +548,7 @@ impl SoftRunner {
     #[cfg_attr(
         all(
             target_arch = "riscv32",
-            not(feature = "small-ram"),
+            any(not(feature = "small-ram"), feature = "ch32v208"),
             not(feature = "ch573")
         ),
         link_section = ".highcode"

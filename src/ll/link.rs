@@ -768,7 +768,10 @@ impl<E: AesEngine> Session<E> {
 
     /// Copy negotiated DLE limits into the link, the RX window and the Host.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
@@ -858,7 +861,10 @@ impl<E: AesEngine> Session<E> {
 /// while the window may be active. The radio must not be moved, reused or
 /// dropped in the meantime, and its `stop` must be truthful.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 #[inline(never)]
@@ -990,7 +996,10 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 /// meantime (an internal TX bounce may be the DMA source), and its `stop`
 /// must be truthful.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 #[inline(never)]
@@ -1056,7 +1065,10 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 /// `stop` confirms idle or the device resets; the radio must not be moved,
 /// reused or dropped in the meantime, and its `stop` must be truthful.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 #[inline(never)]
@@ -1685,7 +1697,10 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
 
 /// Queue the next plaintext LL fragment of the Host ACL packet.
 #[cfg_attr(
-    all(target_arch = "riscv32", not(feature = "small-ram")),
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
     link_section = ".highcode"
 )]
 fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {

@@ -1,0 +1,51 @@
+[workspace]
+
+[package]
+name = "ch32v208-hid-keyboard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+long-run = []
+secure = [
+    "trouble-host/security",
+    "dep:embassy-crypto",
+    "dep:embassy-crypto-rustcrypto",
+]
+accept-control = ["secure"]
+bond-fault = ["accept-control", "wchble/storage-fault"]
+privacy = ["secure"]
+rpa-fast = ["privacy"]
+fal-filter = ["privacy"]
+
+[dependencies]
+ch32-hal = { path = "../../../ch32-hal", features = [
+    "ch32v208wbu6",
+    "memory-x",
+    "rt",
+], default-features = false }
+wchble = { path = "../..", features = ["ch32v208", "controller", "small-ram"] }
+qingke-rt = "0.8"
+qingke = "0.8"
+panic-halt = "1.0"
+static_cell = "2.1"
+critical-section = "1"
+trouble-host = { path = "../../../trouble/host", default-features = false, features = ["peripheral", "gatt", "default-packet-pool", "default-packet-pool-mtu-128"] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", default-features = false, features = ["tick-hz-1_000_000"] }
+embassy-time-driver = { version = "0.2" }
+heapless = "0.9"
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
+
+[profile.release]
+strip = false
+lto = true
+opt-level = 3

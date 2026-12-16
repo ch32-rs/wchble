@@ -101,6 +101,8 @@ pub struct Ch32v208Radio {
     encrypt: bool,
     /// DTM demod variant (open `wch_rf_dtm_set`); affects RXCFG10 only.
     dtm: bool,
+    /// Vendor `LL_InitiateSetRF`: RX window arms in initiator mode (`0xD9`).
+    initiator_rx: bool,
     access_address: u32,
     crc_init: u32,
     /// Last synth bookkeeping value (carrier − LO inject); channel mode does not
@@ -135,6 +137,7 @@ impl Ch32v208Radio {
             whiten_disabled: false,
             encrypt: false,
             dtm: false,
+            initiator_rx: false,
             access_address: 0x8e89_bed6,
             crc_init: 0x55_5555,
             synth_khz: 0,
@@ -164,6 +167,12 @@ impl Ch32v208Radio {
     /// Select DTM demod CFG10 variant (open `wch_rf_dtm_set`).
     pub fn set_dtm(&mut self, enabled: bool) {
         self.dtm = enabled;
+    }
+
+    /// Arm RX windows in vendor initiator mode (`0xD9`) while a connect request
+    /// is pending, so the LLE can perform the RX-to-TX CONNECT_IND transition.
+    pub fn set_initiator_rx(&mut self, enabled: bool) {
+        self.initiator_rx = enabled;
     }
 
     /// BB / LLE IRQ entry points for the HAL vector table (`BB_IRQn` / `LLE_IRQn`).
@@ -470,7 +479,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn guard_enter(&mut self) -> u32 {
@@ -483,7 +495,10 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn guard_exit(&mut self, saved: u32) {
@@ -496,7 +511,10 @@ impl Ch32v208Radio {
 
     /// Open `engine_stop` / `phy_status_clear`.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn engine_stop(&mut self) {
@@ -509,7 +527,10 @@ impl Ch32v208Radio {
 
     /// Open `dev_set_channel` — BLE channel-number mode (no RFEND+0x44 synth).
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn program_channel(&mut self, channel: Channel, phy: PhyMode) {
@@ -532,47 +553,52 @@ impl Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn phy_bits_tx(mode: PhyMode) -> u32 {
+        // LE Coded is not supported: set_phy never accepts it, and any stray
+        // value falls back to 1M instead of programming coded registers.
         match mode {
             PhyMode::Rate2m => rfctrl::PHY_2M,
-            PhyMode::RateCodedS8 => rfctrl::PHY_CODED,
-            PhyMode::RateCodedS2 => rfctrl::PHY_CODED | rfctrl::PHY_S2,
-            PhyMode::Rate1m => rfctrl::PHY_1M,
+            PhyMode::Rate1m | PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_1M,
         }
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn phy_bits_rx(mode: PhyMode) -> u32 {
         match mode {
             PhyMode::Rate2m => rfctrl::PHY_2M,
-            PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_CODED,
-            PhyMode::Rate1m => rfctrl::PHY_1M,
+            PhyMode::Rate1m | PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_1M,
         }
-    }
-
-    fn phy_is_coded(mode: PhyMode) -> bool {
-        matches!(mode, PhyMode::RateCodedS2 | PhyMode::RateCodedS8)
     }
 
     /// Open `set_phy_tx_mode` — programs RFCTRL PHY bits + LLE TX window.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_phy_tx_mode_timed<T: InstantUs>(&mut self, clock: &T, mode: PhyMode, payload_len: u8) {
-        let mut mask = rfctrl::PHY_MASK;
-        if Self::phy_is_coded(mode) {
-            mask |= rfctrl::CODING_MASK;
-        }
         let saved_guard;
         unsafe {
-            regs::rmw(BB_BASE, bb::RFCTRL, mask, Self::phy_bits_tx(mode));
+            regs::rmw(
+                BB_BASE,
+                bb::RFCTRL,
+                rfctrl::PHY_MASK | rfctrl::CODING_MASK,
+                Self::phy_bits_tx(mode),
+            );
             saved_guard = regs::read(LLE_BASE, lle::GUARD);
             regs::write(LLE_BASE, lle::GUARD, saved_guard & !0x2000);
         }
@@ -588,68 +614,104 @@ impl Ch32v208Radio {
         }
     }
 
+    /// Send CONNECT_IND with scheduled `tx_basic` at absolute `air_at_us`.
+    ///
+    /// CH583/CH585 use hardware auto-TIFS (`MODE=0xD9`/`RX` + `TX_TRIG`). On
+    /// V208 that path never raises `TX_DONE`: initiator `MODE` collapses
+    /// `0xD9`→`0x51` at RX_DONE and a following TX_TRIG puts nothing on air.
+    /// Callers pass a calibrated `rx_done_us + offset` (see central
+    /// `CONNECT_OFFSET_US`) and must not keep initiator RX armed for the scan
+    /// window (`set_initiator_rx(false)`).
+    #[cfg_attr(
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
+        link_section = ".highcode"
+    )]
+    #[inline(never)]
+    pub fn initiate_tx<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        air_at_us: u32,
+    ) -> Result<u32> {
+        if !tx_frame_valid(frame) || self.channel > 39 {
+            return Err(Error::InvalidState);
+        }
+        // Full shut: engine_stop alone left CMD/FE state that made later
+        // scheduled TX complete locally without a peer response.
+        if !self.stop(clock) {
+            return Err(Error::Busy);
+        }
+        // SAFETY: `tx_basic` owns the DMA lifetime of `frame` / bounce.
+        unsafe {
+            self.tx_basic(clock, frame, 0, Some(air_at_us))?;
+        }
+        Ok(clock.now_us())
+    }
+
+    /// Last initiate arm snapshot (legacy IND_DEBUG helper; scheduled path).
+    pub fn last_initiate_arm_words(&self) -> [u32; 4] {
+        let mut out = [0u32; 4];
+        if MAX_PDU >= 256 {
+            for (i, chunk) in self.tx_bounce.0[240..256].chunks_exact(4).enumerate() {
+                out[i] = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+            }
+        }
+        out
+    }
+
     /// Open `set_phy_rx_mode` — demod CFG group + RFCTRL PHY bits.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_phy_rx_mode(&mut self, mode: PhyMode) {
         unsafe {
-            if Self::phy_is_coded(mode) {
-                regs::rmw(
-                    BB_BASE,
-                    bb::RFCTRL,
-                    rfctrl::PHY_MASK,
-                    Self::phy_bits_rx(mode),
-                );
-                regs::write(BB_BASE, bb::RXCFG20, rxcfg::CFG20_CODED);
-                regs::write(BB_BASE, bb::RXCFG14, rxcfg::CFG14_CODED);
-                regs::write(BB_BASE, bb::RXCFG18, rxcfg::CFG18_CODED);
-                regs::write(BB_BASE, bb::RXCFG28, rxcfg::CFG28_CODED);
-                regs::write(BB_BASE, bb::RXCFG24, rxcfg::CFG24_CODED);
-                regs::write(
-                    BB_BASE,
-                    bb::RXCFG10,
-                    if self.dtm {
-                        rxcfg::CFG10_CODED_DTM
-                    } else {
-                        rxcfg::CFG10_CODED
-                    },
-                );
-            } else {
-                regs::write(BB_BASE, bb::RXCFG20, rxcfg::CFG20_1M2M);
-                regs::write(BB_BASE, bb::RXCFG14, rxcfg::CFG14_1M2M);
-                regs::write(BB_BASE, bb::RXCFG18, rxcfg::CFG18_1M2M);
-                regs::rmw(
-                    BB_BASE,
-                    bb::RFCTRL,
-                    rfctrl::PHY_MASK,
-                    Self::phy_bits_rx(mode),
-                );
-                regs::write(BB_BASE, bb::RXCFG28, rxcfg::CFG28_1M2M);
-                regs::write(BB_BASE, bb::RXCFG24, rxcfg::CFG24_1M2M);
-                regs::write(
-                    BB_BASE,
-                    bb::RXCFG10,
-                    if self.dtm {
-                        rxcfg::CFG10_1M2M_DTM
-                    } else {
-                        rxcfg::CFG10_1M2M
-                    },
-                );
-            }
+            regs::write(BB_BASE, bb::RXCFG20, rxcfg::CFG20_1M2M);
+            regs::write(BB_BASE, bb::RXCFG14, rxcfg::CFG14_1M2M);
+            regs::write(BB_BASE, bb::RXCFG18, rxcfg::CFG18_1M2M);
+            regs::rmw(
+                BB_BASE,
+                bb::RFCTRL,
+                rfctrl::PHY_MASK | rfctrl::CODING_MASK,
+                Self::phy_bits_rx(mode),
+            );
+            regs::write(BB_BASE, bb::RXCFG28, rxcfg::CFG28_1M2M);
+            regs::write(BB_BASE, bb::RXCFG24, rxcfg::CFG24_1M2M);
+            regs::write(
+                BB_BASE,
+                bb::RXCFG10,
+                if self.dtm {
+                    rxcfg::CFG10_1M2M_DTM
+                } else {
+                    rxcfg::CFG10_1M2M
+                },
+            );
         }
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn apply_aa_crc_regs(&self) {
         unsafe {
             regs::write(BB_BASE, bb::ACCESSADDR, self.access_address);
             regs::write(BB_BASE, bb::CRCINIT, self.crc_init & 0x00ff_ffff);
-            regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 0x1, 0);
+            // `LL_InitiateSetRF` sets bit 0; basic RX/TX leave it clear.
+            if self.initiator_rx {
+                regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 0, 0x1);
+            } else {
+                regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 0x1, 0);
+            }
         }
     }
 }
@@ -739,7 +801,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn shut(&mut self) {
@@ -756,7 +821,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_channel(&mut self, channel: Channel) -> Result<()> {
@@ -774,7 +842,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_aa_crc(&mut self, access_address: u32, crc_init: u32) {
@@ -783,12 +854,23 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
-        self.phy_tx = tx;
-        self.phy_rx = rx;
+        // LE Coded is rejected explicitly: HCI never requests it and the
+        // backend keeps 1M rather than programming unverified coded registers.
+        let supported = |mode: PhyMode| matches!(mode, PhyMode::Rate1m | PhyMode::Rate2m);
+        if supported(tx) && supported(rx) {
+            self.phy_tx = tx;
+            self.phy_rx = rx;
+        } else {
+            self.phy_tx = PhyMode::Rate1m;
+            self.phy_rx = PhyMode::Rate1m;
+        }
     }
 
     fn set_whiten_disabled(&mut self, disabled: bool) {
@@ -804,7 +886,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     unsafe fn tx_basic<T: InstantUs>(
@@ -939,7 +1024,10 @@ impl Radio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     unsafe fn rx_basic<T: InstantUs>(
@@ -997,27 +1085,47 @@ impl Radio for Ch32v208Radio {
             regs::write(LLE_BASE, lle::IRQSTAT, lle_irq::CLEAR_ARM);
         }
 
-        self.program_channel(self.channel, self.phy_rx);
         self.set_phy_rx_mode(self.phy_rx);
         self.apply_aa_crc_regs();
 
         let rx_ptr = rxbuf.as_mut_ptr();
         self.rx_active = rx_ptr;
-        unsafe {
-            regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
-            regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
-            regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
-            regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
-            regs::write(LLE_BASE, lle::WINDOW, window_half_us);
-            regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
+        // `LL_InitiateSetRF` (CH583) order: SetPHYRxMode → CMD=1 → DIR_RX →
+        // FECTRL on → MODE=0xD9 → FREQMODE bit1 clear → channel in RFCTRL.
+        // `LL_ScanSetRF` (CH585) then programs WINDOW *after* CMD=1. Basic RX
+        // keeps the older MODE→WINDOW→CMD order that already works on air.
+        if self.initiator_rx {
+            unsafe {
+                regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
+                regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+                regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
+                regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
+                regs::write(LLE_BASE, lle::MODE, lle_mode::RX_INITIATE);
+                // `LL_InitiateSetRF`: RFEND+0x2c &= ~0x3 (bits 0 and 1).
+                regs::rmw(RFEND_BASE, rfend::FREQMODE, 0x3, 0);
+            }
+            self.program_channel(self.channel, self.phy_rx);
+            unsafe {
+                regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
+                if window_half_us != 0 {
+                    regs::write(LLE_BASE, lle::WINDOW, window_half_us);
+                }
+            }
+        } else {
+            self.program_channel(self.channel, self.phy_rx);
+            unsafe {
+                regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
+                regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
+                regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
+                regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+                regs::write(LLE_BASE, lle::WINDOW, window_half_us);
+                regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
+                regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+            }
         }
 
         self.isr.rx_armed = true;
         self.isr.rx_captured = false;
-
-        unsafe {
-            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
-        }
 
         self.guard_exit(saved);
         Ok(())
@@ -1036,7 +1144,10 @@ impl Radio for Ch32v208Radio {
 /// Primitives the shared connection-event loop polls between arm and capture.
 impl LinkRadio for Ch32v208Radio {
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn clear_rx_status(&mut self) {
@@ -1046,7 +1157,10 @@ impl LinkRadio for Ch32v208Radio {
     }
 
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     fn rx_state(&mut self) -> RxState {
@@ -1085,7 +1199,10 @@ impl LinkRadio for Ch32v208Radio {
     // Every RX/TX ends here, inside the response window. `.highcode` reaches
     // RAM only when the image links with the highcode script.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch32v208")
+        ),
         link_section = ".highcode"
     )]
     #[inline(never)]

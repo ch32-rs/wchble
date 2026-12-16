@@ -1420,8 +1420,10 @@ four-slot insertion, arbitration and a full link set;
 - [ ] **Concurrent Create Connection.** The pump still has one pending initiator
   and connects the three Centrals sequentially. Parallel creates are out of
   scope for this phase.
-- [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
-  keep the default two/one slots unchanged.
+- [ ] **V208/CH592/CH573 four links.** Not enabled by default. V208 64 KiB can
+  link a peripheral Host with `multi-link` (BSS ~49 KiB / ~15 KiB stack free;
+  +`secure` ~53 KiB / ~12 KiB free, 2026-12-16) but has no 1P+3C example or
+  board round. CH592/CH573 26/18 KiB stay one/two slots.
 
 ## Extended scanning — capability-parity Phase 2 (2026-12-12)
 
@@ -1465,10 +1467,18 @@ fixture's fixed 600 µs single-AUX case.
 - [ ] **No active extended scan.** `AUX_SCAN_REQ` / scannable extended sets are
   not implemented; `Scan_Type` is passive only. Needed before scanning
   scannable extended sets, not needed for X2a.
-- [ ] **Other chips are code-only.** CH32V208/CH592/CH573 share the controller
-  code but have no extended-scan example or board run; do not infer capability
-  from the shared path. The V208 `x2-ext-adv-beacon` image only transmits a
-  fixture, it does not scan.
+- [x] **CH32V208 extended scanner board round (2026-12-16).** Added
+  `examples/ch32v208-ext-scan` (plain and `--features sync`) and raw-HCI
+  ext-adv sources `examples/ch585-ext-adv` / `examples/ch32v208-ext-adv`.
+  Probe `1a86:8010:7E238F0602BE` (V208) and `1a86:8010:F93D8F067E10` (CH585):
+  plain 1M `203e181e…` got 30 reports / 30 of 32 AUX, plain 2M 58 / 61 (both
+  HCI 0x0d markers matched); sync scanner `7ac7d43b…` against CH585 periodic
+  source got 186 reports / 0 misses (1M) and 181 / 1 (2M), interval 128, last
+  0x0f payload matched. Evidence:
+  `local-docs/results/ch32v208-parity-20261216/ext-scan/`.
+- [ ] **CH592/CH573 extended scanning are code-only.** They share the
+  controller code but have no extended-scan example or board run; do not infer
+  capability from the shared path or the V208 result.
 
 ## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
 
@@ -1502,10 +1512,16 @@ sync), 0x2059 (receive enable), and 0x0e/0x0f/0x10 events (decoded with
   A second Codex pass (`phase3-rereview.md`) still failed F3/F5/F7; after the
   residual fixes, scanner `f52bd48400e39b46` retested 165/0 (1M) and 175/4 (2M)
   with the same fixtures and interval 128.
-- [ ] **HCI-driven periodic advertiser on air.** `PeriodicAdvState` and HCI
-  0x203e-0x2040 are host-tested, and `PeriodicAdvState` built the on-air PDUs
-  in the V208 fixture, but there is no standalone HCI-driven CH585 periodic
-  advertiser example yet.
+- [x] **HCI-driven periodic advertiser and V208 sync receive (2026-12-16).**
+  `examples/ch585-ext-adv` and `examples/ch32v208-ext-adv` configure set 0
+  through HCI 0x2005/0x2036/0x2037/0x203e/0x203f/0x2039/0x2040 and send one
+  `AUX_SYNC_IND` per 160 ms round. Cross-board 1M/2M matrix on probes
+  `1a86:8010:F93D8F067E10` and `1a86:8010:7E238F0602BE`: V208 scanner
+  `7ac7d43b…` got 186/0 (1M) and 181/1 (2M) periodic reports from CH585
+  images `d6ec6240…` / `2a7c8602…`; CH585 scanner `6880df83…` got 179/4 and
+  171/6 from V208 images `8665eb06…` / `7af9aed0…`. All matched the 128-byte
+  X2a marker, interval 128. Evidence:
+  `local-docs/results/ch32v208-parity-20261216/ext-scan/` and `ext-adv/`.
 - [ ] **Periodic train + connection coexistence.** `src/ll/sched.rs` still has
   a single background slot; periodic advertising/sync coexisting with an active
   connection is not implemented or board-verified and is not claimed.
@@ -1573,9 +1589,13 @@ branch tip (`0bc5af0`): `cargo test --features ch585,controller` 590 passed.
 - [ ] **Vendor `0xFFxx` DTM extensions.** Power / XT32M / single-carrier / PA /
   LNA are out of scope.
 - [ ] **Coded PHY DTM.** HCI rejects Coded; no board claim.
-- [ ] **CH585 as TX DUT / V208 SoftRunner HCI DUT.** This round verified CH585
-  SoftRunner RX vs V208 continuous-TX fixture only; reciprocal roles and a
-  V208 SoftRunner HCI path are not board-verified.
+- [x] **CH585 as TX DUT / V208 SoftRunner HCI DUT (2026-12-16).**
+  `examples/ch32v208-dtm` now drives `0x201d`/`0x201e`/`0x201f` and
+  `0x2033`/`0x2034` through SoftRunner (`--features fixture` keeps the old
+  direct-drive source). Two-way board round on V208 probe
+  `1a86:8010:7E238F0602BE`: V208 RX 1M `rx_ok=15131`, 2M `rx_ok=20997`
+  against CH585 TX; V208 TX 1M/2M measured by CH585 RX `rx_ok=17339` /
+  `25467`. Evidence: `local-docs/results/ch32v208-parity-20261216/`.
 - [ ] **CH573 1M DTM board gate.** Not this phase; P5 stays paused.
 
 ## X2a extended advertising open items (2026-11-20)
@@ -1669,6 +1689,48 @@ opt-z+ICF is retired project-wide and every example builds plain release
   standing.
 - X6b is unaffected: the boot manager and A/B slots are size-valid for
   non-secure images, and R1–R8 pass.
+
+## CH32V208 capability-parity follow-ups (2026-12-16)
+
+Branch `ch32v208-parity` continues aligning V208 Host/examples with the CH585
+board-verified surface. Probe remains `1a86:8010:7E238F0602BE` (re-check each
+session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
+
+- [x] SoftRunner DTM, extended scan/sync, raw-HCI extended/periodic advertising
+  board rounds (see Phase 2–4 sections above).
+- [x] Encrypted HID keyboard example (`examples/ch32v208-hid-keyboard`)
+  board-verified; keeps `.highcode` under `small-ram`.
+- [x] Central initiator backend + example (`initiate_tx`,
+  `examples/ch32v208-central`) builds and passes offline `tools/test_run.py`.
+- [x] **Central Mac short-run positive (2026-12-16).** Root cause of the
+  CH583-style path: on V208, ADV `RX_DONE` collapses initiator `MODE`
+  `0xD9`→`0x51`; `TX_TRIG` then never raises `TX_DONE` and the sniffer sees no
+  CONNECT_IND. Fix: scan in plain RX and schedule CONNECT_IND with `tx_basic`
+  at `rx_done+CONNECT_OFFSET`. `150` from the RX_DONE poll stamp landed late
+  (Mac intermittently ignored the IND); `140` cleared Mac timeouts but Android
+  (longer ADV_IND → later stamp) kept `first_rx=0` for offsets 130–148.
+  `CONNECT_OFFSET_US=120` passes both peers. Probe `1a86:8010:7E238F0602BE` /
+  source `wch208-c1`. Android at 120 (`android-offset-120-20261216-223956`)
+  and Mac at 120 (`mac-offset-120-20261216-224109`); earlier Mac greens at 140
+  remain valid: `connect_sent=3`, `first_rx=3`, `create_conn_timeouts=0`, GATT
+  `reads=6`/`writes=3`, Host `cycles_completed=3`.
+- [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
+  CH585 `hogp` remains the reference.
+- [x] **Multi-link 1P+3C SRAM honesty on V208 (2026-12-16).** Shared
+  `multi-link` table builds (`cargo test --features ch32v208,controller,multi-link`
+  600). Measuring `examples/ch32v208-ble` with `wchble/multi-link`: default
+  2-slot BSS 35160 B (~30 KiB stack free); 4-slot BSS 49860 B (~15 KiB free);
+  4-slot+`secure` BSS 53052 B (~12 KiB free). The peripheral Host **links** on
+  64 KiB; there is still no V208 1P+3C Host example or board round (CH585
+  remains peer-limited). Do not claim CH585-grade multi-link parity.
+- [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
+  stay **absent** on both chips; inventory honesty only (see
+  `docs/ble-capability-parity.md`). Not a V208-specific gap.
+- [ ] **Host privacy / RPA / FAL board round on V208.** Code is in
+  `examples/ch32v208-hid-keyboard` (`--features privacy[,rpa-fast|fal-filter]`);
+  release builds succeed on 64 KiB. Runtime acceptance (RPA rotate/reconnect,
+  FAL refuse) is still open — README marks those paths build-only; CH585
+  `secure_run.py --mode privacy|fal` remains the reference runner.
 
 ## Explicitly outside this milestone
 
