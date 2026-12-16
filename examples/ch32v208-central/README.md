@@ -30,9 +30,10 @@ timeout ~716 µs with `IRQSTAT=0x5`).
 This example therefore scans in plain RX (`set_initiator_rx(false)`) and
 sends the prepared CONNECT_IND with scheduled `tx_basic` at
 `rx_done_us + CONNECT_OFFSET` via `Ch32v208Radio::initiate_tx`.
-`CONNECT_OFFSET` is `140` (software deadline from the RX_DONE poll stamp; true
-ADV air end is a few µs earlier, so `150` landed late and Mac intermittently
-ignored the IND). The arm path runs from `.highcode` / `.highcode_low`.
+`CONNECT_OFFSET` is `120` (software deadline from the RX_DONE poll stamp; true
+ADV air end is a few µs earlier). `150` landed late for Mac; `140` cleared Mac
+timeouts but Android's longer ADV_IND shifted the poll stamp later and kept
+`first_rx=0` until `120`. The arm path runs from `.highcode` / `.highcode_low`.
 
 **This is not a measurement of air IFS.** Firmware counters and Mac GATT show
 whether the peer accepted CONNECT_INDs; they do not prove 150 µs spacing.
@@ -107,20 +108,20 @@ python3 -I tools/test_run.py
 
 ## Validation status
 
-**Mac short-run positive board-verified (2026-12-16).** Probe
-`1a86:8010:7E238F0602BE`, Mac source `wch208-c1`, short-run 25 s / 3 cycles,
-`CONNECT_OFFSET=140` (`mac-positive-20261216-182338`, `…-182520`):
+**Mac and Android short-run positive board-verified (2026-12-16).** Probe
+`1a86:8010:7E238F0602BE`, source name `wch208-c1`, short-run 25 s / 3 cycles.
 
 - Auto-TIFS `MODE=0xD9` path: `connect_sent=0`, sniffer CONNECT_IND=0.
-- Scheduled `tx_basic` initiate: `connect_sent=3`, `first_rx=3`,
-  `create_conn_timeouts=0`, Mac GATT `reads=6` / `writes=3`, Host
-  `cycles_completed=3` on both confirmation runs.
+- Scheduled `tx_basic` initiate with `CONNECT_OFFSET=120`:
+  - Android (`android-offset-120-20261216-223956`) and Mac
+    (`mac-offset-120-20261216-224109`): `connect_sent=3`, `first_rx=3`,
+    `create_conn_timeouts=0`, GATT `reads=6` / `writes=3`, Host
+    `cycles_completed=3`. Earlier Mac greens at 140 remain valid; Android
+    offsets 130–148 were `first_rx=0`.
 
 Offline `tools/test_run.py` passes. Release / short-run / bogus-peer build.
-Android formal positive is still open; do not claim full CH585-grade central
-until that lands.
 
-Not delivered here: encryption/pairing/SMP, CSA#2 beyond the shared stack,
-DLE, 2M/Coded, extended or periodic advertising, multiple simultaneous links,
-notification acceptance, production randomness, throughput/power, and
-calibrated air IFS.
+Not delivered here: encryption/pairing/SMP, HOGP-central, CSA#2 beyond the
+shared stack, DLE, 2M/Coded, extended or periodic advertising, multiple
+simultaneous links, Host privacy, notification acceptance, production
+randomness, throughput/power, and calibrated air IFS.

@@ -1420,8 +1420,10 @@ four-slot insertion, arbitration and a full link set;
 - [ ] **Concurrent Create Connection.** The pump still has one pending initiator
   and connects the three Centrals sequentially. Parallel creates are out of
   scope for this phase.
-- [ ] **V208/CH592/CH573 four links.** Not enabled; 64 KiB/26 KiB/18 KiB SRAM
-  keep the default two/one slots unchanged.
+- [ ] **V208/CH592/CH573 four links.** Not enabled by default. V208 64 KiB can
+  link a peripheral Host with `multi-link` (BSS ~49 KiB / ~15 KiB stack free;
+  +`secure` ~53 KiB / ~12 KiB free, 2026-12-16) but has no 1P+3C example or
+  board round. CH592/CH573 26/18 KiB stay one/two slots.
 
 ## Extended scanning — capability-parity Phase 2 (2026-12-12)
 
@@ -1704,20 +1706,26 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   CH583-style path: on V208, ADV `RX_DONE` collapses initiator `MODE`
   `0xD9`→`0x51`; `TX_TRIG` then never raises `TX_DONE` and the sniffer sees no
   CONNECT_IND. Fix: scan in plain RX and schedule CONNECT_IND with `tx_basic`
-  at `rx_done+CONNECT_OFFSET` (`CONNECT_OFFSET_US=140`; `150` from the RX_DONE
-  poll stamp landed late and Mac intermittently ignored the IND).
-  Probe `1a86:8010:7E238F0602BE` / source `wch208-c1`, two clean short-runs
-  (`mac-positive-20261216-182338`, `…-182520`): `connect_sent=3`,
-  `first_rx=3`, `create_conn_timeouts=0`, GATT `reads=6`/`writes=3`,
-  Host `cycles_completed=3`. Android formal positive still open.
+  at `rx_done+CONNECT_OFFSET`. `150` from the RX_DONE poll stamp landed late
+  (Mac intermittently ignored the IND); `140` cleared Mac timeouts but Android
+  (longer ADV_IND → later stamp) kept `first_rx=0` for offsets 130–148.
+  `CONNECT_OFFSET_US=120` passes both peers. Probe `1a86:8010:7E238F0602BE` /
+  source `wch208-c1`. Android at 120 (`android-offset-120-20261216-223956`)
+  and Mac at 120 (`mac-offset-120-20261216-224109`); earlier Mac greens at 140
+  remain valid: `connect_sent=3`, `first_rx=3`, `create_conn_timeouts=0`, GATT
+  `reads=6`/`writes=3`, Host `cycles_completed=3`.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
   CH585 `hogp` remains the reference.
-- [ ] **Multi-link 1P+3C on 64 KiB SRAM.** Shared `multi-link` table builds for
-  `ch32v208,controller,multi-link`, but a Host+4-slot image is expected to miss
-  the SRAM budget; record the measured BSS/stack failure honestly rather than
-  claiming CH585 parity.
-- [ ] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
-  stay absent on both chips; inventory honesty only.
+- [x] **Multi-link 1P+3C SRAM honesty on V208 (2026-12-16).** Shared
+  `multi-link` table builds (`cargo test --features ch32v208,controller,multi-link`
+  600). Measuring `examples/ch32v208-ble` with `wchble/multi-link`: default
+  2-slot BSS 35160 B (~30 KiB stack free); 4-slot BSS 49860 B (~15 KiB free);
+  4-slot+`secure` BSS 53052 B (~12 KiB free). The peripheral Host **links** on
+  64 KiB; there is still no V208 1P+3C Host example or board round (CH585
+  remains peer-limited). Do not claim CH585-grade multi-link parity.
+- [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
+  stay **absent** on both chips; inventory honesty only (see
+  `docs/ble-capability-parity.md`). Not a V208-specific gap.
 - [ ] **Host privacy / RPA / FAL example on V208.** Peripheral secure/privacy
   paths exist in-tree for CH585; V208 Host privacy example still open.
 

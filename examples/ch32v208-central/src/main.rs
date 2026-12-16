@@ -110,10 +110,11 @@ const CONNECT_CHM: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x1f];
 const WIN_SIZE: u8 = 8;
 const WIN_OFFSET: u16 = 0;
 /// Software CONNECT_IND air offset from the RX_DONE poll stamp (`end`).
-/// True ADV air end precedes that stamp by a few µs, so `150` lands late and
-/// Mac intermittently ignores the IND (six empty events → HCI 0x3e). `140`
-/// keeps `tx_basic`'s 5 µs lead; not a calibrated air-IFS claim.
-const CONNECT_OFFSET_US: u32 = 140;
+/// True ADV air end precedes that stamp by a few µs. `150` lands late (Mac
+/// intermittently ignores the IND). `140` cleared Mac create-conn timeouts but
+/// Android (longer ADV_IND → later RX_DONE stamp) still saw first_rx=0.
+/// `120` passes Mac and Android short-run positive; not a calibrated air-IFS.
+const CONNECT_OFFSET_US: u32 = 120;
 /// Program the event's first packet this long before the scheduled anchor so
 /// `tx_basic` is not late. A constant error cancels because the peer anchors on
 /// our actual packets. Not an air-IFS claim.
