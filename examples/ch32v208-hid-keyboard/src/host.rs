@@ -28,13 +28,20 @@ pub const LOCAL_NAME: &[u8] = b"wch208-hid";
 // acceptance-only build gets its own identity. Sharing the address would let
 // the wipe tool reuse a macOS cache made by the gate image, where 1A01 does
 // not exist.
-#[cfg(feature = "accept-control")]
+//
+// privacy drops HOGP from the GATT table so Android does not retain the ACL.
+#[cfg(feature = "privacy")]
+pub const RANDOM_ADDRESS: [u8; 6] = [0x42, 0x00, 0x00, 0xee, 0xff, 0xc1];
+#[cfg(all(feature = "accept-control", not(feature = "privacy")))]
 pub const RANDOM_ADDRESS: [u8; 6] = [0x32, 0x00, 0x00, 0xee, 0xff, 0xc1];
-#[cfg(not(feature = "accept-control"))]
+#[cfg(all(not(feature = "accept-control"), not(feature = "privacy")))]
 pub const RANDOM_ADDRESS: [u8; 6] = [0x22, 0x00, 0x00, 0xee, 0xff, 0xc1];
 
-/// Appearance 0x03C1: Human Interface Device / Keyboard.
+/// Appearance 0x03C1 (Keyboard) under normal builds; 0x0000 (generic) under privacy.
+#[cfg(not(feature = "privacy"))]
 const APPEARANCE: u16 = 0x03C1;
+#[cfg(feature = "privacy")]
+const APPEARANCE: u16 = 0x0000;
 
 /// Bond capacity of the Host. Matches `storage::bond::MAX_BONDS` so the stored
 /// list always fits the Host's in-memory table.
@@ -69,6 +76,12 @@ pub const BOND_CONTROL_UUID: Uuid =
 #[cfg(feature = "secure")]
 pub const MIRROR_UUID: Uuid =
     Uuid::new_long(0x00001a02_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+#[cfg(feature = "privacy")]
+pub const PRIVACY_SERVICE_UUID: Uuid =
+    Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+#[cfg(feature = "privacy")]
+pub const PRIVACY_VALUE_UUID: Uuid =
+    Uuid::new_long(0x00001001_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 
 // HID Information: bcdHID 0x0111, country code 0. The flags byte stays zero:
 // this firmware has no suspend/wake path, so it must not advertise RemoteWake
@@ -403,19 +416,28 @@ pub async fn run(
     let mut peripheral = stack.peripheral();
 
     let appearance = APPEARANCE.to_le_bytes();
+    #[cfg(not(feature = "privacy"))]
     let mut protocol_mode_storage = [PROTOCOL_REPORT];
+    #[cfg(not(feature = "privacy"))]
     let mut control_point_storage = [0u8; 1];
+    #[cfg(not(feature = "privacy"))]
     let mut input_storage = [0u8; 8];
+    #[cfg(not(feature = "privacy"))]
     let mut output_storage = [0u8; 1];
+    #[cfg(not(feature = "privacy"))]
     let mut boot_input_storage = [0u8; 8];
+    #[cfg(not(feature = "privacy"))]
     let mut boot_output_storage = [0u8; 1];
     #[cfg(feature = "accept-control")]
     let mut bond_control_storage = [0u8; 4];
     #[cfg(feature = "secure")]
     let mut mirror_storage = [0u8; 8];
+    #[cfg(feature = "privacy")]
+    let mut privacy_value_storage = [0u8; 4];
     // Sample PnP identity and a fixed battery level. The attribute table
     // borrows these values, so they must outlive it.
     let pnp_id = [0x02u8, 0x09, 0x12, 0x50, 0x58, 0x00, 0x01];
+    #[cfg(not(feature = "privacy"))]
     let battery_level = [100u8];
     // GAP + GATT + DIS + HID + vendor control. `AttributeTable::push` panics
     // on overflow at the first poll, so the capacity is stated once here and
@@ -443,13 +465,16 @@ pub async fn run(
     // HOGP 1.1 Table 3.1 marks the Battery Service (0x180F) mandatory. A
     // read-only Battery Level is enough for the profile; this example has no
     // battery measurement, so it reports a fixed sample value and no CCCD.
-    let mut battery = table.add_service(Service::new(0x180Fu16));
-    battery.add_characteristic_ro(0x2a19u16, &battery_level);
-    battery.build();
+    // Not present in privacy builds (no HOGP exposed).
+    #[cfg(not(feature = "privacy"))]
+    {
+        let mut battery = table.add_service(Service::new(0x180Fu16));
+        battery.add_characteristic_ro(0x2a19u16, &battery_level);
+        battery.build();
+    }
 
-    // Standard HID service. Info/Map/Control Point/Protocol Mode are shared by
-    // report and boot protocols; the two 0x2A4D characteristics are told apart
-    // by their Report Reference descriptors.
+    // Standard HID service. Not present in privacy builds (no HOGP exposed).
+    #[cfg(not(feature = "privacy"))]
     let mut hid = table.add_service(Service::new(0x1812u16));
     // HID Information and the Report Map stay readable without encryption even
     // in secure builds. This deviates from HOGP §7.1 for host interop: the
@@ -459,14 +484,17 @@ pub async fn run(
     // should not require pairing, authentication or encryption to discover
     // services and characteristics; they do not name these two values. Report
     // values and CCCDs remain encryption-required.
+    #[cfg(not(feature = "privacy"))]
     let hid_info: Characteristic<[u8; 4]> = hid
         .add_characteristic_ro(0x2a4au16, &HID_INFORMATION)
         .read_permission(PermissionLevel::Allowed)
         .build();
+    #[cfg(not(feature = "privacy"))]
     let report_map: Characteristic<[u8; 63]> = hid
         .add_characteristic_ro(0x2a4bu16, &REPORT_MAP)
         .read_permission(PermissionLevel::Allowed)
         .build();
+    #[cfg(not(feature = "privacy"))]
     let control_point: Characteristic<u8> = hid
         .add_characteristic(
             0x2a4cu16,
@@ -476,6 +504,7 @@ pub async fn run(
         )
         .write_permission(HID_PERMISSION)
         .build();
+    #[cfg(not(feature = "privacy"))]
     let protocol_mode: Characteristic<u8> = hid
         .add_characteristic(
             0x2a4eu16,
@@ -489,6 +518,7 @@ pub async fn run(
         .read_permission(HID_PERMISSION)
         .write_permission(HID_PERMISSION)
         .build();
+    #[cfg(not(feature = "privacy"))]
     let mut input_builder = hid
         .add_characteristic(
             0x2a4du16,
@@ -500,8 +530,11 @@ pub async fn run(
         .cccd_permission(HID_PERMISSION);
     // The Report Reference carries no secret, and a HOGP host may read it
     // before bonding: keep descriptor discovery unencrypted even under secure.
+    #[cfg(not(feature = "privacy"))]
     input_builder.add_descriptor_ro(0x2908u16, PermissionLevel::Allowed, &REPORT_REF_INPUT);
+    #[cfg(not(feature = "privacy"))]
     let input_report: Characteristic<[u8; 8]> = input_builder.build();
+    #[cfg(not(feature = "privacy"))]
     let mut output_builder = hid
         .add_characteristic(
             0x2a4du16,
@@ -515,8 +548,11 @@ pub async fn run(
         )
         .read_permission(HID_PERMISSION)
         .write_permission(HID_PERMISSION);
+    #[cfg(not(feature = "privacy"))]
     output_builder.add_descriptor_ro(0x2908u16, PermissionLevel::Allowed, &REPORT_REF_OUTPUT);
+    #[cfg(not(feature = "privacy"))]
     let output_report: Characteristic<[u8; 1]> = output_builder.build();
+    #[cfg(not(feature = "privacy"))]
     let boot_input: Characteristic<[u8; 8]> = hid
         .add_characteristic(
             0x2a22u16,
@@ -529,6 +565,7 @@ pub async fn run(
         .build();
     // HOGP lists Read, Write and Write Without Response for the Boot Keyboard
     // Output Report: a host may drive the LEDs with a Write Command.
+    #[cfg(not(feature = "privacy"))]
     let boot_output: Characteristic<[u8; 1]> = hid
         .add_characteristic(
             0x2a32u16,
@@ -543,6 +580,7 @@ pub async fn run(
         .read_permission(HID_PERMISSION)
         .write_permission(HID_PERMISSION)
         .build();
+    #[cfg(not(feature = "privacy"))]
     hid.build();
 
     // Vendor service. The mirror is diagnostic; the bond commands are a test
@@ -573,6 +611,24 @@ pub async fn run(
         .build();
     #[cfg(feature = "secure")]
     control_service.build();
+    // Privacy-only service: opaque value behind HID_PERMISSION; no HOGP in
+    // the live table so Android releases the ACL and RPA rotation proceeds.
+    #[cfg(feature = "privacy")]
+    let mut _privacy_svc = table.add_service(Service::new(PRIVACY_SERVICE_UUID));
+    #[cfg(feature = "privacy")]
+    let _privacy_value: Characteristic<[u8; 4]> = _privacy_svc
+        .add_characteristic(
+            PRIVACY_VALUE_UUID,
+            &[CharacteristicProp::Read, CharacteristicProp::Write, CharacteristicProp::Notify],
+            [0u8; 4],
+            &mut privacy_value_storage,
+        )
+        .read_permission(HID_PERMISSION)
+        .write_permission(HID_PERMISSION)
+        .cccd_permission(HID_PERMISSION)
+        .build();
+    #[cfg(feature = "privacy")]
+    _privacy_svc.build();
     let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 64, 1>::new(table);
 
     let runner_task = async {
@@ -584,9 +640,13 @@ pub async fn run(
     };
     let app_task = async {
         let mut adv_data = [0u8; 31];
-        let hid_uuids = [[0x12u8, 0x18u8]];
         // Android commonly receives only ADV_IND, so the name and the HID
         // service UUID have to be in the advertising data itself.
+        // Under privacy, omit HID UUID and appearance so Android does not cache
+        // the HOGP layout and retains the ACL across app disconnect.
+        #[cfg(not(feature = "privacy"))]
+        let hid_uuids = [[0x12u8, 0x18u8]];
+        #[cfg(not(feature = "privacy"))]
         let adv_structures = [
             AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
             AdStructure::CompleteServiceUuids16(&hid_uuids),
@@ -594,6 +654,11 @@ pub async fn run(
                 ty: 0x19,
                 data: &appearance,
             },
+            AdStructure::CompleteLocalName(LOCAL_NAME),
+        ];
+        #[cfg(feature = "privacy")]
+        let adv_structures = [
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
             AdStructure::CompleteLocalName(LOCAL_NAME),
         ];
         let adv_len = match AdStructure::encode_slice(&adv_structures, &mut adv_data) {
@@ -719,8 +784,8 @@ pub async fn run(
             crate::client_att::restore(&server, &connection, &att_shadow);
             stats.inc(STAT_CONNECTIONS);
             stats.phase(PHASE_CONNECTED);
-            // The GATT table outlives a connection: a peer that left it in
-            // boot protocol would otherwise poison the next connection.
+            // Reset protocol mode per connection (not applicable under privacy).
+            #[cfg(not(feature = "privacy"))]
             if connection.set(&protocol_mode, &PROTOCOL_REPORT).is_err() {
                 fatal(stats, 18).await;
             }
@@ -737,6 +802,7 @@ pub async fn run(
             // it. Remember the write and persist it once pairing completes.
             #[cfg(feature = "secure")]
             let mut cccd_written = false;
+            #[cfg(not(feature = "privacy"))]
             let mut hid_state = HidState::new();
             let mut next_report_at = Instant::now();
 
@@ -746,80 +812,85 @@ pub async fn run(
                 // notification here never touches a radio deadline.
                 if Instant::now() >= next_report_at {
                     next_report_at = Instant::now() + Duration::from_millis(REPORT_INTERVAL_MS);
-                    #[cfg(feature = "secure")]
-                    let encrypted = connection
-                        .raw()
-                        .security_level()
-                        .map(|level| level.encrypted())
-                        .unwrap_or(false);
-                    #[cfg(not(feature = "secure"))]
-                    let encrypted = true;
-                    // Diagnostic only: with encryption-required CCCDs a
-                    // subscribed link is already encrypted, so this counts
-                    // ticks spent on a plain link, not lost reports.
-                    if !encrypted {
-                        hid_inc(HID_BLOCKED_UNENCRYPTED);
-                    }
-                    let boot = hid_state.protocol_mode == 0;
-                    let hid_subscribed = if boot {
-                        boot_input.should_notify(&connection)
-                    } else {
-                        input_report.should_notify(&connection)
-                    };
-                    // The diagnostic mirror is subscribed by the macOS harness,
-                    // which cannot see the HID service through CoreBluetooth.
-                    #[cfg(feature = "secure")]
-                    let mirror_subscribed = mirror.should_notify(&connection);
-                    #[cfg(not(feature = "secure"))]
-                    let mirror_subscribed = false;
-                    let subscribed = hid_subscribed || mirror_subscribed;
-                    if subscribed && !hid_state.subscribed {
-                        hid_state.seq = 0;
-                        hid_inc(HID_SUBSCRIPTION_EDGES);
-                    }
-                    hid_state.subscribed = subscribed;
-                    if subscribed && encrypted {
-                        let bytes = REPORT_CYCLE[hid_state.seq % REPORT_CYCLE.len()];
-                        let mut sent_any = false;
-                        if hid_subscribed {
-                            // `try_` keeps the Host poll non-blocking: a full
-                            // queue is counted and the same report is retried
-                            // on the next tick.
-                            let sent = if boot {
-                                boot_input.try_notify_raw(&connection, &bytes, false)
-                            } else {
-                                input_report.try_notify_raw(&connection, &bytes, false)
-                            };
-                            match sent {
-                                Ok(()) => {
-                                    if boot {
-                                        hid_inc(HID_BOOT_INPUT_SENT);
-                                    } else {
-                                        hid_inc(HID_REPORTS_SENT);
-                                    }
-                                    sent_any = true;
-                                }
-                                Err(_) => {
-                                    hid_inc(HID_NOTIFY_ERRORS);
-                                    hid_put(HID_LAST_ERROR, 1);
-                                }
-                            }
-                        }
+                    // HID reports and mirror are skipped under privacy; the tick
+                    // still fires to keep the security-deadline timer responsive.
+                    #[cfg(not(feature = "privacy"))]
+                    {
                         #[cfg(feature = "secure")]
-                        if mirror_subscribed {
-                            match mirror.try_notify_raw(&connection, &bytes, false) {
-                                Ok(()) => sent_any = true,
-                                Err(_) => {
-                                    hid_inc(HID_NOTIFY_ERRORS);
-                                    hid_put(HID_LAST_ERROR, 2);
+                        let encrypted = connection
+                            .raw()
+                            .security_level()
+                            .map(|level| level.encrypted())
+                            .unwrap_or(false);
+                        #[cfg(not(feature = "secure"))]
+                        let encrypted = true;
+                        // Diagnostic only: with encryption-required CCCDs a
+                        // subscribed link is already encrypted, so this counts
+                        // ticks spent on a plain link, not lost reports.
+                        if !encrypted {
+                            hid_inc(HID_BLOCKED_UNENCRYPTED);
+                        }
+                        let boot = hid_state.protocol_mode == 0;
+                        let hid_subscribed = if boot {
+                            boot_input.should_notify(&connection)
+                        } else {
+                            input_report.should_notify(&connection)
+                        };
+                        // The diagnostic mirror is subscribed by the macOS harness,
+                        // which cannot see the HID service through CoreBluetooth.
+                        #[cfg(feature = "secure")]
+                        let mirror_subscribed = mirror.should_notify(&connection);
+                        #[cfg(not(feature = "secure"))]
+                        let mirror_subscribed = false;
+                        let subscribed = hid_subscribed || mirror_subscribed;
+                        if subscribed && !hid_state.subscribed {
+                            hid_state.seq = 0;
+                            hid_inc(HID_SUBSCRIPTION_EDGES);
+                        }
+                        hid_state.subscribed = subscribed;
+                        if subscribed && encrypted {
+                            let bytes = REPORT_CYCLE[hid_state.seq % REPORT_CYCLE.len()];
+                            let mut sent_any = false;
+                            if hid_subscribed {
+                                // `try_` keeps the Host poll non-blocking: a full
+                                // queue is counted and the same report is retried
+                                // on the next tick.
+                                let sent = if boot {
+                                    boot_input.try_notify_raw(&connection, &bytes, false)
+                                } else {
+                                    input_report.try_notify_raw(&connection, &bytes, false)
+                                };
+                                match sent {
+                                    Ok(()) => {
+                                        if boot {
+                                            hid_inc(HID_BOOT_INPUT_SENT);
+                                        } else {
+                                            hid_inc(HID_REPORTS_SENT);
+                                        }
+                                        sent_any = true;
+                                    }
+                                    Err(_) => {
+                                        hid_inc(HID_NOTIFY_ERRORS);
+                                        hid_put(HID_LAST_ERROR, 1);
+                                    }
                                 }
                             }
+                            #[cfg(feature = "secure")]
+                            if mirror_subscribed {
+                                match mirror.try_notify_raw(&connection, &bytes, false) {
+                                    Ok(()) => sent_any = true,
+                                    Err(_) => {
+                                        hid_inc(HID_NOTIFY_ERRORS);
+                                        hid_put(HID_LAST_ERROR, 2);
+                                    }
+                                }
+                            }
+                            if sent_any {
+                                hid_state.seq = (hid_state.seq + 1) % REPORT_CYCLE.len();
+                            }
+                        } else {
+                            hid_state.seq = 0;
                         }
-                        if sent_any {
-                            hid_state.seq = (hid_state.seq + 1) % REPORT_CYCLE.len();
-                        }
-                    } else {
-                        hid_state.seq = 0;
                     }
                 }
 
@@ -875,28 +946,38 @@ pub async fn run(
                         break;
                     }
                     GattConnectionEvent::Gatt { event } => {
+                        #[cfg(not(feature = "privacy"))]
                         let mut wrote_output = false;
+                        #[cfg(not(feature = "privacy"))]
                         let mut wrote_boot_output = false;
+                        #[cfg(not(feature = "privacy"))]
                         let mut wrote_control_point = false;
+                        #[cfg(not(feature = "privacy"))]
                         let mut wrote_protocol = false;
                         #[cfg(feature = "accept-control")]
                         let mut wrote_bond_control = false;
                         match &event {
+                            #[cfg(not(feature = "privacy"))]
                             GattEvent::Read(event) if event.handle() == hid_info.handle => {
                                 hid_inc(HID_INFO_READS);
                             }
+                            #[cfg(not(feature = "privacy"))]
                             GattEvent::Read(event) if event.handle() == report_map.handle => {
                                 hid_inc(HID_REPORT_MAP_READS);
                             }
+                            #[cfg(not(feature = "privacy"))]
                             GattEvent::Write(event) if event.handle() == output_report.handle => {
                                 wrote_output = true;
                             }
+                            #[cfg(not(feature = "privacy"))]
                             GattEvent::Write(event) if event.handle() == boot_output.handle => {
                                 wrote_boot_output = true;
                             }
+                            #[cfg(not(feature = "privacy"))]
                             GattEvent::Write(event) if event.handle() == control_point.handle => {
                                 wrote_control_point = true;
                             }
+                            #[cfg(not(feature = "privacy"))]
                             GattEvent::Write(event) if event.handle() == protocol_mode.handle => {
                                 wrote_protocol = true;
                             }
@@ -911,9 +992,13 @@ pub async fn run(
                         #[cfg(feature = "secure")]
                         let wrote_cccd = match &event {
                             GattEvent::Write(event) => {
-                                input_report.cccd_handle == Some(event.handle())
-                                    || boot_input.cccd_handle == Some(event.handle())
-                                    || mirror.cccd_handle == Some(event.handle())
+                                let h = event.handle();
+                                #[cfg(not(feature = "privacy"))]
+                                let hid_cccd = input_report.cccd_handle == Some(h)
+                                    || boot_input.cccd_handle == Some(h);
+                                #[cfg(feature = "privacy")]
+                                let hid_cccd = false;
+                                hid_cccd || mirror.cccd_handle == Some(h)
                             }
                             _ => false,
                         };
@@ -932,6 +1017,7 @@ pub async fn run(
                                 true,
                             );
                         }
+                        #[cfg(not(feature = "privacy"))]
                         if wrote_output {
                             let led = match connection.get(&output_report) {
                                 Ok(value) => value,
@@ -940,6 +1026,7 @@ pub async fn run(
                             hid_inc(HID_LED_WRITES);
                             hid_put(HID_LED_VALUE, u32::from(led[0]));
                         }
+                        #[cfg(not(feature = "privacy"))]
                         if wrote_boot_output {
                             let led = match connection.get(&boot_output) {
                                 Ok(value) => value,
@@ -948,6 +1035,7 @@ pub async fn run(
                             hid_inc(HID_LED_WRITES);
                             hid_put(HID_LED_VALUE, u32::from(led[0]));
                         }
+                        #[cfg(not(feature = "privacy"))]
                         if wrote_control_point {
                             let command = match connection.get(&control_point) {
                                 Ok(value) => value,
@@ -956,6 +1044,7 @@ pub async fn run(
                             hid_inc(HID_CONTROL_POINT_WRITES);
                             hid_put(HID_CONTROL_POINT_LAST, u32::from(command));
                         }
+                        #[cfg(not(feature = "privacy"))]
                         if wrote_protocol {
                             let mode = match connection.get(&protocol_mode) {
                                 Ok(value) => value,

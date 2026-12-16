@@ -289,6 +289,7 @@ fn main() -> ! {
             hspll: None,
         },
         dma_interrupt_priority: interrupt::Priority::P0,
+        release_swd_pins: false,
     });
 
     println!("wchble ch32v208 rf-verify");

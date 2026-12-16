@@ -1726,11 +1726,14 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
 - [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
   stay **absent** on both chips; inventory honesty only (see
   `docs/ble-capability-parity.md`). Not a V208-specific gap.
-- [ ] **Host privacy / RPA / FAL board round on V208.** Code is in
-  `examples/ch32v208-hid-keyboard` (`--features privacy[,rpa-fast|fal-filter]`);
-  release builds succeed on 64 KiB. Runtime acceptance (RPA rotate/reconnect,
-  FAL refuse) is still open — README marks those paths build-only; CH585
-  `secure_run.py --mode privacy|fal` remains the reference runner.
+- [x] **Host privacy / RPA / FAL board round on V208** (2026-12-16).
+  `examples/ch32v208-hid-keyboard` privacy images publish encrypted
+  `1000`/`1001` for `android-pair`, omit live HOGP so Android releases the ACL,
+  and `tools/privacy_run.py` gates the same `evaluate_privacy` /
+  `evaluate_fal` helpers as CH585. Board PASS: `privacy_rotation_ok` under
+  `secure,privacy,rpa-fast`; FAL refuse + bonded reconnect under
+  `secure,privacy,fal-filter` (probe `7E238F0602BE`, CPH2411). Evidence under
+  `local-docs/results/ch32v208-parity-20261216/privacy/` and `fal/`.
 
 ## Explicitly outside this milestone
 
