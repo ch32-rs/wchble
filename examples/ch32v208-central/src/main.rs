@@ -32,8 +32,8 @@ use wchble::ll::scan;
 /// CSA #2 and DLE; this example does not drive encryption.
 const LOCAL_FEATURES: [u8; 8] = feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION, FEATURE_LE_CSA2]);
 use portable_atomic as _;
-use wchble::rf::family::ch32v208::{Ch32v208Radio, BB_BASE, LLE_BASE};
-use wchble::rf::regs::{self, bb, bb_irq, lle, lle_irq};
+use wchble::rf::family::ch32v208::{Ch32v208Radio, BB_BASE, LLE_BASE, RFEND_BASE};
+use wchble::rf::regs::{self, bb, bb_irq, lle, lle_irq, rfend};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
@@ -71,9 +71,9 @@ static mut TRACE: [u32; 128 * 8] = [0; 128 * 8];
 static mut TRACE_COUNT: u32 = 0;
 #[no_mangle]
 static mut TRACE_OVERFLOW: u32 = 0;
-/// Temporary bring-up probe: CONNECT_IND parameters as built, before the LLE.
+/// Bring-up probe: CONNECT_IND build + initiate_tx register snapshots.
 #[no_mangle]
-static mut IND_DEBUG: [u32; 4] = [0; 4];
+static mut IND_DEBUG: [u32; 16] = [0; 16];
 
 /// Image identity checked by the runner before it touches the probe.
 #[no_mangle]
@@ -154,6 +154,13 @@ fn inc(i: usize) {
 }
 fn reg(base: usize, offset: usize) -> u32 {
     unsafe { regs::read(base, offset) }
+}
+
+fn frame_dbg_word(frame: &[u8]) -> u32 {
+    let b0 = *frame.first().unwrap_or(&0) as u32;
+    let b1 = *frame.get(1).unwrap_or(&0) as u32;
+    let len = frame.len() as u32;
+    (len << 16) | (b1 << 8) | b0
 }
 fn park() -> ! {
     loop {
@@ -423,10 +430,9 @@ fn receive_scan(
         });
     }
 
-    // Arm the prepared CONNECT_IND before stopping: the vendor initiator
-    // (`LL_InitiateSetRF` + `ll_initiate_tx`) keeps the LLE in its RX window
-    // and lets the engine start the packet at hardware T_IFS. Nothing slow may
-    // run between RX_DONE and this arm.
+    // Arm CONNECT_IND right after the matching ADV. On V208 that is a
+    // scheduled `tx_basic` at end+150 µs (auto-TIFS initiate is dead on this
+    // silicon); nothing slow may run between RX_DONE and this arm.
     let mut target_matched = false;
     let mut peer_chsel = false;
     let mut connect_done = None;
@@ -442,7 +448,13 @@ fn receive_scan(
             inc(14);
             let arm_at = clock.now_us();
             let ind = if peer_chsel { CONN_IND_CSEL_OFFSET } else { 0 };
-            match radio.initiate_tx(clock, &conn_buf.0 .0[ind..ind + init.ind_len]) {
+            // V208 cannot use CH583-style auto-TIFS initiate (MODE 0xD9 dies at
+            // RX_DONE). Schedule CONNECT_IND at ADV end + T_IFS via tx_basic.
+            match radio.initiate_tx(
+                clock,
+                &conn_buf.0 .0[ind..ind + init.ind_len],
+                end.wrapping_add(150),
+            ) {
                 Ok(done) => {
                     inc(15);
                     connect_done = Some(done);
@@ -450,14 +462,21 @@ fn receive_scan(
                 }
                 Err(_) => {
                     inc(17);
-                    // Snapshot LLE/BB state after an arm timeout for the next
-                    // bring-up round (MODE/IRQSTAT/WINDOW/CMD).
                     unsafe {
                         let debug = core::ptr::addr_of_mut!(IND_DEBUG).cast::<u32>();
                         debug.add(0).write_volatile(reg(LLE_BASE, lle::MODE));
                         debug.add(1).write_volatile(reg(LLE_BASE, lle::IRQSTAT));
                         debug.add(2).write_volatile(reg(LLE_BASE, lle::WINDOW));
                         debug.add(3).write_volatile(reg(LLE_BASE, lle::CMD));
+                        debug.add(4).write_volatile(reg(BB_BASE, bb::RFCTRL));
+                        debug.add(5).write_volatile(reg(BB_BASE, bb::AUTOCFG));
+                        debug.add(6).write_volatile(reg(LLE_BASE, lle::TXBUFPTR));
+                        debug.add(7).write_volatile(reg(LLE_BASE, lle::CRC_AA_CFG));
+                        debug.add(11).write_volatile(frame_dbg_word(
+                            &conn_buf.0 .0[ind..ind + init.ind_len],
+                        ));
+                        debug.add(12).write_volatile(arm_at.wrapping_sub(end));
+                        debug.add(13).write_volatile(clock.now_us().wrapping_sub(end));
                     }
                 }
             }
@@ -1387,7 +1406,11 @@ fn main() -> ! {
         next_channel_index = next_channel_index.wrapping_add(1);
         radio.set_channel(channel).unwrap();
         radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-        radio.set_initiator_rx(initiator.is_some());
+        // V208: initiator MODE `0xD9` collapses to `0x51` at RX_DONE and leaves
+        // the engine unable to complete a following TX (no TX_DONE / no
+        // CONNECT_IND on air). Match CH585: scan in plain RX, send CONNECT_IND
+        // with scheduled `tx_basic`.
+        radio.set_initiator_rx(false);
         let now = clock.now_us();
         let until = now.wrapping_add(SCAN_WINDOW_US);
         let expires = earlier(finish, until.wrapping_add(SCAN_RX_COMPLETE_US));

@@ -19,22 +19,21 @@ SCA 0, `WinSize=8`, `WinOffset=0`. They are exported as ELF symbols (`AA`,
 touches the probe. This example does not use a CSRNG and must not be treated as
 an interoperable production configuration.
 
-## CONNECT_IND is hardware-timed
+## CONNECT_IND is scheduled (V208)
 
-The initiator follows the vendor controller path, not a software deadline.
-When the scan window receives the target advertisement, the prepared 36-byte
-CONNECT_IND is armed inside the link-layer engine while it is still in its RX
-window (`Ch32v208Radio::initiate_tx` mirrors `LL_InitiateSetRF` +
-`ll_initiate_tx`): store the TX buffer, set the BB `START_TX` bit, clear
-`AUTOCFG[1:0]`, and wait for the IRQ nibble. The LLE performs the RX→TX
-transition and starts the packet at hardware T_IFS. There is no `MODE=TX` write
-and no software deadline, so the `CONNECT_OFFSET` metadata is `0`.
-Pending scan windows use initiator RX mode `0xD9` via `set_initiator_rx`.
-The arm code and PHY TX-mode helper run from `.highcode` / `.highcode_low`.
+CH583/CH585 initiate with hardware auto-TIFS (`MODE=0xD9` + `TX_TRIG` while
+still in the ADV RX window). On CH32V208 that path does **not** raise
+`TX_DONE`: at ADV `RX_DONE`, `MODE` collapses `0xD9`→`0x51`, and a following
+`TX_TRIG` puts nothing on air (sniffer: ADV only; firmware: arm ~1 µs then
+timeout ~716 µs with `IRQSTAT=0x5`).
 
-**This is not a measurement of air IFS.** The counters show the LLE accepted
-and completed the packets; they do not prove 150 µs spacing or conformance.
-Independent over-the-air instrumentation is still required.
+This example therefore scans in plain RX (`set_initiator_rx(false)`) and
+sends the prepared CONNECT_IND with scheduled `tx_basic` at
+`rx_done_us + 150` via `Ch32v208Radio::initiate_tx`. `CONNECT_OFFSET` metadata
+stays `0`. The arm path runs from `.highcode` / `.highcode_low`.
+
+**This is not a measurement of air IFS.** Firmware counters and Mac GATT show
+the peer accepted some CONNECT_INDs; they do not prove 150 µs spacing.
 
 ## GATT test
 
@@ -106,11 +105,18 @@ python3 -I tools/test_run.py
 
 ## Validation status
 
-**Code / host-tested (2026-12-16).** Backend initiator support
-(`RX_INITIATE=0xD9`, `set_initiator_rx`, `initiate_tx`) and this example build
-release / short-run / bogus-peer. Offline `tools/test_run.py` passes. No board
-run has been recorded yet on probe `1a86:8010:7E238F0602BE`, so the central
-row remains `code` / host-tested until a Mac or Android positive phase lands.
+**Board-observed initiate path (2026-12-16), short-run positive not clean.**
+Probe `1a86:8010:7E238F0602BE`, Mac source `wch208-c1`, short-run 25 s / 3
+cycles (`mac-positive-20261216-181312`):
+
+- Auto-TIFS `MODE=0xD9` path: `connect_sent=0`, sniffer CONNECT_IND=0.
+- Scheduled `tx_basic` initiate: `connect_sent=3`, Mac GATT traffic
+  (`reads=4`, `writes=2`), `first_rx=2` / `conn_complete=2` / `disconn=2`.
+  One create-conn timeout left the runner short of 3 full GATT cycles.
+
+Offline `tools/test_run.py` passes. Release / short-run / bogus-peer build.
+Do not treat this as a clean CH585-grade positive gate until 3/3 cycles pass
+without create-conn timeouts.
 
 Not delivered here: encryption/pairing/SMP, CSA#2 beyond the shared stack,
 DLE, 2M/Coded, extended or periodic advertising, multiple simultaneous links,

@@ -614,9 +614,13 @@ impl Ch32v208Radio {
         }
     }
 
-    /// Vendor `LL_InitiateSetRF` + `ll_initiate_tx`: arm the prepared
-    /// CONNECT_IND inside the initiator RX window and let the LLE start the
-    /// packet at hardware T_IFS. No `MODE=TX` write and no `CMD=2`.
+    /// Send CONNECT_IND with scheduled `tx_basic` at absolute `air_at_us`.
+    ///
+    /// CH583/CH585 use hardware auto-TIFS (`MODE=0xD9`/`RX` + `TX_TRIG`). On
+    /// V208 that path never raises `TX_DONE`: initiator `MODE` collapses
+    /// `0xD9`→`0x51` at RX_DONE and a following TX_TRIG puts nothing on air.
+    /// Callers pass `rx_done_us + 150` (T_IFS) and must not keep initiator RX
+    /// armed for the scan window (`set_initiator_rx(false)`).
     #[cfg_attr(
         all(
             target_arch = "riscv32",
@@ -625,64 +629,36 @@ impl Ch32v208Radio {
         link_section = ".highcode"
     )]
     #[inline(never)]
-    pub fn initiate_tx<T: InstantUs>(&mut self, clock: &T, frame: &[u8]) -> Result<u32> {
+    pub fn initiate_tx<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        air_at_us: u32,
+    ) -> Result<u32> {
         if !tx_frame_valid(frame) || self.channel > 39 {
             return Err(Error::InvalidState);
         }
-        let tx_ptr = if frame.as_ptr() as usize & 0x3 == 0 {
-            frame.as_ptr()
-        } else {
-            self.tx_bounce.0[..frame.len()].copy_from_slice(frame);
-            self.tx_bounce.0.as_ptr()
-        };
-
-        // `ll_initiate_generated_req_pdu` repacks TX power into AUTOCFG.
-        unsafe {
-            let cfg = regs::read(BB_BASE, bb::AUTOCFG);
-            let power = (cfg >> autocfg::CFG_SHIFT) & 0x3f;
-            regs::write(
-                BB_BASE,
-                bb::AUTOCFG,
-                (cfg & autocfg::CFG_MASK) | (power << autocfg::CFG_SHIFT),
-            );
+        // Full shut: engine_stop alone left CMD/FE state that made later
+        // scheduled TX complete locally without a peer response.
+        if !self.stop(clock) {
+            return Err(Error::Busy);
         }
-
-        // `BLE_SetPHYTxMode(mode, 34)` replaces the RX timer with the TX
-        // completion window and clears the window-armed bit.
-        self.set_phy_tx_mode_timed(clock, self.phy_tx, frame[1]);
-        let hw_window = unsafe { regs::read(LLE_BASE, lle::WINDOW) };
-
+        // SAFETY: `tx_basic` owns the DMA lifetime of `frame` / bounce.
         unsafe {
-            // Vendor LLE IRQ on RX_DONE does `AUTOCFG = (AUTOCFG & ~3) | 1`
-            // before `ll_initiate_tx`. Polling paths must mirror that arm bit
-            // or TX_TRIG alone leaves the initiator window idle.
-            let pending = regs::read(LLE_BASE, lle::IRQSTAT);
-            regs::write(LLE_BASE, lle::IRQSTAT, pending & lle_irq::TX_DONE);
-            let cfg = regs::read(BB_BASE, bb::AUTOCFG);
-            regs::write(BB_BASE, bb::AUTOCFG, (cfg & !autocfg::ARM_MASK) | 0x1);
-            regs::write(LLE_BASE, lle::TXBUFPTR, tx_ptr as u32);
-            regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
-            regs::rmw(RFEND_BASE, rfend::FREQMODE, rfend::FREQMODE_EN, 0);
-            regs::rmw(BB_BASE, bb::RFCTRL, 0, rfctrl::TX_TRIG);
-            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
+            self.tx_basic(clock, frame, 0, Some(air_at_us))?;
         }
+        Ok(clock.now_us())
+    }
 
-        let started = clock.now_us();
-        let deadline = started.wrapping_add(hw_window / 2).wrapping_add(200);
-        loop {
-            // Basic TX on V208 completes with IRQ bit1; do not treat WINDOW
-            // expiry alone as success (that falsely advanced the link state).
-            let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
-            if st & lle_irq::TX_DONE != 0 {
-                unsafe {
-                    regs::write(LLE_BASE, lle::IRQSTAT, lle_irq::TX_DONE);
-                }
-                return Ok(clock.now_us());
-            }
-            if clock.now_us().wrapping_sub(deadline) as i32 >= 0 {
-                return Err(Error::Timeout);
+    /// Last initiate arm snapshot (legacy IND_DEBUG helper; scheduled path).
+    pub fn last_initiate_arm_words(&self) -> [u32; 4] {
+        let mut out = [0u32; 4];
+        if MAX_PDU >= 256 {
+            for (i, chunk) in self.tx_bounce.0[240..256].chunks_exact(4).enumerate() {
+                out[i] = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
             }
         }
+        out
     }
 
     /// Open `set_phy_rx_mode` — demod CFG group + RFCTRL PHY bits.
@@ -1108,32 +1084,47 @@ impl Radio for Ch32v208Radio {
             regs::write(LLE_BASE, lle::IRQSTAT, lle_irq::CLEAR_ARM);
         }
 
-        self.program_channel(self.channel, self.phy_rx);
         self.set_phy_rx_mode(self.phy_rx);
         self.apply_aa_crc_regs();
 
         let rx_ptr = rxbuf.as_mut_ptr();
         self.rx_active = rx_ptr;
-        unsafe {
-            regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
-            regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
-            regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
-            let mode = if self.initiator_rx {
-                lle_mode::RX_INITIATE
-            } else {
-                lle_mode::RX
-            };
-            regs::write(LLE_BASE, lle::MODE, mode);
-            regs::write(LLE_BASE, lle::WINDOW, window_half_us);
-            regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
+        // `LL_InitiateSetRF` (CH583) order: SetPHYRxMode → CMD=1 → DIR_RX →
+        // FECTRL on → MODE=0xD9 → FREQMODE bit1 clear → channel in RFCTRL.
+        // `LL_ScanSetRF` (CH585) then programs WINDOW *after* CMD=1. Basic RX
+        // keeps the older MODE→WINDOW→CMD order that already works on air.
+        if self.initiator_rx {
+            unsafe {
+                regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
+                regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+                regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
+                regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
+                regs::write(LLE_BASE, lle::MODE, lle_mode::RX_INITIATE);
+                // `LL_InitiateSetRF`: RFEND+0x2c &= ~0x3 (bits 0 and 1).
+                regs::rmw(RFEND_BASE, rfend::FREQMODE, 0x3, 0);
+            }
+            self.program_channel(self.channel, self.phy_rx);
+            unsafe {
+                regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
+                if window_half_us != 0 {
+                    regs::write(LLE_BASE, lle::WINDOW, window_half_us);
+                }
+            }
+        } else {
+            self.program_channel(self.channel, self.phy_rx);
+            unsafe {
+                regs::write(LLE_BASE, lle::RXBUFPTR, rx_ptr as u32);
+                regs::rmw(BB_BASE, bb::RFCTRL, rfctrl::DIR_MASK, rfctrl::DIR_RX);
+                regs::rmw(RFEND_BASE, rfend::FECTRL, 0, rfend::FECTRL_RF_ON);
+                regs::write(LLE_BASE, lle::MODE, lle_mode::RX);
+                regs::write(LLE_BASE, lle::WINDOW, window_half_us);
+                regs::write(BB_BASE, bb::IRQSTAT, bb_irq::POST_INIT_CLR);
+                regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
+            }
         }
 
         self.isr.rx_armed = true;
         self.isr.rx_captured = false;
-
-        unsafe {
-            regs::write(LLE_BASE, lle::CMD, lle_cmd::START_RX);
-        }
 
         self.guard_exit(saved);
         Ok(())

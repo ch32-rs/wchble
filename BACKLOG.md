@@ -1698,22 +1698,19 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   board rounds (see Phase 2–4 sections above).
 - [x] Encrypted HID keyboard example (`examples/ch32v208-hid-keyboard`)
   board-verified; keeps `.highcode` under `small-ram`.
-- [x] Central initiator backend + example (`RX_INITIATE=0xD9`,
-  `set_initiator_rx`, `initiate_tx`, `examples/ch32v208-central`) builds and
-  passes offline `tools/test_run.py`. Status is `code`/`host-tested` until a
-  Mac/Android positive phase is recorded.
-- [ ] **Central board round — blocked on initiate TX_DONE (2026-12-16).**
-  Short-run Mac positive on probe `1a86:8010:7E238F0602BE` with source
-  `wch208-c1`: scan/CRC/target match work (`target_matches=3`), but
-  `Ch32v208Radio::initiate_tx` does not raise LLE `TX_DONE` after
-  `TX_TRIG` in MODE `0xD9` (arm +1 µs, timeout ~717 µs).
-  Treating WINDOW expiry as success falsely yields `connect_sent` and
-  18 empty-PDU events with `first_rx=0`; Mac keeps advertising
-  (`no_traffic`). Evidence:
-  `local-docs/results/ch32v208-parity-20261216/central/mac-positive-*`.
-  Next: finish RE of CH583 `ll_initiate_tx` / IRQ AUTOCFG arm against the
-  live V208 register snapshot; do not raise the Central row until a peer
-  accepts CONNECT_IND.
+- [x] Central initiator backend + example (`initiate_tx`,
+  `examples/ch32v208-central`) builds and passes offline `tools/test_run.py`.
+- [ ] **Central board round — initiate works via scheduled TX; positive gate open
+  (2026-12-16).** Root cause of the CH583-style path: on V208, ADV `RX_DONE`
+  collapses initiator `MODE` `0xD9`→`0x51`; `TX_TRIG` then never raises
+  `TX_DONE` and the sniffer sees no CONNECT_IND (arm ~1 µs, timeout ~716 µs,
+  `IRQSTAT=0x5`). Fix in tree: scan in plain RX and schedule CONNECT_IND with
+  `tx_basic` at `rx_done+150` (`Ch32v208Radio::initiate_tx(air_at_us)`).
+  Mac short-run on probe `1a86:8010:7E238F0602BE` / source `wch208-c1`
+  (`mac-positive-20261216-181312`): `connect_sent=3`, Mac GATT `reads=4`/
+  `writes=2`, `first_rx=2`/`complete=2`/`disconn=2`, one create-conn timeout.
+  Next: stabilize 3/3 GATT cycles (timeout/T_IFS margin), then Android formal
+  positive; keep the Central parity row below CH585 until that lands.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
   CH585 `hogp` remains the reference.
 - [ ] **Multi-link 1P+3C on 64 KiB SRAM.** Shared `multi-link` table builds for
