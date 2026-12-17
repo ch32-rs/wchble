@@ -3923,6 +3923,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn ext_adv_data_operations_overflow_and_did_rotation() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -4362,9 +4363,10 @@ mod tests {
                 Err(BridgeError::InvalidPacket)
             );
         }
-        // A claimed 252-octet payload cannot fit one HCI packet at all.
-        let mut oversized = acl(1, 0, &[1; 251]);
-        oversized.bytes[2..4].copy_from_slice(&252u16.to_le_bytes());
+        // A claimed payload one octet past the transport ceiling cannot fit.
+        const MAX_PAYLOAD: usize = transport::HCI_PACKET_CAPACITY - 4;
+        let mut oversized = acl(1, 0, &[1; MAX_PAYLOAD]);
+        oversized.bytes[2..4].copy_from_slice(&((MAX_PAYLOAD as u16) + 1).to_le_bytes());
         assert_eq!(
             runner.bridge.enqueue_tx(&oversized),
             Err(BridgeError::InvalidPacket)
@@ -4375,7 +4377,10 @@ mod tests {
             runner.bridge.enqueue_tx(&truncated),
             Err(BridgeError::InvalidPacket)
         );
-        assert!(runner.bridge.enqueue_tx(&acl(1, 0, &[1; 251])).is_ok());
+        assert!(runner
+            .bridge
+            .enqueue_tx(&acl(1, 0, &[1; MAX_PAYLOAD]))
+            .is_ok());
     }
 
     #[test]
@@ -7866,6 +7871,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn ext_scan_report_truncates_oversized_data() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -8227,6 +8233,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "small-ram"))]
     fn periodic_adv_data_operations_and_capacity() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
