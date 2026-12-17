@@ -20,6 +20,7 @@ wchble = { path = "../..", features = ["ch573", "controller", "small-ram"] }
 # CH32V208 and CH585 Host examples.
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
     "peripheral",
+    "gatt",
     "default-packet-pool-size-2",
     "default-packet-pool-mtu-27",
 ] }
@@ -27,6 +28,7 @@ embassy-executor = { version = "0.10.0", features = [
     "platform-spin",
     "executor-thread",
 ] }
+embassy-sync = { version = "0.8", default-features = false }
 embassy-time = "0.5.1"
 embassy-futures = "0.1.2"
 bt-hci = { version = "0.11", default-features = false }

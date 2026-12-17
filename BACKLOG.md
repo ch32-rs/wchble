@@ -209,10 +209,11 @@ family and run a real Trouble Host. The optional local execution entry is
 `local-docs/ch573-p5-current-stage.md` (not tracked); its first milestone is
 bounded and does not include security or multi-role work.
 
-- [ ] Build a minimal CH573 Host example (`examples/ch573-trouble-gatt`),
-  reusing the CH573 P4 radio/clock/IRQ pump and the non-secure single-connection
-  Host subset of `examples/ch585-trouble-gatt`. Single connection, one custom
-  GATT service.
+- [x] Build a minimal CH573 Host example (landed as `examples/ch573-trouble-adv`,
+  not a separate `ch573-trouble-gatt` crate), reusing the CH573 P4
+  radio/clock/IRQ pump and the non-secure single-connection Host subset of
+  `examples/ch585-trouble-gatt`. Single connection, one custom GATT service
+  (`0xFFF0` / `0xFFF1`).
 - [ ] Verify Host-driven advertising and connection on air, then Android
   service discovery, read, write and notification, with an independent capture
   and board-side evidence.
@@ -222,9 +223,25 @@ bounded and does not include security or multi-role work.
     a macOS peer connected at 10:40:11 HKT and held ~13 s; the board accepted
     the connection and served 480 events before supervision close 0x08.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
-    GATT discovery/read/write/notify and Android observation remain open.
+  - 2026-12-17 (branch `ch573-p5-rebase`): macOS CoreBluetooth completed
+    service discovery, read, write and notify on image `34f658a5…` (custom
+    `0xFFF0`/`0xFFF1`; `small-ram` HCI packet ceiling 128). Board
+    `GATTSTATS` read=1 write=1 notify=1 last `0x44332211`, close 0x13.
+    Android observation and an independent capture remain open. Evidence:
+    `local-docs/results/ch573-p5-clue1-20261217/` (local).
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
+  - 2026-12-17 (branch `ch573-p5-rebase`): Host HCI-init panic on current
+    `main` was a CH573 stack overflow inside `trouble` `Runner::run`
+    (`select3` of rx/control/tx). LTO mis-attributed it to
+    `connection_manager::set_link_credits`. Fix: `runner.split()` into three
+    embassy tasks. Enabling Trouble `gatt` then overflowed the ~4 KiB system
+    stack during HCI init (no-LTO panic in `hci/transport.rs` `payload`);
+    `small-ram` now uses `HCI_PACKET_CAPACITY=128` and a one-slot
+    controller→host ring so ~6 KiB stack remains. Mac A/B: `CONNECT_IND_POLL_LAG`
+    30 and 0 both held ~8 s — lag defaults to 0. Evidence:
+    `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection,
+    deadline expiry and Android visibility remain open.
 - [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
   session without reporting a disconnect to the Host.
 - [ ] Resolve why the Android probe app does not receive the CH573

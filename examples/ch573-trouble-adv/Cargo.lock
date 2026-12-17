@@ -92,6 +92,7 @@ dependencies = [
  "ch5xx-hal",
  "embassy-executor",
  "embassy-futures",
+ "embassy-sync",
  "embassy-time",
  "panic-halt",
  "qingke-rt",
