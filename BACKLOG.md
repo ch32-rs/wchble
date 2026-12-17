@@ -214,7 +214,7 @@ bounded and does not include security or multi-role work.
   radio/clock/IRQ pump and the non-secure single-connection Host subset of
   `examples/ch585-trouble-gatt`. Single connection, one custom GATT service
   (`0xFFF0` / `0xFFF1`).
-- [ ] Verify Host-driven advertising and connection on air, then Android
+- [x] Verify Host-driven advertising and connection on air, then Android
   service discovery, read, write and notification, with an independent capture
   and board-side evidence.
   - 2026-12-05: Host-driven advertising and a maintained connection are
@@ -227,8 +227,14 @@ bounded and does not include security or multi-role work.
     service discovery, read, write and notify on image `34f658a5…` (custom
     `0xFFF0`/`0xFFF1`; `small-ram` HCI packet ceiling 128). Board
     `GATTSTATS` read=1 write=1 notify=1 last `0x44332211`, close 0x13.
-    Android GATT acceptance and a follow-through capture remain open. Evidence:
-    `local-docs/results/ch573-p5-clue1-20261217/` (local).
+    Evidence: `local-docs/results/ch573-p5-clue1-20261217/` (local).
+  - **2026-12-18 (branch `ch573-p5-rebase`):** Android CPH2411 completed the
+    same `0xFFF0`/`0xFFF1` discover/read/write/notify path on image
+    `d4c838c2…` after placing `link::transmit` + `Ch573Radio::tx_window` in
+    `.highcode` under `small-ram` (full RF hot-set overflowed the 18 KiB
+    stack). Board `GATTSTATS` 1/1/1 last `0x44332211`, close 0x13; phone
+    `summary` reads=1 writes=1 notifications=1. Evidence:
+    `local-docs/results/ch573-p5-android-gatt-20261218/` (local).
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
   - 2026-12-17 (branch `ch573-p5-rebase`): Host HCI-init panic on current
@@ -251,8 +257,8 @@ bounded and does not include security or multi-role work.
     SCAN_RSP software IFS offset needed P4-style calibration (110 µs) so
     active scanners (Android reassembler) get a T_IFS response. Image
     `095798d7…`: two CPH2411 `scan_match` runs (87 ms and 15.8 s). The app
-    8-result log cap does not block `scan_match`. Android GATT
-    discovery/read/write/notify remains open. Evidence:
+    8-result log cap does not block `scan_match`. Android GATT acceptance
+    closed the same day on `d4c838c2…` (see gate above). Evidence:
     `local-docs/results/ch573-p5-android-vis-20261218/` (local).
 - [ ] Adapt small-ram regression coverage for single-link backpressure,
   lifecycle and reset handling, ACL credit recovery, and generation reuse.
