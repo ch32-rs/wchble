@@ -37,13 +37,25 @@ const RAND_ADDR: [u8; 6] = [0x75, 0x00, 0x00, 0xEE, 0xFF, 0xC2];
 /// Optional pull-back from the RX_DONE poll stamp (V208-style). Mac A/B on
 /// 2026-12-17 held ~8 s with 0 and with 30; keep 0 until a peer needs it.
 const CONNECT_IND_POLL_LAG_US: u32 = 0;
-/// SCAN_RSP software deadline from the (possibly corrected) end stamp.
-const SCAN_RSP_IFS_OFFSET_US: u32 = 150;
+/// SCAN_RSP uses a separate poll-lag: Android's LE scan reassembler often
+/// waits for a T_IFS SCAN_RSP on ADV_IND, and the poll stamp is later than
+/// the air end. P4 calibrated software offsets ~100–111 µs to land 148–151 µs
+/// on air; 150 from an uncorrected poll stamp was too late for discovery.
+const SCAN_RSP_POLL_LAG_US: u32 = 0;
+/// SCAN_RSP software deadline from the corrected end stamp. Offset 100 gave
+/// ~141–144 µs on air (Android-blind per P4); 110 aims for the 148–151 µs band.
+const SCAN_RSP_IFS_OFFSET_US: u32 = 110;
 
 /// Readable so a halted dump shows which lag this image used.
 #[no_mangle]
 #[used]
 pub static CONNECT_IND_POLL_LAG: u32 = CONNECT_IND_POLL_LAG_US;
+#[no_mangle]
+#[used]
+pub static SCAN_RSP_POLL_LAG: u32 = SCAN_RSP_POLL_LAG_US;
+#[no_mangle]
+#[used]
+pub static SCAN_RSP_IFS_OFFSET: u32 = SCAN_RSP_IFS_OFFSET_US;
 
 /// Custom GATT service (16-bit) and value characteristic for the P5 milestone.
 const P5_SERVICE_UUID: u16 = 0xfff0;
@@ -74,7 +86,7 @@ static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 // TX storage is static: a stop that cannot confirm idle must not free a frame
 // the LLE may still be reading (see `Radio::tx_basic`).
 static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
-static RSP_BUF: StaticCell<[u8; 16]> = StaticCell::new();
+static RSP_BUF: StaticCell<[u8; 39]> = StaticCell::new();
 static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Ch573Radio> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
@@ -293,7 +305,7 @@ async fn controller_task(
     clock: &'static EmbassyClock,
     rx: &'static mut DmaBuf<RX_DMA_MIN>,
     adv_buf: &'static mut DmaBuf<64>,
-    rsp_buf: &'static mut [u8; 16],
+    rsp_buf: &'static mut [u8; 39],
     tx_buf: &'static mut DmaBuf<MAX_PDU>,
 ) -> ! {
     let mut next_tx = Instant::now();
@@ -510,7 +522,7 @@ async fn controller_task(
                         // computed deadline after further poll work.
                         if soft.ll.adv.validate_scan_req(pdu, crc_ok) {
                             if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf[..]) {
-                                let air_end = end.wrapping_sub(CONNECT_IND_POLL_LAG_US);
+                                let air_end = end.wrapping_sub(SCAN_RSP_POLL_LAG_US);
                                 let sent = unsafe {
                                     radio.tx_basic(
                                         clock,
@@ -525,7 +537,11 @@ async fn controller_task(
                                 } else {
                                     SCAN_RSP_ERR.fetch_add(1, Ordering::Relaxed);
                                 }
+                            } else {
+                                stat_add(47); // build_scan_rsp None
                             }
+                        } else {
+                            stat_add(46); // SCAN_REQ failed validate
                         }
                     } else {
                         // Any other advertising-channel PDU.
@@ -632,10 +648,17 @@ async fn advertise_task(
         0x02, 0x01, 0x06, // Flags: LE General Discoverable + BR/EDR Not Supported
         0x09, 0x09, b'c', b'h', b'5', b'7', b'3', b'-', b'p', b'5',
     ];
+    // Non-empty SCAN_RSP so active scanners (incl. Android reassembly) get a
+    // complete name after SCAN_REQ; timing still has to hit ~150 µs T_IFS.
+    let scan_data = [
+        0x09, 0x09, b'c', b'h', b'5', b'7', b'3', b'-', b'p', b'5',
+    ];
 
     let mut params = AdvertisementParameters::default();
-    params.interval_min = Duration::from_millis(100);
-    params.interval_max = Duration::from_millis(100);
+    // 50 ms: denser than 100 ms for Android LOW_LATENCY scan windows; still
+    // within Core legacy advertising interval limits.
+    params.interval_min = Duration::from_millis(50);
+    params.interval_max = Duration::from_millis(50);
     params.own_addr_kind = Some(AddrKind::RANDOM);
 
     loop {
@@ -644,7 +667,7 @@ async fn advertise_task(
                 &params,
                 Advertisement::ConnectableScannableUndirected {
                     adv_data: &adv_data,
-                    scan_data: &[],
+                    scan_data: &scan_data,
                 },
             )
             .await
@@ -805,7 +828,7 @@ async fn main(spawner: Spawner) -> ! {
     stat(0, 8);
 
     let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
-    let rsp_buf = RSP_BUF.init([0u8; 16]);
+    let rsp_buf = RSP_BUF.init([0u8; 39]);
     let tx_buf = TX_BUF.init(DmaBuf::zeroed());
     match controller_task(soft, radio, &CLOCK, rx, adv_buf, rsp_buf, tx_buf) {
         Ok(token) => spawner.spawn(token),

@@ -11,6 +11,9 @@ events. The Trouble `Runner` is `split()` into separate control/rx/tx tasks:
 a single `Runner::run` (`select3`) overflowed the CH573 executor stack during
 HCI init. Timing uses a direct SysTick clock. `CONNECT_IND_POLL_LAG` defaults
 to 0 µs; a Mac A/B on 2026-12-17 held ~8 s with both 0 and 30.
+`SCAN_RSP_IFS_OFFSET` is separate (110 µs): Android's LE scan reassembler
+often waits for a T_IFS SCAN_RSP on `ADV_IND`, and a 16-byte response
+buffer silently dropped any non-empty scan data.
 
 `small-ram` HCI packets are capped at 128 bytes (and the controller→host ring
 at one slot) so the 18 KiB SRAM still leaves enough system stack for Trouble's
@@ -38,11 +41,14 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
 ## What to expect
 
 - The device advertises as `C2:FF:EE:00:00:75` (static random, complete local
-  name `ch573-p5`) on channels 37/38/39.
+  name `ch573-p5` in both ADV and SCAN_RSP) at 50 ms on channels 37/38/39.
 - macOS CoreBluetooth can connect, discover `0xFFF0` / `0xFFF1`, read, write,
   subscribe, and receive a notification of the written value. A 2026-12-17
   image (`34f658a5…`) completed that path; board `GATTSTATS` showed read=1,
   write=1, notify=1, last value `0x44332211`, close reason 0x13.
+- Android `dev.wchble.probe` on CPH2411 (Android 15) matched the advertisement
+  after the SCAN_RSP buffer/T_IFS fix (2026-12-18 image `095798d7…`, two
+  `scan_match` runs). Android GATT read/write/notify is still open.
 - Re-advertise after disconnect is coded but not yet a formal acceptance gate.
 
 ## Board-side diagnostics
@@ -58,8 +64,8 @@ the board stops advertising. Useful `P5STATS` slots: 16 (host state), 31
 ## Limits
 
 - No SMP/bonding, no 2M, no DLE, no multiple connections.
-- Android visibility of this advertisement is still under investigation; see
-  the backlog entry.
+- Android advertisement visibility is resolved for the probe app path above;
+  full Android GATT acceptance remains open (see backlog).
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server; the GATT path uses
   `GattConnection::next()` instead. Reconnection and deadline expiry have not

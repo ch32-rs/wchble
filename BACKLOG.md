@@ -227,7 +227,7 @@ bounded and does not include security or multi-role work.
     service discovery, read, write and notify on image `34f658a5…` (custom
     `0xFFF0`/`0xFFF1`; `small-ram` HCI packet ceiling 128). Board
     `GATTSTATS` read=1 write=1 notify=1 last `0x44332211`, close 0x13.
-    Android observation and an independent capture remain open. Evidence:
+    Android GATT acceptance and a follow-through capture remain open. Evidence:
     `local-docs/results/ch573-p5-clue1-20261217/` (local).
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
@@ -240,15 +240,20 @@ bounded and does not include security or multi-role work.
     `small-ram` now uses `HCI_PACKET_CAPACITY=128` and a one-slot
     controller→host ring so ~6 KiB stack remains. Mac A/B: `CONNECT_IND_POLL_LAG`
     30 and 0 both held ~8 s — lag defaults to 0. Evidence:
-    `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection,
-    deadline expiry and Android visibility remain open.
+    `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection and
+    deadline expiry remain open.
 - [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
   session without reporting a disconnect to the Host.
-- [ ] Resolve why the Android probe app does not receive the CH573
-    advertisement although the ADV is on air (other scanners send SCAN_REQ) and
-    the app's control device matches in 109 ms. Blocks the Android GATT
-    acceptance step; application-side 8-result log cap and no HCI snoop are
-    known unknowns. Evidence in the same 2026-12-05 record.
+- [x] Resolve why the Android probe app does not receive the CH573
+    advertisement although the ADV is on air (other scanners send SCAN_REQ).
+    **2026-12-18 (branch `ch573-p5-rebase`):** root cause was firmware
+    SCAN_RSP — a 16-byte `rsp_buf` dropped non-empty scan data, and the
+    SCAN_RSP software IFS offset needed P4-style calibration (110 µs) so
+    active scanners (Android reassembler) get a T_IFS response. Image
+    `095798d7…`: two CPH2411 `scan_match` runs (87 ms and 15.8 s). The app
+    8-result log cap does not block `scan_match`. Android GATT
+    discovery/read/write/notify remains open. Evidence:
+    `local-docs/results/ch573-p5-android-vis-20261218/` (local).
 - [ ] Adapt small-ram regression coverage for single-link backpressure,
   lifecycle and reset handling, ACL credit recovery, and generation reuse.
   Some default-profile tests for these behaviors are gated in small-ram;
