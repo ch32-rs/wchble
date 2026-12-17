@@ -1,15 +1,20 @@
 # ch573-trouble-adv
 
 Experimental CH573 P5 bring-up: a `SoftRunner` controller plus Trouble Host
-drives legacy advertising and attempts to accept a connection. Connection
-establishment is unreliable, and the current version has not demonstrated a
-successful connection on hardware. There is no GATT service yet.
+drives legacy advertising, accepts one unencrypted connection, and serves a
+minimal GATT service (`0xFFF0` / `0xFFF1` read, write, notify).
 
 The Host owns advertising through HCI. The radio task executes the
 controller's TX requests, listens for `CONNECT_IND` after each `ADV_IND` (and
 answers `SCAN_REQ` with the configured scan response), then serves connection
-events. Timing runs on a direct SysTick clock; an earlier experiment observed
-late first-window arming with `embassy_time::Instant` as `InstantUs`.
+events. The Trouble `Runner` is `split()` into separate control/rx/tx tasks:
+a single `Runner::run` (`select3`) overflowed the CH573 executor stack during
+HCI init. Timing uses a direct SysTick clock. `CONNECT_IND_POLL_LAG` defaults
+to 0 µs; a Mac A/B on 2026-12-17 held ~8 s with both 0 and 30.
+
+`small-ram` HCI packets are capped at 128 bytes (and the controller→host ring
+at one slot) so the 18 KiB SRAM still leaves enough system stack for Trouble's
+`gatt` feature during Host init.
 
 ## Build and flash
 
@@ -33,26 +38,29 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
 ## What to expect
 
 - The device advertises as `C2:FF:EE:00:00:75` (static random, complete local
-  name `ch573-p5`) on channels 37/38/39. The code attempts to re-advertise
-  after a disconnect; this behavior is not yet verified on hardware.
-- An earlier image connected to macOS for about 13 s. The current image did
-  not connect in 12 macOS attempts; the cause is unknown.
+  name `ch573-p5`) on channels 37/38/39.
+- macOS CoreBluetooth can connect, discover `0xFFF0` / `0xFFF1`, read, write,
+  subscribe, and receive a notification of the written value. A 2026-12-17
+  image (`34f658a5…`) completed that path; board `GATTSTATS` showed read=1,
+  write=1, notify=1, last value `0x44332211`, close reason 0x13.
+- Re-advertise after disconnect is coded but not yet a formal acceptance gate.
 
 ## Board-side diagnostics
 
-`P5STATS` at `0x20003a00` is readable with `probe-rs read`, but a read halts
-the core: always run `probe-rs reset` afterwards or the board stops
-advertising. Slots 16 (host state), 31 (close reason), 32/33 (CONNECT_IND
-count/parse), 48 (events served), 52–56 (interval/win offset/AA/CRC init/hop)
-and 60/61 (event-0 arm and post-arm offset from the anchor, signed µs) are the
-ones used for acceptance. See
-`local-docs/results/ch573-p5-adv-20261205/connection-20261205.md` in a local
-checkout for the recorded run.
+`P5STATS` and `GATTSTATS` are readable with `probe-rs read` (addresses from
+`nm`), but a read halts the core: always run `probe-rs reset` afterwards or
+the board stops advertising. Useful `P5STATS` slots: 16 (host state), 31
+(close reason), 32/33 (CONNECT_IND count/parse), 48 (events served), 52–56
+(interval/win offset/AA/CRC init/hop), 60/61 (event-0 arm offsets, signed µs).
+`GATTSTATS`: 0 reads, 1 writes, 2 notifies, 3 other ATT, 4 last written u32,
+5 GATT disconnects.
 
 ## Limits
 
-- No GATT service, no SMP/bonding, no 2M, no DLE, no multiple connections.
+- No SMP/bonding, no 2M, no DLE, no multiple connections.
 - Android visibility of this advertisement is still under investigation; see
-  the backlog entry. macOS and the nRF sniffer see the advertising stream.
-- Some earlier runs panicked after a board-side disconnect; the cause is
-  unknown. Reconnection and deadline expiry have not been verified on hardware.
+  the backlog entry.
+- Some earlier runs panicked after a board-side disconnect when consuming
+  `Connection::next()` without an attribute server; the GATT path uses
+  `GattConnection::next()` instead. Reconnection and deadline expiry have not
+  been verified on hardware.

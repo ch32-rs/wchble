@@ -15,9 +15,14 @@ use critical_section::Mutex as CsMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 
-/// Bytes reserved for one HCI packet on this soft transport: the four-octet
-/// ACL header plus the 251-octet DLE maximum. This is also the largest packet
-/// `Packet::from_bytes` accepts, so no ACL frame can silently truncate.
+/// Bytes reserved for one HCI packet on this soft transport.
+///
+/// Default admits the four-octet ACL header plus the 251-octet DLE maximum.
+/// `small-ram` keeps a 128-byte ceiling (covers HCI Supported Commands and
+/// 27-byte ACL) so CH573 has enough system stack for Trouble's `gatt` init.
+#[cfg(feature = "small-ram")]
+pub const HCI_PACKET_CAPACITY: usize = 128;
+#[cfg(not(feature = "small-ram"))]
 pub const HCI_PACKET_CAPACITY: usize = 255;
 
 const HOST_TO_CONTROLLER_CAPACITY: usize = 1;
@@ -414,10 +419,10 @@ pub fn try_receive_host_packet() -> Option<HostPacket> {
 
 /// Build a raw HCI command packet for a cooperative pump or example.
 ///
-/// Returns `None` when the parameters do not fit the 255-byte packet with
-/// the three-octet command header (more than 252 parameter octets).
+/// Returns `None` when the parameters do not fit the configured packet with
+/// the three-octet command header.
 pub fn command_packet(opcode: u16, params: &[u8]) -> Option<Packet> {
-    if params.len() > 252 {
+    if params.len() > HCI_PACKET_CAPACITY.saturating_sub(3) {
         return None;
     }
     let mut packet = Packet::empty(PacketKind::Cmd);
@@ -660,13 +665,15 @@ mod tests {
 
     #[test]
     fn acl_maximum_packet_fits_without_truncation() {
-        // Four-octet ACL header plus the 251-octet DLE maximum is exactly one
-        // HCI packet, and one byte more must be rejected rather than clipped.
-        assert_eq!(HCI_PACKET_CAPACITY, 4 + 251);
-        assert_eq!(
-            HCI_PACKET_CAPACITY,
-            crate::hci::connection::ACL_DATA_PACKET_LENGTH + 4
-        );
+        // The configured ceiling fits exactly; one byte more is rejected.
+        #[cfg(not(feature = "small-ram"))]
+        {
+            assert_eq!(HCI_PACKET_CAPACITY, 4 + 251);
+            assert_eq!(
+                HCI_PACKET_CAPACITY,
+                crate::hci::connection::ACL_DATA_PACKET_LENGTH + 4
+            );
+        }
         let max = [0x5au8; HCI_PACKET_CAPACITY];
         let packet = Packet::from_bytes(PacketKind::AclData, &max).unwrap();
         assert_eq!(packet.payload(), &max);
@@ -677,13 +684,14 @@ mod tests {
     }
 
     #[test]
-    fn command_packet_accepts_252_parameter_octets_only() {
-        let params = [0xa5u8; 252];
+    fn command_packet_accepts_max_parameter_octets_only() {
+        const MAX_PARAMS: usize = HCI_PACKET_CAPACITY - 3;
+        let params = [0xa5u8; MAX_PARAMS];
         let packet = command_packet(0x2041, &params).unwrap();
-        assert_eq!(packet.len, 3 + 252);
-        assert_eq!(&packet.bytes[..3], &[0x41, 0x20, 252]);
-        assert_eq!(packet.bytes[3..], params);
-        assert!(command_packet(0x2041, &[0; 253]).is_none());
+        assert_eq!(packet.len, 3 + MAX_PARAMS);
+        assert_eq!(&packet.bytes[..3], &[0x41, 0x20, MAX_PARAMS as u8]);
+        assert_eq!(&packet.bytes[3..3 + MAX_PARAMS], params.as_slice());
+        assert!(command_packet(0x2041, &[0; MAX_PARAMS + 1]).is_none());
     }
 
     #[cfg(not(feature = "small-ram"))]
