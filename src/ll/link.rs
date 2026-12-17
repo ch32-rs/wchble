@@ -998,7 +998,7 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 #[cfg_attr(
     all(
         target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208")
+        any(not(feature = "small-ram"), feature = "ch32v208", feature = "ch573")
     ),
     link_section = ".highcode"
 )]

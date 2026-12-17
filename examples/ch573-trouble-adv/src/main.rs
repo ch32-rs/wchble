@@ -137,9 +137,9 @@ fn stat_add(slot: usize) {
 }
 
 /// Shared-link engine counters, separate from the example's own stage slots.
-/// Slots above the array are dropped by `Extras`; no engine logic depends on
-/// a high slot, only diagnostics.
-static LINKSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+/// Need ≥20 so `STAT_TX_OK`/`STAT_TX_LATE` (18/19) are visible on Android
+/// establishment failures; slots above the array are dropped by `Extras`.
+static LINKSTATS: [AtomicU32; 24] = [const { AtomicU32::new(0) }; 24];
 
 /// Example-side extras for the shared Peripheral engine. No security, no
 /// persistence, no app future: the Host runs as a separate embassy task.

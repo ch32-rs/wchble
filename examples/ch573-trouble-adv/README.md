@@ -13,7 +13,12 @@ HCI init. Timing uses a direct SysTick clock. `CONNECT_IND_POLL_LAG` defaults
 to 0 µs; a Mac A/B on 2026-12-17 held ~8 s with both 0 and 30.
 `SCAN_RSP_IFS_OFFSET` is separate (110 µs): Android's LE scan reassembler
 often waits for a T_IFS SCAN_RSP on `ADV_IND`, and a 16-byte response
-buffer silently dropped any non-empty scan data.
+buffer silently dropped any non-empty scan data. Under `small-ram`,
+`link::transmit` and `Ch573Radio::tx_window` still go in `.highcode` (same
+carve-out pattern as CH32V208): without them Android CPH2411 repeatedly hit
+HCI `0x3E` / `FAILED_ESTABLISHMENT` while the board accepted the link. Do not
+pull the full RF hot set into `.highcode` on this 18 KiB part — stack collapses
+and advertising stops.
 
 `small-ram` HCI packets are capped at 128 bytes (and the controller→host ring
 at one slot) so the 18 KiB SRAM still leaves enough system stack for Trouble's
@@ -29,14 +34,15 @@ cargo build --release
 shasum -a 256 target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv
 ```
 
-From the repository root, flash with the preflight verifier, then reset the board:
+Prefer `wlink` to program this board (`probe-rs download` has left images
+silent / not advertising in 2026-12-18 sessions):
 
 ```sh
-tools/ch5xx-preflight/target/release/ch5xx-preflight --chip CH573 \
-  --probe 1a86:8010:5CED8F06E1D2 \
-  --verify examples/ch573-trouble-adv/target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv
-probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
+wlink -d 1a86:8010:5CED8F06E1D2 --chip CH57X \
+  flash target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv
 ```
+
+Preflight verify + `probe-rs reset` remain available when that path is healthy.
 
 ## What to expect
 
@@ -48,7 +54,9 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   write=1, notify=1, last value `0x44332211`, close reason 0x13.
 - Android `dev.wchble.probe` on CPH2411 (Android 15) matched the advertisement
   after the SCAN_RSP buffer/T_IFS fix (2026-12-18 image `095798d7…`, two
-  `scan_match` runs). Android GATT read/write/notify is still open.
+  `scan_match` runs). With TX `.highcode` image `d4c838c2…`, the same phone
+  completed discover / read / write / notify (`GATTSTATS` 1/1/1, last
+  `0x44332211`, close 0x13).
 - Re-advertise after disconnect is coded but not yet a formal acceptance gate.
 
 ## Board-side diagnostics
@@ -64,8 +72,8 @@ the board stops advertising. Useful `P5STATS` slots: 16 (host state), 31
 ## Limits
 
 - No SMP/bonding, no 2M, no DLE, no multiple connections.
-- Android advertisement visibility is resolved for the probe app path above;
-  full Android GATT acceptance remains open (see backlog).
+- Android advertisement visibility and the minimal unencrypted GATT path above
+  are board-verified on CPH2411; reconnection and deadline expiry remain open.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server; the GATT path uses
   `GattConnection::next()` instead. Reconnection and deadline expiry have not
