@@ -474,6 +474,40 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         }
     }
 
+    /// Build into `dst` without a full-size `Self` temporary (V208 multi-link).
+    ///
+    /// # Safety
+    /// `dst` must be writable and uninitialised (or unused) for `Self`.
+    pub unsafe fn new_in_place(dst: *mut Self, guard_us: u32) {
+        assert!(
+            N >= 1 && N <= MAX_LINKS,
+            "link table capacity exceeds MAX_LINKS"
+        );
+        assert!(
+            guard_us <= i32::MAX as u32,
+            "guard must stay inside the half range"
+        );
+        // `Option<Slot<L>>` often has a niche: all-zero is not None. Write each
+        // slot individually; the None immediate is much smaller than `Self`.
+        unsafe {
+            let slots = core::ptr::addr_of_mut!((*dst).slots).cast::<Option<Slot<L>>>();
+            for i in 0..N {
+                slots.add(i).write(None);
+            }
+            core::ptr::addr_of_mut!((*dst).background).write(None);
+            core::ptr::addr_of_mut!((*dst).dispatch).write(None);
+            core::ptr::addr_of_mut!((*dst).next_generation).write(1);
+            core::ptr::addr_of_mut!((*dst).next_work_generation).write(1);
+            core::ptr::addr_of_mut!((*dst).next_run).write(1);
+            core::ptr::addr_of_mut!((*dst).last_served).write(None);
+            core::ptr::addr_of_mut!((*dst).last_owner).write(None);
+            core::ptr::addr_of_mut!((*dst).last_release_us).write(None);
+            core::ptr::addr_of_mut!((*dst).guard_us).write(guard_us);
+            core::ptr::addr_of_mut!((*dst).faulted).write(false);
+            core::ptr::addr_of_mut!((*dst).overruns).write(0);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }

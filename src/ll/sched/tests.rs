@@ -192,6 +192,22 @@ fn four_link_table_fills_and_arbitrates_by_priority() {
 
 #[cfg(not(feature = "small-ram"))]
 #[test]
+fn new_in_place_leaves_an_empty_table() {
+    use core::mem::MaybeUninit;
+    // Capacity must stay within this build's MAX_LINKS (2 default, 4 multi-link).
+    let mut storage = MaybeUninit::<LinkTable<FakeLink, 2>>::uninit();
+    unsafe {
+        LinkTable::<FakeLink, 2>::new_in_place(storage.as_mut_ptr(), 300);
+        let table = storage.assume_init_mut();
+        let via_new = LinkTable::<FakeLink, 2>::new(300);
+        assert_eq!(table.len(), via_new.len());
+        assert!(table.is_empty());
+        assert!(!table.is_faulted());
+        assert_eq!(table.select(0, 10_000), Decision::Idle { until_us: 10_000 });
+    }
+}
+
+#[test]
 fn select_waits_for_prepare_then_issues_one_ticket() {
     let mut table = table();
     let id = insert(&mut table, FakeLink::new(1_000, 2_000, 3_000, 50_000));
