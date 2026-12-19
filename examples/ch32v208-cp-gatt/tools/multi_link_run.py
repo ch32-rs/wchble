@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-EXAMPLE = ROOT / 'examples/ch32v208-trouble-gatt'
+EXAMPLE = ROOT / 'examples/ch32v208-cp-gatt'
 CH585_EXAMPLE = ROOT / 'examples/ch585-trouble-gatt'
 ANDROID_APK = ROOT / 'examples/ch32v208-central/tools/android-gatt/build/android-gatt.apk'
 ANDROID_PACKAGE = 'com.example.wchble.gatt'
@@ -38,7 +38,7 @@ io = load('v208_multi_io', Path(__file__).with_name('v208_io.py'))
 hid = load('v208_multi_hid', ROOT / 'examples/ch32v208-hid-keyboard/tools/hid_run.py')
 p4 = hid.p4
 
-DEFAULT_ELF = EXAMPLE / 'target/riscv32imac-unknown-none-elf/release/ch32v208-trouble-gatt'
+DEFAULT_ELF = EXAMPLE / 'target/riscv32imac-unknown-none-elf/release/ch32v208-cp-gatt'
 SMOKE = ROOT / 'examples/ch32v208-rf-smoke/target/riscv32imac-unknown-none-elf/release/ch32v208-rf-smoke'
 PERIPHERAL = CH585_EXAMPLE / 'tools/mac_peripheral.swift'
 CENTRAL = CH585_EXAMPLE / 'tools/central.swift'

@@ -22,8 +22,8 @@ pub const FLAG_IRK_MISSING: u32 = 0x400;
 pub const FLAG_FAL_REBUILD_FAILED: u32 = 0x800;
 
 /// Marker the acceptance runner reads to refuse a `fal` phase against an
-/// image built without the feature.
-#[cfg(feature = "fal-filter")]
+/// image built without `acceptance`.
+#[cfg(feature = "acceptance")]
 #[used]
 #[no_mangle]
 pub static FAL_FILTER_BUILD: u32 = 1;

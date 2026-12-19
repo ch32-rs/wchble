@@ -619,7 +619,11 @@ pub async fn run(
     let _privacy_value: Characteristic<[u8; 4]> = _privacy_svc
         .add_characteristic(
             PRIVACY_VALUE_UUID,
-            &[CharacteristicProp::Read, CharacteristicProp::Write, CharacteristicProp::Notify],
+            &[
+                CharacteristicProp::Read,
+                CharacteristicProp::Write,
+                CharacteristicProp::Notify,
+            ],
             [0u8; 4],
             &mut privacy_value_storage,
         )
@@ -994,11 +998,11 @@ pub async fn run(
                             GattEvent::Write(event) => {
                                 let h = event.handle();
                                 #[cfg(not(feature = "privacy"))]
-                                let hid_cccd = input_report.cccd_handle == Some(h)
+                                let report_cccd = input_report.cccd_handle == Some(h)
                                     || boot_input.cccd_handle == Some(h);
                                 #[cfg(feature = "privacy")]
-                                let hid_cccd = false;
-                                hid_cccd || mirror.cccd_handle == Some(h)
+                                let report_cccd = _privacy_value.cccd_handle == Some(h);
+                                report_cccd || mirror.cccd_handle == Some(h)
                             }
                             _ => false,
                         };

@@ -139,7 +139,7 @@ pub const STAT_SAVE_ON_DISCONNECT: usize = 10;
 pub const STAT_CLEAR_REQUESTS: usize = 11;
 pub const STAT_CLEAR_OK: usize = 12;
 pub const STAT_CLEAR_FAIL: usize = 13;
-#[cfg(feature = "bond-fault")]
+#[cfg(feature = "acceptance")]
 pub const STAT_FAULT_INJECTED: usize = 14;
 pub const STAT_LAST_ERROR: usize = 15;
 pub const STAT_MAX_SAVE_US: usize = 16;
@@ -147,27 +147,21 @@ pub const STAT_LAST_SAVE_US: usize = 17;
 pub const STAT_BOOT_READ_US: usize = 18;
 pub const STAT_PAIRS_COMPLETE: usize = 19;
 pub const STAT_PAIRS_WITHOUT_BOND: usize = 20;
-#[cfg(feature = "accept-control")]
-pub const STAT_IN_MEMORY_REMOVED: usize = 21;
-#[cfg(feature = "accept-control")]
-pub const STAT_CONTROL_WRITES: usize = 22;
-#[cfg(feature = "accept-control")]
-pub const STAT_MALFORMED_CONTROL_WRITES: usize = 23;
 pub const STAT_ADD_BOND_OK: usize = 24;
 pub const STAT_ADD_BOND_FAIL: usize = 25;
 pub const STAT_IDENTITY_MISMATCH: usize = 26;
 pub const STAT_BLOCKED_SAVES: usize = 27;
 pub const STAT_RL_NOT_READY: usize = 28;
-#[cfg(feature = "fal-filter")]
+#[cfg(feature = "acceptance")]
 pub const STAT_FAL_BUILDS: usize = 29;
-#[cfg(feature = "fal-filter")]
+#[cfg(feature = "acceptance")]
 pub const STAT_FAL_BUSY_RETRIES: usize = 30;
-#[cfg(feature = "fal-filter")]
+#[cfg(feature = "acceptance")]
 pub const STAT_FAL_MEMBERS_MAX: usize = 31;
 
 /// Marker the acceptance runner reads to refuse a `fault` phase against an
-/// image built without the injection feature.
-#[cfg(feature = "bond-fault")]
+/// image built without `acceptance`.
+#[cfg(feature = "acceptance")]
 #[used]
 #[no_mangle]
 pub static BOND_FAULT_BUILD: u32 = 1;
@@ -234,7 +228,7 @@ pub struct BondSignals {
     pub delete: Cell<bool>,
     /// `WIPE`: erase both slots (acceptance setup).
     pub wipe: Cell<bool>,
-    /// `FALT`: truncate the next save on purpose (needs `bond-fault`).
+    /// `FALT`: truncate the next save on purpose (needs `acceptance`).
     pub fault: Cell<bool>,
     /// Set by the RF owner once every expected peer IRK is in the controller.
     pub rl_ready: Cell<bool>,

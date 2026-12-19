@@ -1,9 +1,4 @@
-//! Trouble GATT Host constants and stats for the CP dual-role example.
-//!
-//! The peripheral-side GATT table and the central-side client live in `cp.rs`;
-//! this module holds the shared identity, UUID definitions, telemetry and the
-//! single-link `run()` path used without `--features cp`.
-#![cfg_attr(feature = "cp", allow(dead_code))]
+//! Trouble GATT Host constants, stats and the single-link peripheral `run()`.
 
 use core::cell::Cell;
 use core::convert::Infallible;
@@ -37,8 +32,6 @@ pub const UART_TX_UUID: Uuid =
 // V208 identities — different from CH585 so peers never confuse the two.
 // S3 fixes the address: the bond store answers the peer's old LTK.
 pub const RANDOM_ADDRESS: [u8; 6] = [0x28, 0x00, 0x00, 0xee, 0xff, 0xc1];
-// CP table has a different handle layout, so it needs its own identity.
-pub const PP_RANDOM_ADDRESS: [u8; 6] = [0x2a, 0x00, 0x00, 0xee, 0xff, 0xc1];
 
 #[cfg(feature = "secure")]
 const BOND_CAPACITY: usize = crate::bond::MAX_BONDS;
@@ -49,10 +42,6 @@ const BOND_CAPACITY: usize = 10;
 const VALUE_PERMISSION: PermissionLevel = PermissionLevel::EncryptionRequired;
 #[cfg(not(feature = "secure"))]
 const VALUE_PERMISSION: PermissionLevel = PermissionLevel::Allowed;
-
-#[cfg(feature = "secure")]
-pub const BOND_CONTROL_UUID: Uuid =
-    Uuid::new_long(0x00001002_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 
 // X1 telemetry constants.
 pub const X1_STATS_WORDS: usize = 24;
@@ -126,10 +115,6 @@ pub const STAT_UART_NOTIFICATIONS: usize = 13;
 pub const STAT_UART_LEN: usize = 14;
 #[allow(dead_code)]
 pub const STAT_CONN_PARAMS: usize = 15;
-/// CP central: L2CAP Connection Parameter Updates accepted (HCI 0x2013).
-#[cfg(feature = "cp")]
-pub const STAT_UPDATE_ACCEPTED: usize = 16;
-
 #[cfg(feature = "secure")]
 pub const STAT_SECURITY: usize = 15;
 #[cfg(feature = "secure")]
@@ -213,7 +198,7 @@ async fn fatal(stats: &HostStats, stage: u32) -> ! {
     match pending::<Infallible>().await {}
 }
 
-/// Single-link peripheral host (non-CP builds).
+/// Single-link peripheral host.
 pub async fn run(
     controller: wchble::hci::SoftController,
     stats: &HostStats,

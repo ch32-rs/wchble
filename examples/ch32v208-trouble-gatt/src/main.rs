@@ -1,13 +1,13 @@
-//! CH32V208 dual-role GATT (CP) with Trouble Host.
+//! CH32V208 Trouble GATT peripheral with Trouble Host.
 //!
-//! V208 HAL/clock/radio plumbing from ch32v208-hid-keyboard; CP Host modules
-//! and RF loop from ch585-trouble-gatt.
+//! V208 HAL/clock/radio plumbing from ch32v208-hid-keyboard.
 #![no_std]
 #![no_main]
 
 #[cfg(feature = "secure")]
 use crate::flash::V208Flash;
 use ch32_hal as hal;
+#[cfg(feature = "secure")]
 use ch32_hal::adc::{Adc, Pga, SampleTime, Temperature};
 use ch32_hal::rcc::{
     AHBPrescaler, APBPrescaler, Config as RccConfig, HsPllSource, Hse, HseMode, LsConfig, Pll,
@@ -23,8 +23,6 @@ use qingke_rt::entry;
 use static_cell::StaticCell;
 use wchble::crypto::Aes128;
 use wchble::hci::connection::{ConnectionInfo, RadioRequest};
-#[cfg(feature = "cp")]
-use wchble::hci::transport::MAX_LINKS;
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
 #[cfg(feature = "secure")]
@@ -41,19 +39,17 @@ use wchble::storage::bond::{decode_bonds, encode_bonds, PersistedBond, MAX_BONDS
 use wchble::storage::DualCopyStore;
 use wchble::time::InstantUs;
 
-#[cfg(all(feature = "multi-link", feature = "hogp"))]
-compile_error!("`multi-link` drives three plain Central links; HOGP runs one HID cycle");
+#[cfg(feature = "secure")]
+type BondStore = DualCopyStore<V208Flash>;
+#[cfg(not(feature = "secure"))]
+type BondStore = ();
 
 #[cfg(feature = "secure")]
 mod bond;
 #[cfg(feature = "secure")]
 mod client_att;
-#[cfg(feature = "cp")]
-mod cp;
 #[cfg(feature = "secure")]
 mod flash;
-#[cfg(feature = "hogp")]
-mod hogp;
 mod host;
 #[cfg(feature = "privacy")]
 mod privacy;
@@ -70,37 +66,21 @@ static ADV: StaticCell<DmaBuf<64>> = StaticCell::new();
 static RSP: StaticCell<DmaBuf<64>> = StaticCell::new();
 static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
-/// Two CONNECT_IND variants (ChSel 0/1), built once per pending request.
-#[cfg(feature = "cp")]
-#[repr(align(32))]
-struct CpConnInd(DmaBuf<128>);
-#[cfg(feature = "cp")]
-static CP_CONN_IND: StaticCell<CpConnInd> = StaticCell::new();
-
 #[no_mangle]
 #[used]
-pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") {
+pub static RUN_SECONDS: u32 = if cfg!(feature = "acceptance") {
     360
 } else if cfg!(feature = "secure") {
     60
 } else {
     25
 };
-#[cfg_attr(feature = "cp", allow(dead_code))]
-const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
+/// Acceptance images rotate the RPA quickly; production privacy keeps 900 s.
+const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "acceptance") { 5 } else { 900 };
 #[no_mangle]
 static mut STATS: [u32; 64] = [0; 64];
-/// Multi-link scan evidence: per target index, peer address and matched UUID.
-#[cfg(feature = "multi-link")]
-#[no_mangle]
-static mut SCAN_MATCH: [u32; 12] = [0; 12];
 #[no_mangle]
 static mut HOST_STATS: [u32; host::HOST_STATS_WORDS] = [0; host::HOST_STATS_WORDS];
-/// Multi-link BSS already owns SoftRunner + 4×CpLink; keep the ring short.
-#[cfg(feature = "multi-link")]
-#[no_mangle]
-static mut TRACE: [u32; 16 * 8] = [0; 16 * 8];
-#[cfg(not(feature = "multi-link"))]
 #[no_mangle]
 static mut TRACE: [u32; 128 * 8] = [0; 128 * 8];
 #[no_mangle]
@@ -373,7 +353,7 @@ impl InstantUs for Clock {
 }
 
 fn trace(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8, a: u32, b: u32) {
-    const TRACE_ROWS: usize = if cfg!(feature = "multi-link") { 16 } else { 128 };
+    const TRACE_ROWS: usize = 128;
     let count = get(39) as usize;
     let row = if count < TRACE_ROWS {
         count
@@ -418,10 +398,8 @@ struct Extra<'a, F: Future> {
     app: Pin<&'a mut F>,
     app_stats: &'a host::HostStats,
     clock: &'a Clock,
-    #[cfg(feature = "secure")]
-    store: &'a mut DualCopyStore<V208Flash>,
-    #[cfg(feature = "secure")]
-    att_store: &'a mut DualCopyStore<V208Flash>,
+    store: &'a mut BondStore,
+    att_store: &'a mut BondStore,
 }
 
 impl<'a, F: Future> wchble::hci::link::LinkExtras for Extra<'a, F> {
@@ -513,10 +491,7 @@ impl<'a, F: Future> wchble::hci::link::LinkExtras for Extra<'a, F> {
     }
 
     fn idle_gap(&mut self, soft: &mut SoftRunner, deadline: u32, until: u32) {
-        #[cfg(feature = "secure")]
         flush_bonds(self.store, self.att_store, self.clock, Some(deadline));
-        #[cfg(not(feature = "secure"))]
-        let _ = deadline;
         idle(soft, self.app.as_mut(), self.app_stats, self.clock, until);
     }
     fn after_close(&mut self, soft: &mut SoftRunner) {
@@ -524,7 +499,6 @@ impl<'a, F: Future> wchble::hci::link::LinkExtras for Extra<'a, F> {
         let _ = &soft;
         #[cfg(feature = "privacy")]
         privacy::snapshot(soft);
-        #[cfg(feature = "secure")]
         flush_bonds(self.store, self.att_store, self.clock, None);
     }
     fn on_disconnect_request(&mut self, reason: u8) {
@@ -599,11 +573,7 @@ fn record_save_time(clock: &Clock, started: u32) {
 }
 
 #[cfg(feature = "privacy")]
-fn persist_irk(
-    store: &mut DualCopyStore<V208Flash>,
-    irk: &[u8; 16],
-    bonds: &[PersistedBond],
-) -> bool {
+fn persist_irk(store: &mut BondStore, irk: &[u8; 16], bonds: &[PersistedBond]) -> bool {
     let mut payload = [0u8; MAX_PAYLOAD];
     let Ok(len) = encode_bonds(&bond::local_identity(), irk, bonds, &mut payload) else {
         return false;
@@ -619,10 +589,13 @@ fn persist_irk(
     false
 }
 
+#[cfg(not(feature = "secure"))]
+fn flush_bonds(_: &mut BondStore, _: &mut BondStore, _: &Clock, _: Option<u32>) {}
+
 #[cfg(feature = "secure")]
 fn flush_bonds(
-    store: &mut DualCopyStore<V208Flash>,
-    att_store: &mut DualCopyStore<V208Flash>,
+    store: &mut BondStore,
+    att_store: &mut BondStore,
     clock: &Clock,
     deadline: Option<u32>,
 ) {
@@ -703,7 +676,7 @@ fn flush_bonds(
         return;
     }
     if signals.fault.take() {
-        #[cfg(feature = "bond-fault")]
+        #[cfg(feature = "acceptance")]
         {
             let mut payload = [0u8; MAX_PAYLOAD];
             let started = clock.now_us();
@@ -718,7 +691,7 @@ fn flush_bonds(
             }
             record_save_time(clock, started);
         }
-        #[cfg(not(feature = "bond-fault"))]
+        #[cfg(not(feature = "acceptance"))]
         bond::bump(bond::STAT_SAVE_FAIL);
         return;
     }
@@ -853,994 +826,6 @@ fn init_soft() -> &'static mut SoftRunner {
     }
 }
 
-// --- CP helpers (advertising and scanning) adapted for V208 radio ---
-
-/// Advertising fragment result.
-#[cfg(feature = "cp")]
-enum PpAdv {
-    Idle,
-    Connect(ConnectParams, u32),
-    #[cfg(feature = "privacy")]
-    Rejected,
-    Finished,
-}
-
-/// One advertising channel: ADV_IND, then a bounded scan-request window.
-#[cfg(feature = "cp")]
-#[allow(clippy::too_many_arguments)]
-fn pp_adv_fragment<F: Future>(
-    radio: &mut Ch32v208Radio,
-    clock: &Clock,
-    soft: &mut SoftRunner,
-    channel: u8,
-    adv_buf: &mut DmaBuf<64>,
-    rsp_buf: &mut DmaBuf<64>,
-    rx: &mut DmaBuf<RX_DMA_MIN>,
-    mut app: Pin<&mut F>,
-    app_stats: &host::HostStats,
-    #[cfg(feature = "secure")] store: &mut DualCopyStore<V208Flash>,
-    #[cfg(feature = "secure")] att_store: &mut DualCopyStore<V208Flash>,
-    finish: u32,
-) -> PpAdv {
-    if reached(clock.now_us(), finish) {
-        return PpAdv::Finished;
-    }
-    radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-    #[cfg(feature = "privacy")]
-    soft.poll_privacy(clock.now_us());
-    let Some(adv_len) = soft.build_adv_pdu(&mut adv_buf.0) else {
-        return PpAdv::Idle;
-    };
-    let Some(rsp_len) = soft.ll.adv.build_scan_rsp(&mut rsp_buf.0) else {
-        inc(63);
-        return PpAdv::Finished;
-    };
-    radio.set_channel(channel).unwrap();
-    inc(3);
-    if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, None) }.is_err() {
-        inc(5);
-        stop(radio, clock);
-        return PpAdv::Idle;
-    }
-    inc(4);
-    let packet = {
-        let mut host = wchble::hci::link::RunnerHost::for_slot(
-            0,
-            soft,
-            Extra {
-                app: app.as_mut(),
-                app_stats,
-                clock,
-                #[cfg(feature = "secure")]
-                store,
-                #[cfg(feature = "secure")]
-                att_store,
-            },
-        );
-        unsafe {
-            wchble::ll::link::receive(
-                radio,
-                clock,
-                &mut host,
-                rx,
-                clock.now_us().wrapping_add(600),
-                finish,
-                700,
-                &mut [0; 2],
-            )
-        }
-    };
-    let packet = match packet {
-        wchble::ll::link::RxResult::Packet(packet) => packet,
-        wchble::ll::link::RxResult::Missed => return PpAdv::Idle,
-        wchble::ll::link::RxResult::Stopped => {
-            inc(22);
-            put(2, 0xee);
-            park();
-        }
-    };
-    let pdu = &rx.0[..packet.len];
-    if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
-        let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
-        if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
-            inc(10);
-            match unsafe {
-                radio.tx_basic(
-                    clock,
-                    &rsp_buf.0[..rsp_len],
-                    0,
-                    Some(packet.end.wrapping_add(120)),
-                )
-            } {
-                Ok(()) => inc(11),
-                Err(wchble::Error::Late) => inc(12),
-                Err(_) => inc(5),
-            }
-            stop(radio, clock);
-        }
-        return PpAdv::Idle;
-    }
-    if pdu[0] & 0x0f != 5 {
-        inc(9);
-        return PpAdv::Idle;
-    }
-    inc(13);
-    match ConnectParams::parse(
-        pdu,
-        packet.crc_ok,
-        soft.ll.adv.own_addr,
-        soft.ll.adv.random_addr,
-    ) {
-        Ok(params) => {
-            #[cfg(feature = "privacy")]
-            {
-                let started = clock.now_us();
-                let accepted = soft.admit_connection(params.peer_addr, params.peer_random);
-                privacy::note_admit(clock.now_us().wrapping_sub(started));
-                if !accepted {
-                    return PpAdv::Rejected;
-                }
-            }
-            inc(14);
-            PpAdv::Connect(params, packet.end)
-        }
-        Err(_) => {
-            inc(9);
-            PpAdv::Idle
-        }
-    }
-}
-
-/// Next advertising channel that the current map allows.
-#[cfg(feature = "cp")]
-fn pp_adv_channel(soft: &SoftRunner, index: &mut u8) -> u8 {
-    for _ in 0..3 {
-        let channel = 37 + *index;
-        *index = (*index + 1) % 3;
-        if soft.ll.adv.channel_map & (1 << (channel - 37)) != 0 {
-            return channel;
-        }
-    }
-    37
-}
-
-// --- CP initiator infrastructure ---
-
-#[cfg(feature = "cp")]
-struct CpInitiator {
-    request: wchble::hci::runner::CreateConnRequest,
-    params: ConnectParams,
-    ind_len: usize,
-    deadline_us: u32,
-    accept_list: bool,
-    fal: [(u8, [u8; 6]); CP_FAL_MAX],
-    fal_len: usize,
-    resolved: Option<([u8; 6], u8, [u8; 6])>,
-}
-
-#[cfg(feature = "cp")]
-enum CpScan {
-    Idle,
-    Connect(ConnectParams, u32),
-}
-
-#[cfg(feature = "cp")]
-struct CpScanPacket {
-    len: usize,
-    crc_ok: bool,
-    peer_chsel: bool,
-    peer_addr: [u8; 6],
-    peer_random: bool,
-    connect_done: Option<u32>,
-}
-
-#[cfg(feature = "cp")]
-const CP_SCAN_WINDOW_US: u32 = 6_000;
-#[cfg(feature = "cp")]
-#[no_mangle]
-static mut INIT_DIAG: [u32; 18] = [0; 18];
-
-#[cfg(feature = "cp")]
-fn init_get(index: usize) -> u32 {
-    unsafe {
-        core::ptr::addr_of!(INIT_DIAG)
-            .cast::<u32>()
-            .add(index)
-            .read_volatile()
-    }
-}
-
-#[cfg(feature = "cp")]
-fn init_put(index: usize, value: u32) {
-    unsafe {
-        core::ptr::addr_of_mut!(INIT_DIAG)
-            .cast::<u32>()
-            .add(index)
-            .write_volatile(value)
-    }
-}
-
-#[cfg(feature = "cp")]
-fn init_inc(index: usize) {
-    let current = unsafe {
-        core::ptr::addr_of!(INIT_DIAG)
-            .cast::<u32>()
-            .add(index)
-            .read_volatile()
-    };
-    init_put(index, current.wrapping_add(1));
-}
-#[cfg(feature = "cp")]
-const CP_SCAN_CAPTURE_US: u32 = 700;
-#[cfg(feature = "cp")]
-const CP_INITIATOR_TIMEOUT_US: u32 = 6_000_000;
-#[cfg(feature = "cp")]
-const CP_CONN_IND_CSEL_OFFSET: usize = 64;
-#[cfg(feature = "cp")]
-const CP_FAL_MAX: usize = wchble::ll::privacy::MAX_FILTER_ACCEPT_LIST;
-#[cfg(feature = "cp")]
-const CP_WIN_SIZE: u8 = 8;
-#[cfg(feature = "cp")]
-const CP_WIN_OFFSET: u16 = 0;
-/// V208 cannot auto-TIFS initiate; schedule CONNECT_IND at RX_DONE + this.
-#[cfg(feature = "cp")]
-const CONNECT_OFFSET_US: u32 = 120;
-#[cfg(feature = "cp")]
-const CP_CONNECT_CHM: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x1f];
-#[cfg(feature = "cp")]
-const CP_CONNECT_HOP: u8 = 5;
-#[cfg(feature = "cp")]
-const CP_CONNECT_SCA: u8 = 0;
-#[cfg(feature = "cp")]
-const CP_AAS: [(u32, u32); 4] = [
-    (0x1234_5678, 0x0055_5555),
-    (0x1a2b_3c4d, 0x0065_4321),
-    (0x2b3c_4d5e, 0x0067_89ab),
-    (0x3c4d_5e6f, 0x0079_abcd),
-];
-
-#[cfg(feature = "cp")]
-fn cp_accept_identity(
-    accept: &[(u8, [u8; 6])],
-    cached: Option<([u8; 6], u8, [u8; 6])>,
-    address: [u8; 6],
-) -> bool {
-    match cached {
-        Some((rpa, kind, identity)) if rpa == address => accept
-            .iter()
-            .any(|&(k, a)| a == identity && k & 1 == kind & 1),
-        _ => false,
-    }
-}
-
-#[cfg(feature = "secure")]
-fn resolve_accept_identity(address: [u8; 6]) -> Option<(u8, [u8; 6])> {
-    crate::bond::resolve_identity(address).or_else(|| crate::bond::resolve_identity_boot(address))
-}
-
-#[cfg(all(feature = "cp", not(feature = "secure")))]
-fn resolve_accept_identity(address: [u8; 6]) -> Option<(u8, [u8; 6])> {
-    let _ = address;
-    None
-}
-
-#[cfg(feature = "cp")]
-fn cp_prepare_initiator(
-    soft: &mut SoftRunner,
-    conn_buf: &mut CpConnInd,
-    used: &[u32],
-    request: wchble::hci::runner::CreateConnRequest,
-) -> Option<CpInitiator> {
-    let (access_addr, crc_init) = CP_AAS
-        .iter()
-        .copied()
-        .find(|(aa, _)| !used.contains(aa))
-        .unwrap_or(CP_AAS[0]);
-    let mut params = ConnectParams {
-        peer_addr: request.peer_addr,
-        peer_random: request.peer_random,
-        chsel: false,
-        access_addr,
-        crc_init,
-        win_size: CP_WIN_SIZE,
-        win_offset: CP_WIN_OFFSET,
-        interval: request.interval_min,
-        latency: request.latency,
-        timeout: request.timeout,
-        channel_map: CP_CONNECT_CHM,
-        hop: CP_CONNECT_HOP,
-        sca: CP_CONNECT_SCA,
-    };
-    let (own_addr, own_random) = soft.initiator_addr(&request);
-    let Some(ind_len) = params.build_connect_ind(&mut conn_buf.0 .0, own_addr, own_random) else {
-        let _ = soft.connection_failed(0x12);
-        soft.clear_pending_connect();
-        return None;
-    };
-    params.chsel = true;
-    if params.build_connect_ind(
-        &mut conn_buf.0 .0[CP_CONN_IND_CSEL_OFFSET..],
-        own_addr,
-        own_random,
-    ) != Some(ind_len)
-    {
-        let _ = soft.connection_failed(0x12);
-        soft.clear_pending_connect();
-        return None;
-    }
-    params.chsel = false;
-    let mut fal = [(0u8, [0u8; 6]); CP_FAL_MAX];
-    let mut fal_len = 0;
-    if request.use_accept_list {
-        for index in 0..CP_FAL_MAX {
-            if let Some(entry) = soft.filter_accept_entry(index) {
-                fal[fal_len] = entry;
-                fal_len += 1;
-            }
-        }
-    }
-    init_put(0, 0x3149_4e49);
-    init_inc(1);
-    init_put(2, fal_len as u32);
-    if let Some(&(kind, address)) = fal[..fal_len].first() {
-        let lo = u32::from(address[0])
-            | u32::from(address[1]) << 8
-            | u32::from(address[2]) << 16
-            | u32::from(address[3]) << 24;
-        let hi = u32::from(address[4]) | u32::from(address[5]) << 8 | u32::from(kind) << 16;
-        init_put(10, lo);
-        init_put(11, hi);
-        if init_get(12) == 0 && init_get(13) == 0 {
-            init_put(12, lo);
-            init_put(13, hi);
-        }
-    }
-    Some(CpInitiator {
-        request,
-        params,
-        ind_len,
-        deadline_us: 0,
-        accept_list: request.use_accept_list,
-        fal,
-        fal_len,
-        resolved: None,
-    })
-}
-
-/// One scan window on V208 radio.
-#[cfg(feature = "cp")]
-#[link_section = ".highcode"]
-#[inline(never)]
-fn cp_receive_scan(
-    radio: &mut Ch32v208Radio,
-    clock: &Clock,
-    rx: &mut DmaBuf<RX_DMA_MIN>,
-    conn_buf: &mut CpConnInd,
-    until: u32,
-    expires: u32,
-    mut initiator: Option<&mut CpInitiator>,
-) -> Option<CpScanPacket> {
-    radio.clear_rx_status();
-    let now = clock.now_us();
-    if reached(now, until) || reached(now, expires) {
-        return None;
-    }
-    let window = until.wrapping_sub(now).saturating_mul(2);
-    if unsafe { radio.rx_basic(clock, &mut rx.0, window) }.is_err() {
-        if !LinkRadio::stop(radio, clock) {
-            park();
-        }
-        return None;
-    }
-    let mut capture = None;
-    // Stamp RX_DONE immediately; V208 CONNECT_IND is scheduled from this.
-    let (end, crc_ok) = loop {
-        let status = radio.rx_state();
-        let now = clock.now_us();
-        if reached(now, expires) {
-            if !LinkRadio::stop(radio, clock) {
-                park();
-            }
-            return None;
-        }
-        if status.done {
-            break (now, status.crc_ok);
-        }
-        if capture.is_none() && status.captured {
-            radio.note_capture(now);
-            capture = Some(now);
-        }
-        let expired = match capture {
-            Some(at) => now.wrapping_sub(at) >= CP_SCAN_CAPTURE_US,
-            None => reached(now, until),
-        };
-        if expired {
-            if !LinkRadio::stop(radio, clock) {
-                park();
-            }
-            return None;
-        }
-    };
-    let len = usize::from(rx.0[1]) + 2;
-    let mut packet = CpScanPacket {
-        len: if crc_ok && len <= 40 { len } else { 0 },
-        crc_ok,
-        peer_chsel: false,
-        peer_addr: [0; 6],
-        peer_random: false,
-        connect_done: None,
-    };
-    let mut late_resolve = None;
-    if crc_ok && len <= 40 {
-        if let Some(init) = initiator.as_deref_mut() {
-            let header = rx.0[0];
-            let adv_random = header & 0x40 != 0;
-            let mut adv_addr = [0u8; 6];
-            adv_addr.copy_from_slice(&rx.0[2..8]);
-            if header & 0x0f == 0 {
-                init_inc(3);
-            }
-            let matched = if init.accept_list {
-                let kind = u8::from(adv_random);
-                let accept = &init.fal[..init.fal_len];
-                if accept.iter().any(|&(k, a)| k & 1 == kind && a == adv_addr) {
-                    true
-                } else if adv_random {
-                    if cp_accept_identity(accept, init.resolved, adv_addr) {
-                        true
-                    } else {
-                        late_resolve = Some(adv_addr);
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                adv_random == init.request.peer_random && adv_addr == init.request.peer_addr
-            };
-            // Arm CONNECT_IND before any slow diag; offset matches ch32v208-central.
-            if header & 0x0f == 0 && matched {
-                packet.peer_chsel = header & 0x20 != 0;
-                packet.peer_addr = adv_addr;
-                packet.peer_random = adv_random;
-                if init.accept_list {
-                    for ind in [0, CP_CONN_IND_CSEL_OFFSET] {
-                        conn_buf.0 .0[ind + 8..ind + 14].copy_from_slice(&adv_addr);
-                        if adv_random {
-                            conn_buf.0 .0[ind] |= 0x80;
-                        } else {
-                            conn_buf.0 .0[ind] &= !0x80;
-                        }
-                    }
-                }
-                let ind = if packet.peer_chsel {
-                    CP_CONN_IND_CSEL_OFFSET
-                } else {
-                    0
-                };
-                init_inc(4);
-                match radio.initiate_tx(
-                    clock,
-                    &conn_buf.0 .0[ind..ind + init.ind_len],
-                    end.wrapping_add(CONNECT_OFFSET_US),
-                ) {
-                    Ok(done) => {
-                        init_inc(5);
-                        packet.connect_done = Some(done);
-                    }
-                    Err(_) => {
-                        init_inc(6);
-                        inc(45);
-                    }
-                }
-            }
-            init_put(7, u32::from(header));
-            init_put(
-                8,
-                u32::from(adv_addr[0])
-                    | u32::from(adv_addr[1]) << 8
-                    | u32::from(adv_addr[2]) << 16
-                    | u32::from(adv_addr[3]) << 24,
-            );
-            init_put(
-                9,
-                u32::from(adv_addr[4]) | u32::from(adv_addr[5]) << 8 | u32::from(adv_random) << 16,
-            );
-        }
-    }
-    if !LinkRadio::stop(radio, clock) {
-        park();
-    }
-    if let (Some(init), Some(address)) = (initiator, late_resolve) {
-        if let Some((kind, identity)) = resolve_accept_identity(address) {
-            init.resolved = Some((address, kind, identity));
-        }
-    }
-    Some(packet)
-}
-
-#[cfg(feature = "cp")]
-fn cp_scan_channel(index: &mut u8) -> u8 {
-    let channel = 37 + *index;
-    *index = (*index + 1) % 3;
-    channel
-}
-
-#[cfg(feature = "cp")]
-#[allow(clippy::too_many_arguments)]
-fn cp_scan_fragment<F: Future>(
-    radio: &mut Ch32v208Radio,
-    clock: &Clock,
-    soft: &mut SoftRunner,
-    rx: &mut DmaBuf<RX_DMA_MIN>,
-    conn_buf: &mut CpConnInd,
-    scan_channel: u8,
-    window_us: u32,
-    used: &[u32],
-    initiator: &mut Option<CpInitiator>,
-    mut app: Pin<&mut F>,
-    app_stats: &host::HostStats,
-    finish: u32,
-) -> CpScan {
-    if reached(clock.now_us(), finish) {
-        return CpScan::Idle;
-    }
-    radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-    if initiator.is_some() && soft.pending_connect().is_none() {
-        *initiator = None;
-    }
-    if initiator.is_none() {
-        if let Some(request) = soft.pending_connect() {
-            if let Some(mut prepared) = cp_prepare_initiator(soft, conn_buf, used, request) {
-                prepared.deadline_us = clock.now_us().wrapping_add(CP_INITIATOR_TIMEOUT_US);
-                *initiator = Some(prepared);
-                put(2, 4);
-            }
-        }
-    }
-    if let Some(init) = initiator.as_ref() {
-        if reached(clock.now_us(), init.deadline_us) {
-            inc(45);
-            init_put(14, init_get(10));
-            init_put(15, init_get(11));
-            init_put(16, init_get(8));
-            init_put(17, init_get(9));
-            let _ = soft.connection_failed(0x3e);
-            soft.clear_pending_connect();
-            *initiator = None;
-        }
-    }
-    radio.set_channel(scan_channel).unwrap();
-    let now = clock.now_us();
-    let until = now.wrapping_add(window_us);
-    let expires = earlier(finish, until.wrapping_add(CP_SCAN_CAPTURE_US));
-    let mut out = CpScan::Idle;
-    if let Some(packet) = cp_receive_scan(
-        radio,
-        clock,
-        rx,
-        conn_buf,
-        until,
-        expires,
-        initiator.as_mut(),
-    ) {
-        if packet.crc_ok && packet.len >= 8 && soft.scan_state().enabled {
-            if let Some(pdu) = wchble::ll::scan::Pdu::parse(&rx.0[..packet.len], true) {
-                if soft.push_adv_report(&pdu, 0) {
-                    put(50, get(50).wrapping_add(1));
-                }
-            }
-        }
-        if let (Some(init), Some(connect_done)) = (initiator.as_ref(), packet.connect_done) {
-            let mut params = init.params;
-            params.chsel = packet.peer_chsel;
-            params.peer_addr = packet.peer_addr;
-            params.peer_random = packet.peer_random;
-            out = CpScan::Connect(params, connect_done);
-        }
-    }
-    if matches!(out, CpScan::Idle) {
-        let until = clock.now_us().wrapping_add(1500);
-        idle(soft, app.as_mut(), app_stats, clock, earlier(finish, until));
-    }
-    out
-}
-
-/// Acknowledge Reset on every bridge.
-#[cfg(feature = "cp")]
-fn cp_finish_reset(soft: &mut SoftRunner) {
-    soft.bridge.reset_finished();
-    for slot in 1..MAX_LINKS {
-        if let Some(bridge) = soft.link_bridge_mut(slot as u8) {
-            bridge.reset_finished();
-        }
-    }
-}
-
-/// First pending radio request across every link slot.
-#[cfg(feature = "cp")]
-fn cp_take_radio_request(soft: &mut SoftRunner) -> Option<RadioRequest> {
-    if let Some(request) = soft.bridge.take_radio_request() {
-        return Some(request);
-    }
-    for slot in 1..MAX_LINKS {
-        if let Some(request) = soft
-            .link_bridge_mut(slot as u8)
-            .and_then(|bridge| bridge.take_radio_request())
-        {
-            return Some(request);
-        }
-    }
-    None
-}
-
-// --- CP RF loop ---
-
-#[cfg(feature = "cp")]
-#[allow(clippy::too_many_arguments)]
-fn cp_loop<F: Future>(
-    radio: &mut Ch32v208Radio,
-    clock: &Clock,
-    soft: &mut SoftRunner,
-    adv_buf: &mut DmaBuf<64>,
-    rsp_buf: &mut DmaBuf<64>,
-    rx: &mut DmaBuf<RX_DMA_MIN>,
-    tx: &mut DmaBuf<MAX_PDU>,
-    conn_buf: &mut CpConnInd,
-    mut app: Pin<&mut F>,
-    app_stats: &host::HostStats,
-    #[cfg(feature = "secure")] store: &mut DualCopyStore<V208Flash>,
-    #[cfg(feature = "secure")] att_store: &mut DualCopyStore<V208Flash>,
-    started: u32,
-    finish: u32,
-) {
-    use wchble::ll::link::central::CentralLink;
-    use wchble::ll::link::cp::CpLink;
-    use wchble::ll::sched::{
-        BackgroundKind, BackgroundWindow, CompleteResult, Decision, EventOutcome, LinkId,
-        LinkTable, WorkId,
-    };
-    const ADV_SPAN_US: u32 = 900;
-    const ADV_EXIT_US: u32 = 160;
-    const SCAN_EXIT_US: u32 = 160;
-    const SWITCH_GUARD_US: u32 = 300;
-
-    let mut links: LinkTable<CpLink<Aes128>, MAX_LINKS> = LinkTable::new(SWITCH_GUARD_US);
-    let mut live: [Option<(LinkId, u32)>; MAX_LINKS] = [None; MAX_LINKS];
-    let mut bg_work: Option<WorkId> = None;
-    let mut bg_is_scan = false;
-    let mut scan_bias = false;
-    let mut adv_channel = 0u8;
-    let mut scan_channel = 0u8;
-    let mut next_adv = started;
-    let mut next_scan = started;
-    let mut initiator: Option<CpInitiator> = None;
-    while !reached(clock.now_us(), finish) {
-        if bg_work.is_none() {
-            let now = clock.now_us();
-            let scan_state = soft.scan_state();
-            let want_scan =
-                scan_state.enabled || soft.pending_connect().is_some() || initiator.is_some();
-            let want_adv = soft.ll.adv.enabled && links.len() < MAX_LINKS;
-            let scan_due = want_scan && reached(now, next_scan);
-            let adv_due = want_adv && reached(now, next_adv);
-            let scan = match (adv_due, scan_due) {
-                (_, false) => false,
-                (false, true) => true,
-                (true, true) => {
-                    scan_bias = !scan_bias;
-                    scan_bias
-                }
-            };
-            if scan_due || adv_due {
-                let start_us = now;
-                let window = if scan {
-                    let span = u32::from(scan_state.window_slots)
-                        .saturating_mul(625)
-                        .max(CP_SCAN_WINDOW_US)
-                        .saturating_add(CP_SCAN_CAPTURE_US + 100);
-                    BackgroundWindow {
-                        kind: BackgroundKind::Scanning,
-                        start_us,
-                        end_us: start_us.wrapping_add(span),
-                        exit_us: SCAN_EXIT_US,
-                        priority: 0,
-                    }
-                } else {
-                    BackgroundWindow {
-                        kind: BackgroundKind::Advertising,
-                        start_us,
-                        end_us: start_us.wrapping_add(ADV_SPAN_US),
-                        exit_us: ADV_EXIT_US,
-                        priority: 0,
-                    }
-                };
-                match links.insert_background(window, now) {
-                    Ok(id) => {
-                        bg_work = Some(id);
-                        bg_is_scan = scan;
-                    }
-                    Err(_) => {
-                        inc(45);
-                        next_scan = now.wrapping_add(1_000);
-                        next_adv = now.wrapping_add(1_000);
-                    }
-                }
-            }
-        }
-        let now = clock.now_us();
-        match links.select(now, finish) {
-            Decision::Run { ticket, .. } => {
-                if links.begin(ticket, now).is_err() {
-                    let _ = links.cancel(ticket);
-                    continue;
-                }
-                let slot = ticket.id().slot();
-                let (control, served, idle_at) = {
-                    let link = links.link_mut(ticket.id()).expect("dispatched link");
-                    let mut host = wchble::hci::link::RunnerHost::for_slot(
-                        slot,
-                        soft,
-                        Extra {
-                            app: app.as_mut(),
-                            app_stats,
-                            clock,
-                            #[cfg(feature = "secure")]
-                            store,
-                            #[cfg(feature = "secure")]
-                            att_store,
-                        },
-                    );
-                    let control =
-                        unsafe { link.step(&mut host, radio, clock, rx, tx, ticket.hard_end_us()) };
-                    let served = link.take_event_served();
-                    (control, served, clock.now_us())
-                };
-                let outcome = EventOutcome::Done {
-                    consumed_event: served,
-                    idle_at_us: idle_at,
-                };
-                match control {
-                    wchble::ll::link::Control::Continue => {
-                        let _ = links.complete(ticket, outcome);
-                    }
-                    wchble::ll::link::Control::Closed(_) => {
-                        let _ = links.complete(ticket, outcome);
-                        let _ = links.remove(ticket.id());
-                        live[usize::from(slot)] = None;
-                        put(2, 2);
-                        next_scan = clock.now_us();
-                        next_adv = clock.now_us();
-                    }
-                    wchble::ll::link::Control::Reset => {
-                        let _ = links.complete(ticket, outcome);
-                        stop(radio, clock);
-                        let _ = links.reset();
-                        live = [None; MAX_LINKS];
-                        initiator = None;
-                        soft.clear_pending_connect();
-                        cp_finish_reset(soft);
-                        soft.reset_radio_stopped();
-                        put(2, 2);
-                        next_scan = clock.now_us();
-                        next_adv = clock.now_us();
-                    }
-                    wchble::ll::link::Control::Finish => break,
-                    wchble::ll::link::Control::StopTimeout => {
-                        let _ = links.complete(ticket, EventOutcome::StopUnconfirmed);
-                        inc(22);
-                        put(2, 0xee);
-                        park();
-                    }
-                }
-            }
-            Decision::RunBackground { ticket, .. } => {
-                if links.begin_background(ticket, now).is_err() {
-                    let _ = links.cancel_background(ticket);
-                    bg_work = None;
-                    inc(45);
-                    next_scan = clock.now_us().wrapping_add(1_000);
-                    next_adv = clock.now_us().wrapping_add(1_000);
-                    continue;
-                }
-                let mut connected = None;
-                if bg_is_scan {
-                    let channel = cp_scan_channel(&mut scan_channel);
-                    let scan_window_us = u32::from(soft.scan_state().window_slots)
-                        .saturating_mul(625)
-                        .max(CP_SCAN_WINDOW_US);
-                    if let CpScan::Connect(params, end) = cp_scan_fragment(
-                        radio,
-                        clock,
-                        soft,
-                        rx,
-                        conn_buf,
-                        channel,
-                        scan_window_us,
-                        &core::array::from_fn::<u32, MAX_LINKS, _>(|i| {
-                            live[i].map_or(0, |(_, aa)| aa)
-                        }),
-                        &mut initiator,
-                        app.as_mut(),
-                        app_stats,
-                        finish,
-                    ) {
-                        connected = Some((params, end));
-                    }
-                } else {
-                    let channel = pp_adv_channel(soft, &mut adv_channel);
-                    match pp_adv_fragment(
-                        radio,
-                        clock,
-                        soft,
-                        channel,
-                        adv_buf,
-                        rsp_buf,
-                        rx,
-                        app.as_mut(),
-                        app_stats,
-                        #[cfg(feature = "secure")]
-                        store,
-                        #[cfg(feature = "secure")]
-                        att_store,
-                        finish,
-                    ) {
-                        PpAdv::Connect(params, end) => connected = Some((params, end)),
-                        PpAdv::Finished => break,
-                        _ => {}
-                    }
-                }
-                let idle_at = clock.now_us();
-                if let Ok(CompleteResult::Overrun { .. }) = links.complete_background(
-                    ticket,
-                    EventOutcome::Done {
-                        consumed_event: false,
-                        idle_at_us: idle_at,
-                    },
-                ) {
-                    inc(34);
-                }
-                bg_work = None;
-                if bg_is_scan {
-                    put(48, get(48).wrapping_add(1));
-                } else {
-                    put(43, get(43).wrapping_add(1));
-                }
-                inc(46);
-                if bg_is_scan {
-                    let interval = u32::from(soft.scan_state().interval_slots)
-                        .saturating_mul(625)
-                        .max(1_000);
-                    next_scan = clock.now_us().wrapping_add(interval);
-                } else {
-                    let interval_us = soft.adv_interval_us();
-                    next_adv = clock.now_us().wrapping_add(interval_us);
-                }
-                if let Some((params, end)) = connected {
-                    if bg_is_scan {
-                        soft.clear_pending_connect();
-                        initiator = None;
-                        radio.set_aa_crc(params.access_addr, params.crc_init);
-                        let central = CentralLink::new(params, end, clock.now_us(), LOCAL_FEATURES);
-                        match links.insert(CpLink::central(central)) {
-                            Ok(id) => {
-                                live[usize::from(id.slot())] = Some((id, params.access_addr));
-                                put(2, 3);
-                            }
-                            Err(_) => {
-                                inc(33);
-                                let _ = soft.connection_failed(0x3e);
-                                put(2, 2);
-                            }
-                        }
-                    } else {
-                        let mut enc_rsp_random = [0u8; 12];
-                        soft.fill_random(&mut enc_rsp_random);
-                        let mut s = Session::new(
-                            params,
-                            soft.ll.adv.chsel,
-                            end,
-                            clock.now_us(),
-                            enc_rsp_random,
-                            LOCAL_FEATURES,
-                        );
-                        if let Some((octets, time)) = soft.suggested_data_length_explicit() {
-                            s.set_suggested_data_length(octets, time);
-                        }
-                        put(49, s.event_start_us());
-                        radio.set_aa_crc(params.access_addr, params.crc_init);
-                        match links.insert(CpLink::peripheral(s)) {
-                            Ok(id) => {
-                                live[usize::from(id.slot())] = Some((id, params.access_addr));
-                                put(2, 3);
-                            }
-                            Err(_) => {
-                                inc(33);
-                                put(2, 2);
-                            }
-                        }
-                    }
-                }
-            }
-            Decision::Skipped { .. } => {
-                inc(47);
-            }
-            Decision::BackgroundMissed { .. } => {
-                bg_work = None;
-                inc(45);
-                next_scan = clock.now_us().wrapping_add(1_000);
-                next_adv = clock.now_us().wrapping_add(1_000);
-            }
-            Decision::Close { id, reason, .. } => {
-                stop(radio, clock);
-                let _ = links.remove(id);
-                live[usize::from(id.slot())] = None;
-                soft.close_link_slot(id.slot(), reason);
-                #[cfg(feature = "secure")]
-                flush_bonds(store, att_store, clock, None);
-                put(2, 2);
-                next_scan = clock.now_us();
-                next_adv = clock.now_us();
-            }
-            Decision::Invalid { id, .. } => {
-                stop(radio, clock);
-                let _ = links.remove(id);
-                live[usize::from(id.slot())] = None;
-                soft.close_link_slot(id.slot(), 0x3e);
-                #[cfg(feature = "secure")]
-                flush_bonds(store, att_store, clock, None);
-                put(2, 2);
-            }
-            Decision::Busy { .. } => {
-                idle(
-                    soft,
-                    app.as_mut(),
-                    app_stats,
-                    clock,
-                    clock.now_us().wrapping_add(100),
-                );
-            }
-            Decision::Idle { until_us } => {
-                #[cfg(feature = "secure")]
-                flush_bonds(store, att_store, clock, None);
-                idle(
-                    soft,
-                    app.as_mut(),
-                    app_stats,
-                    clock,
-                    earlier(finish, until_us),
-                );
-            }
-            Decision::Budget => break,
-            Decision::Faulted => {
-                inc(22);
-                put(2, 0xee);
-                park();
-            }
-            Decision::Exhausted => break,
-        }
-        if links.is_empty() {
-            let request = cp_take_radio_request(soft);
-            if let Some(request) = request {
-                match request {
-                    RadioRequest::Reset => {
-                        stop(radio, clock);
-                        cp_finish_reset(soft);
-                        soft.reset_radio_stopped();
-                        live = [None; MAX_LINKS];
-                        initiator = None;
-                        soft.clear_pending_connect();
-                        put(2, 2);
-                        next_scan = clock.now_us();
-                        next_adv = clock.now_us();
-                    }
-                    RadioRequest::Disconnect { reason } => diag_disconnect(reason),
-                }
-            }
-        }
-    }
-}
-
 // --- Entry point ---
 
 #[entry]
@@ -1891,18 +876,9 @@ fn main() -> ! {
         park();
     }
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
-    // Scheduled CONNECT_IND path; keep initiator RX disarmed like ch32v208-central.
-    #[cfg(feature = "cp")]
-    radio.set_initiator_rx(false);
     stop(&mut radio, &clock);
     let controller = wchble::hci::new();
     let soft = init_soft();
-    // CP: advertise half the physical credit pool.
-    #[cfg(feature = "cp")]
-    soft.set_acl_credits_report(2);
-    #[cfg(feature = "cp")]
-    let peripheral_address = host::PP_RANDOM_ADDRESS;
-    #[cfg(not(feature = "cp"))]
     let peripheral_address = host::RANDOM_ADDRESS;
     #[cfg(feature = "secure")]
     {
@@ -1956,6 +932,10 @@ fn main() -> ! {
     let mut store = DualCopyStore::new(V208Flash::new(), flash::BOND_SLOTS);
     #[cfg(feature = "secure")]
     let mut att_store = DualCopyStore::new(V208Flash::new(), flash::CLIENT_ATT_SLOTS);
+    #[cfg(not(feature = "secure"))]
+    let mut store = ();
+    #[cfg(not(feature = "secure"))]
+    let mut att_store = ();
     #[cfg(feature = "secure")]
     {
         bond::set(0, bond::BOND_MAGIC);
@@ -2049,7 +1029,6 @@ fn main() -> ! {
                 }
             }
             bond::set_rl_expected(bond::boot_bonds());
-            #[cfg(not(feature = "cp"))]
             if local_irk != [0; 16] {
                 privacy_irk = Some(local_irk);
             }
@@ -2057,12 +1036,7 @@ fn main() -> ! {
         bond::set_local_irk(&local_irk);
     }
     let app_stats = host::HostStats::new();
-    #[cfg(feature = "hogp")]
-    hogp::init();
     set_peripheral_address(&peripheral_address);
-    #[cfg(feature = "cp")]
-    let mut app = core::pin::pin!(cp::run(controller, &app_stats));
-    #[cfg(not(feature = "cp"))]
     let mut app = core::pin::pin!(host::run(
         controller,
         &app_stats,
@@ -2073,34 +1047,9 @@ fn main() -> ! {
     let started = clock.now_us();
     let budget = *core::hint::black_box(&RUN_SECONDS) * 1_000_000;
     let finish = started.wrapping_add(budget);
-    #[cfg(not(feature = "cp"))]
     let mut session: Option<Session> = None;
-    #[cfg(not(feature = "cp"))]
     let mut next_adv = started;
     put(2, 2);
-    #[cfg(feature = "cp")]
-    {
-        let conn_buf = CP_CONN_IND.init(CpConnInd(DmaBuf::zeroed()));
-        cp_loop(
-            &mut radio,
-            &clock,
-            &mut *soft,
-            adv_buf,
-            rsp_buf,
-            rx,
-            data,
-            conn_buf,
-            app.as_mut(),
-            &app_stats,
-            #[cfg(feature = "secure")]
-            &mut store,
-            #[cfg(feature = "secure")]
-            &mut att_store,
-            started,
-            finish,
-        );
-    }
-    #[cfg(not(feature = "cp"))]
     while !reached(clock.now_us(), finish) {
         if let Some(s) = session.as_mut() {
             let mut host = wchble::hci::link::RunnerHost::new(
@@ -2109,9 +1058,7 @@ fn main() -> ! {
                     app: app.as_mut(),
                     app_stats: &app_stats,
                     clock: &clock,
-                    #[cfg(feature = "secure")]
                     store: &mut store,
-                    #[cfg(feature = "secure")]
                     att_store: &mut att_store,
                 },
             );
@@ -2150,7 +1097,6 @@ fn main() -> ! {
             }
         }
         let now = clock.now_us();
-        #[cfg(feature = "secure")]
         flush_bonds(&mut store, &mut att_store, &clock, None);
         #[cfg(feature = "privacy")]
         bond::signals().rl_ready.set(
@@ -2205,9 +1151,7 @@ fn main() -> ! {
                         app: app.as_mut(),
                         app_stats: &app_stats,
                         clock: &clock,
-                        #[cfg(feature = "secure")]
                         store: &mut store,
-                        #[cfg(feature = "secure")]
                         att_store: &mut att_store,
                     },
                 );
@@ -2340,7 +1284,6 @@ fn main() -> ! {
         next_adv = clock.now_us().wrapping_add(soft.adv_interval_us());
     }
     stop(&mut radio, &clock);
-    #[cfg(feature = "secure")]
     flush_bonds(&mut store, &mut att_store, &clock, None);
     host_snapshot(&app_stats);
     #[cfg(feature = "privacy")]

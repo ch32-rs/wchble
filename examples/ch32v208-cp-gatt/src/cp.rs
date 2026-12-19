@@ -39,11 +39,11 @@ const TARGET_NAMES: [&[u8]; 3] = [b"wch208-c1", b"wch208-c2", b"wch208-c3"];
 #[cfg(not(feature = "multi-link"))]
 const TARGET_NAMES: [&[u8]; 1] = [TARGET_NAME];
 /// macOS may put the local name in the scan response, which a passive scanner
-/// never requests. The fixtures also advertise a unique 16-bit UUID in the
-/// advertising packet, so match on that for the outbound Central links.
+/// never requests. Plain CP fixtures also advertise a unique 16-bit UUID;
+/// HOGP matches the HID advertiser by name, like CH585.
 #[cfg(feature = "multi-link")]
 const TARGET_UUIDS: [u16; 3] = [0xfff1, 0xfff2, 0xfff3];
-#[cfg(not(feature = "multi-link"))]
+#[cfg(all(not(feature = "multi-link"), not(feature = "hogp")))]
 const TARGET_UUIDS: [u16; 1] = [0xfff1];
 pub const READ_INITIAL: u32 = 0x2a;
 pub const WRITE_VALUE: u32 = 0x2b;
@@ -176,6 +176,7 @@ impl EventHandler for TargetScan<'_> {
             });
             #[cfg(feature = "multi-link")]
             let mut matched_uuid = 0u32;
+            #[cfg(not(feature = "hogp"))]
             if !matched {
                 if let Some(uuid) = TARGET_UUIDS.get(self.target_index.get()).copied() {
                     matched = AdStructure::decode(report.data).any(|ad| match ad {

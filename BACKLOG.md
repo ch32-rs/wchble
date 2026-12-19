@@ -1715,25 +1715,30 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   remain valid: `connect_sent=3`, `first_rx=3`, `create_conn_timeouts=0`, GATT
   `reads=6`/`writes=3`, Host `cycles_completed=3`.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
-  CH585 `hogp` remains the reference.
-- [x] **CP dual-role example (2026-12-16).** `examples/ch32v208-trouble-gatt`
-  ported from CH585, with V208 HAL/clock/radio/flash adaptations and
-  `CONNECT_OFFSET_US=120` initiate. `--features cp` outbound GATT vs Mac
-  `wch208-c1`/`FFF1` is **board-verified** (read/subscribe/write/notify).
-  `--features secure,privacy,cp` links (flash ends `0x06F40C`, ~3 KiB free
-  before `0x70000`; ~35 KiB stack).
-- [ ] **HOGP on V208 is flash-blocked (2026-12-16).** `--features hogp` does
-  not link: the HOGP report-map parser pushes the image past the bond store at
-  `0x70000`. Unblock requires either moving the bond store, shrinking the
-  image, or reducing code size in the HOGP parser. SRAM is fine (~35 KiB).
-- [x] **Multi-link 1P+3C on V208 — SRAM-limited (2026-12-16).** Example
-  `--features multi-link` + `tools/multi_link_run.py` (Mac+Android+CH585
-  peers). SoftRunner (4 bridges) ~32 KiB BSS; `LinkTable<CpLink,4>` ~10.8 KiB;
-  stack free ~26 KiB with a shortened TRACE. Board: Host stays
-  ADVERTISING, `hci_log_len=1`, `rx_arm=0` despite peers advertising — not
-  peer-limited. `LinkTable::new_in_place` added for future `.bss` placement.
-  Do not claim 1P+3C board parity on 64 KiB until SoftRunner/Host fit with
-  real RF. Evidence: `local-docs/results/ch32v208-parity-20261216/multi-link/`.
+  CH585 `hogp` remains the reference. After the 2026-12-19 split,
+  `examples/ch32v208-cp-gatt --features hogp` links (`codegen-units = 1`,
+  flash ends `0x6C4A8`, 15,192 B free). That is not a board result.
+- [x] **CP dual-role example (2026-12-16; split 2026-12-19).** Dual-role now
+  lives in `examples/ch32v208-cp-gatt` (single-link peripheral stays in
+  `examples/ch32v208-trouble-gatt`). Ported from CH585, with V208
+  HAL/clock/radio/flash adaptations and `CONNECT_OFFSET_US=120` initiate.
+  Outbound GATT vs Mac `wch208-c1`/`FFF1` is **board-verified**
+  (read/subscribe/write/notify) on the 2026-12-16 combined image
+  (`--features cp`). Combined `secure,privacy,cp` linked then. The 2026-12-19
+  split (`examples/ch32v208-cp-gatt --features privacy`) links with
+  `codegen-units = 1` (flash ends `0x6A35C`, 23,716 B free). Default 16 CGUs
+  overflowed the bond store by 16 B after unused peripheral `host::run` left
+  the dual-role crate. The split has not been re-run on the board.
+- [x] **Multi-link 1P+3C on V208 — SRAM-limited (2026-12-16).**
+  `examples/ch32v208-cp-gatt --features multi-link` + `tools/multi_link_run.py`
+  (Mac+Android+CH585 peers). SoftRunner (4 bridges) ~32 KiB BSS;
+  `LinkTable<CpLink,4>` ~10.8 KiB; stack free ~26 KiB with a shortened TRACE.
+  Board: Host stays ADVERTISING, `hci_log_len=1`, `rx_arm=0` despite peers
+  advertising — not peer-limited. `LinkTable::new_in_place` added for future
+  `.bss` placement. Do not claim 1P+3C board parity on 64 KiB until
+  SoftRunner/Host fit with real RF. Evidence:
+  `local-docs/results/ch32v208-parity-20261216/multi-link/`. The 2026-12-19
+  crate split has not been re-run on the board.
 - [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
   stay **absent** on both chips; inventory honesty only (see
   `docs/ble-capability-parity.md`). Not a V208-specific gap.
