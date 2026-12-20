@@ -2,15 +2,15 @@ import Foundation
 import CoreBluetooth
 import Darwin
 
-let targetName = "wch585-p4"
 let serviceID = CBUUID(string: "00001000-b0cd-11ec-871f-d45ddf138840")
 let characteristicID = CBUUID(string: "00001001-b0cd-11ec-871f-d45ddf138840")
 let usage = """
 Usage: central [--mode gatt|connect-probe|pp] [--cycles COUNT] [--timeout SECONDS]
                [--hold SECONDS] [--connect-wait SECONDS] [--role N]
-               [--name wch585-p4]
-P4 u32LE GATT test (defaults: mode gatt, 1 cycle, 20-second total timeout).
-Matches the exact advertised local name, then locks its macOS UUID.
+               [--name NAME]
+P4 u32LE GATT test (defaults: mode gatt, 1 cycle, 20-second total timeout,
+name wch585-p4). Matches the exact advertised local name, then locks its
+macOS UUID.
 Each cycle discovers services/characteristics, reads the initial value, writes
 1...3 with read-back, enables notifications, writes 101...110 waiting for both
 write acknowledgement and notification each time, disables notifications,
@@ -45,6 +45,8 @@ struct Options {
     var role = 1
     // connect-probe: how long to wait for an accept/reject callback.
     var connectWait = 8.0
+    // Exact local name to match; override for V208 HID privacy/FAL probes.
+    var name = "wch585-p4"
 
     init(_ arguments: [String]) throws {
         var index = 0
@@ -86,7 +88,10 @@ struct Options {
                 }
                 role = number
             case "--name":
-                guard value == targetName else { throw CLIError("--name must be \(targetName)") }
+                guard !value.isEmpty, value.count <= 31 else {
+                    throw CLIError("--name must be a non-empty BLE local name")
+                }
+                name = value
             default: throw CLIError("unknown option \(flag)")
             }
             index += 2
@@ -152,7 +157,7 @@ final class GATTTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func start() {
-        emit("start", ["name": targetName, "mode": options.mode.rawValue,
+        emit("start", ["name": options.name, "mode": options.mode.rawValue,
                        "role": options.role,
                        "cycles": options.cycles,
                        "timeout_seconds": options.timeout, "hold_seconds": options.hold,
@@ -280,14 +285,14 @@ final class GATTTest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         guard phase == "scanning",
-              advertisementData[CBAdvertisementDataLocalNameKey] as? String == targetName,
+              advertisementData[CBAdvertisementDataLocalNameKey] as? String == options.name,
               lockedID == nil || lockedID == peripheral.identifier else { return }
         lockedID = peripheral.identifier
         target = peripheral
         phase = "connecting"
         connectAt = monotonic()
         central.stopScan()
-        step("connecting", ["local_name": targetName, "rssi": RSSI])
+        step("connecting", ["local_name": options.name, "rssi": RSSI])
         central.connect(peripheral, options: nil)
     }
 

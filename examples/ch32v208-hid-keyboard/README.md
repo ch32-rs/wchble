@@ -24,16 +24,23 @@ cargo build --release --features secure,accept-control # Android rounds, RUN_SEC
 cargo build --release --features secure               # plain secure image
 cargo build --release --features secure,long-run      # 360 s manual window
 cargo build --release --features secure,privacy,rpa-fast
-cargo build --release --features secure,privacy,fal-filter # compile-only
+cargo build --release --features secure,privacy,fal-filter
 cargo build --release --features bond-fault           # storage-fault build
 cargo build --release                                 # plain link, HID table only
 ```
 
 `accept-control` adds the vendor bond-command characteristic (`1A01`) used by
 `tools/bond_wipe.swift`; it is non-default and must never be part of a product
-image. `hot-low.x` places `.highcode` below `0x20000` and asserts that the
-loadable image ends at or before `0x70000`, where the bond/client-ATT stores
-begin. `tools/hid_run.py` validates that layout before flashing.
+image. `hot-low.x` places `.highcode`, `memcpy`, and `memset` below `0x20000`
+and asserts that the loadable image ends at or before `0x70000`, where the
+bond/client-ATT stores begin. `tools/hid_run.py` validates that layout before
+flashing.
+
+Privacy/FAL images publish the encrypted `00001000`/`00001001` fixture used by
+the shared `android-pair` APK, omit Battery/HID from the live GATT table (a
+bonded HOGP keyboard would make Android retain the ACL and block RPA
+rotation), advertise Flags+name only with Unknown appearance, and use static
+address `C1:FF:EE:00:00:42`. HOGP remains in non-privacy secure builds.
 
 ## GATT contract
 
@@ -53,6 +60,7 @@ begin. `tools/hid_run.py` validates that layout before flashing.
 | HID | Boot Keyboard Output | `2A32` | Read + Write + Write Without Response | 1 byte |
 | vendor | Bond control (only `accept-control`) | `00001a01-…` | Write | `DEL!` / `WIPE` / `FALT` |
 | vendor | Report mirror | `00001a02-…` | Read + Notify | diagnostic copy of the 8-byte HID input report |
+| vendor (privacy only) | Encrypted u32 fixture | `00001000` / `00001001` | Read + Write + Notify | init `0`; android-pair writes `43` |
 
 The 63-byte report map, PnP/battery sample values, encryption-required report
 and CCCD permissions, and the `2A4A`/`2A4B` no-encryption exception follow the
@@ -160,8 +168,47 @@ uses that serial. Recorded 2026-12-16 on `ch32v208-parity`:
   `CATT_STATS.restore_ok=1`, `reports_sent=58`, `encrypted_tx=89`, `errors=[]`
   (`…/hid-android-app-preserve/`).
 
+## Privacy / FAL rounds
+
+```sh
+# RPA rotate + bonded reconnect (wipe the phone bond first)
+cargo build --release --features secure,privacy,rpa-fast
+python3 examples/ch32v208-hid-keyboard/tools/privacy_run.py \
+  --out local-docs/results/<privacy-dir> --mode privacy \
+  --pair-tap 786,2121 --preserve-bond
+
+# FAL refuse unbonded Mac, then phone reconnect (Mac must not know wch208-hid)
+cargo build --release --features secure,privacy,fal-filter
+python3 examples/ch32v208-hid-keyboard/tools/privacy_run.py \
+  --out local-docs/results/<fal-dir> --mode fal \
+  --preserve-bond --expect-irk-fingerprint <fp-from-privacy> \
+  --pair-tap 786,2121
+```
+
+Offline: `python3 -m unittest discover -s examples/ch32v208-hid-keyboard/tools -p 'test_privacy_run.py'`.
+
+Board evidence (2026-12-16, probe `7E238F0602BE`, CPH2411; original image
+`d888e5d`):
+
+- Privacy `rpa-fast`: `privacy_rotation_ok`, 2 connections, IRK fingerprint
+  persisted, smoke restored (`…/privacy/rpa-fast-2/`, bond-preserved
+  `…/privacy/rpa-fast-bond/`).
+- FAL `fal-filter`: Mac connect-probe silent refuse, `rejected_not_listed=26`,
+  filter policy 2, phone `reconnect_encrypted_read_write_ok`, fingerprint
+  match (`…/fal/filter-1/`).
+
+Re-run 2026-12-20 after the `9d0056f` privacy CCCD snapshot fix, same probe
+and phone, using images rebuilt at `7f104bb` (review `hot-low.x`
+memcpy/memset placement):
+
+- Privacy `rpa-fast`: `privacy_rotation_ok`, 2 connections, IRK fingerprint
+  `00f5887f`, `tx_late=0`, smoke restored
+  (`local-docs/results/ch32v208-pr61-review-20261220/privacy/rpa-fast-1/`).
+- FAL `fal-filter`: Mac connect-probe silent refuse, `rejected_not_listed=31`,
+  filter policy 2, phone `reconnect_encrypted_read_write_ok`, fingerprint
+  match (`…/fal/filter-1/`).
+
 Unverified on V208: iOS (not a HOGP host), the long-run 360 s manual window,
-`privacy`/`fal-filter`/`bond-fault` runtime paths (build-only here), and
-sniffer-level ATT byte decoding. The macOS client's ~31 s link after the app
-disconnect is macOS system-HID persistence, not a V208 stall; the runner reads
-counters only after the finite budget.
+`bond-fault` runtime, and sniffer-level ATT byte decoding. The macOS client's
+~31 s link after the app disconnect is macOS system-HID persistence, not a
+V208 stall; the runner reads counters only after the finite budget.

@@ -1,0 +1,62 @@
+[workspace]
+
+[package]
+name = "ch32v208-cp-gatt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+secure = [
+    "trouble-host/security",
+    "dep:embassy-crypto",
+    "dep:embassy-crypto-rustcrypto",
+]
+privacy = ["secure"]
+# One-shot acceptance image: 360 s, 5 s RPA, storage-fault injection.
+acceptance = ["secure", "wchble/storage-fault"]
+# D1 HOGP central against a real HID device. Reuses the dual-role Host.
+hogp = ["privacy", "wchble/hogp"]
+# X3.5b: one Peripheral link plus three Central links (MAX_LINKS=4).
+multi-link = ["wchble/multi-link"]
+
+[dependencies]
+ch32-hal = { path = "../../../ch32-hal", features = [
+    "ch32v208wbu6",
+    "memory-x",
+    "rt",
+], default-features = false }
+# No `small-ram`: dual-role needs ≥2 link slots.
+wchble = { path = "../..", features = ["ch32v208", "controller"] }
+qingke-rt = "0.8"
+qingke = "0.8"
+panic-halt = "1.0"
+static_cell = "2.1"
+critical-section = "1"
+trouble-host = { path = "../../../trouble/host", default-features = false, features = [
+    "peripheral",
+    "central",
+    "scan",
+    "gatt",
+    "default-packet-pool",
+    "default-packet-pool-mtu-128",
+] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", default-features = false, features = ["tick-hz-1_000_000"] }
+embassy-time-driver = { version = "0.2" }
+heapless = "0.9"
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
+
+[profile.release]
+strip = false
+lto = true
+# Default 16 CGUs leave the privacy image 16 B over the bond store.
+codegen-units = 1
+opt-level = 3
