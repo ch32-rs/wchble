@@ -21,7 +21,16 @@ pub const UART_TX_UUID: Uuid =
 
 // Bond-store identity; the live CP table uses `PP_RANDOM_ADDRESS`.
 pub const RANDOM_ADDRESS: [u8; 6] = [0x28, 0x00, 0x00, 0xee, 0xff, 0xc1];
+// `acceptance` adds characteristic 1002, so that image gets its own identity.
+#[cfg(feature = "acceptance")]
+pub const PP_RANDOM_ADDRESS: [u8; 6] = [0x2b, 0x00, 0x00, 0xee, 0xff, 0xc1];
+#[cfg(not(feature = "acceptance"))]
 pub const PP_RANDOM_ADDRESS: [u8; 6] = [0x2a, 0x00, 0x00, 0xee, 0xff, 0xc1];
+
+/// Test-only delete/wipe/fault command characteristic (`acceptance` only).
+#[cfg(feature = "acceptance")]
+pub const BOND_CONTROL_UUID: Uuid =
+    Uuid::new_long(0x00001002_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 
 pub const X1_STATS_WORDS: usize = 24;
 pub const X1_MAGIC_INDEX: usize = 0;

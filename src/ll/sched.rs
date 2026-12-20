@@ -474,7 +474,9 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         }
     }
 
-    /// Build into `dst` without a full-size `Self` temporary (V208 multi-link).
+    /// Build into `dst` without a full-size `Self` temporary.
+    ///
+    /// V208 `ch32v208-cp-gatt` `cp_loop` places the table in `.bss` this way.
     ///
     /// # Safety
     /// `dst` must be writable and uninitialised (or unused) for `Self`.

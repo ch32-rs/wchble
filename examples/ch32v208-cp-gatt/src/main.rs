@@ -78,6 +78,10 @@ static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 #[repr(align(32))]
 struct CpConnInd(DmaBuf<128>);
 static CP_CONN_IND: StaticCell<CpConnInd> = StaticCell::new();
+/// Four-slot table is ~10.8 KiB; keep it off the `cp_loop` stack.
+static CP_LINKS: StaticCell<
+    wchble::ll::sched::LinkTable<wchble::ll::link::cp::CpLink<Aes128>, MAX_LINKS>,
+> = StaticCell::new();
 
 #[no_mangle]
 #[used]
@@ -827,8 +831,25 @@ fn idle<F: Future>(
             inc(63);
         }
         let took = clock.now_us().wrapping_sub(before);
-        if took > get(61) {
-            put(61, took);
+        // Pairing-window polls may hold LESC P-256; boot polls with no live
+        // link cannot starve a connection, so they are not measured.
+        #[cfg(feature = "secure")]
+        let pairing = crate::cp::pairing_window();
+        #[cfg(not(feature = "secure"))]
+        let pairing = false;
+        #[cfg(feature = "secure")]
+        if soft.any_link_connected() {
+            let slot = if pairing { 60 } else { 61 };
+            if took > get(slot) {
+                put(slot, took);
+            }
+        }
+        #[cfg(not(feature = "secure"))]
+        {
+            let _ = pairing;
+            if took > get(61) {
+                put(61, took);
+            }
         }
         if took > 100_000 {
             diag_put(DIAG_SLOW_POLLS, diag_get(DIAG_SLOW_POLLS).wrapping_add(1));
@@ -1470,7 +1491,14 @@ fn cp_loop<F: Future>(
     const SCAN_EXIT_US: u32 = 160;
     const SWITCH_GUARD_US: u32 = 300;
 
-    let mut links: LinkTable<CpLink<Aes128>, MAX_LINKS> = LinkTable::new(SWITCH_GUARD_US);
+    let links = {
+        let dst = CP_LINKS.uninit().as_mut_ptr();
+        // SAFETY: `CP_LINKS` is uninit static storage; `cp_loop` runs once.
+        unsafe {
+            LinkTable::<CpLink<Aes128>, MAX_LINKS>::new_in_place(dst, SWITCH_GUARD_US);
+            &mut *dst
+        }
+    };
     let mut live: [Option<(LinkId, u32)>; MAX_LINKS] = [None; MAX_LINKS];
     let mut bg_work: Option<WorkId> = None;
     let mut bg_is_scan = false;

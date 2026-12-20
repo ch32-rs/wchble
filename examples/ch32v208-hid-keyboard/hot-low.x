@@ -6,6 +6,8 @@ SECTIONS
     .highcode_low : ALIGN(4)
     {
         *(.highcode .highcode.*)
+        *(.text.memcpy .text.memset)
+        *(.text.*compiler_builtins*3mem*)
         . = ALIGN(4);
     } >FLASH AT>FLASH
 

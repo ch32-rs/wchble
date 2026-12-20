@@ -1716,8 +1716,10 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   `reads=6`/`writes=3`, Host `cycles_completed=3`.
 - [ ] **HOGP / LESC central on V208.** No encrypted Central board role yet;
   CH585 `hogp` remains the reference. After the 2026-12-19 split,
-  `examples/ch32v208-cp-gatt --features hogp` links (`codegen-units = 1`,
-  flash ends `0x6C4A8`, 15,192 B free). That is not a board result.
+  `examples/ch32v208-cp-gatt --features hogp` builds/links (binary)
+  (`codegen-units = 1`, flash ends `0x6C108`, 16,120 B free). Board not
+  verified. HOGP scans for fixture name `wch208-h1`; in-tree HID advertises
+  `wch208-hid`.
 - [x] **CP dual-role example (2026-12-16; split 2026-12-19).** Dual-role now
   lives in `examples/ch32v208-cp-gatt` (single-link peripheral stays in
   `examples/ch32v208-trouble-gatt`). Ported from CH585, with V208
@@ -1726,7 +1728,7 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   (read/subscribe/write/notify) on the 2026-12-16 combined image
   (`--features cp`). Combined `secure,privacy,cp` linked then. The 2026-12-19
   split (`examples/ch32v208-cp-gatt --features privacy`) links with
-  `codegen-units = 1` (flash ends `0x6A35C`, 23,716 B free). Default 16 CGUs
+  `codegen-units = 1` (flash ends `0x6A124`, 24,284 B free). Default 16 CGUs
   overflowed the bond store by 16 B after unused peripheral `host::run` left
   the dual-role crate. The split has not been re-run on the board.
 - [x] **Multi-link 1P+3C on V208 — SRAM-limited (2026-12-16).**
@@ -1734,22 +1736,26 @@ session). Evidence root: `local-docs/results/ch32v208-parity-20261216/`.
   (Mac+Android+CH585 peers). SoftRunner (4 bridges) ~32 KiB BSS;
   `LinkTable<CpLink,4>` ~10.8 KiB; stack free ~26 KiB with a shortened TRACE.
   Board: Host stays ADVERTISING, `hci_log_len=1`, `rx_arm=0` despite peers
-  advertising — not peer-limited. `LinkTable::new_in_place` added for future
-  `.bss` placement. Do not claim 1P+3C board parity on 64 KiB until
+  advertising — not peer-limited. `cp_loop` now places `LinkTable` in `.bss`
+  via `new_in_place`. Do not claim 1P+3C board parity on 64 KiB until
   SoftRunner/Host fit with real RF. Evidence:
   `local-docs/results/ch32v208-parity-20261216/multi-link/`. The 2026-12-19
   crate split has not been re-run on the board.
 - [x] **Phase 5 profiles** (HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest)
   stay **absent** on both chips; inventory honesty only (see
   `docs/ble-capability-parity.md`). Not a V208-specific gap.
-- [x] **Host privacy / RPA / FAL board round on V208** (2026-12-16).
+- [x] **Host privacy / RPA / FAL board round on V208** (2026-12-16;
+  re-run 2026-12-20).
   `examples/ch32v208-hid-keyboard` privacy images publish encrypted
   `1000`/`1001` for `android-pair`, omit live HOGP so Android releases the ACL,
   and `tools/privacy_run.py` gates the same `evaluate_privacy` /
   `evaluate_fal` helpers as CH585. Board PASS: `privacy_rotation_ok` under
   `secure,privacy,rpa-fast`; FAL refuse + bonded reconnect under
-  `secure,privacy,fal-filter` (probe `7E238F0602BE`, CPH2411). Evidence under
-  `local-docs/results/ch32v208-parity-20261216/privacy/` and `fal/`.
+  `secure,privacy,fal-filter` (probe `7E238F0602BE`, CPH2411). The 2026-12-20
+  re-run used images built after the `9d0056f` privacy CCCD snapshot fix and
+  the review `hot-low.x` memcpy/memset placement. Evidence under
+  `local-docs/results/ch32v208-parity-20261216/privacy/`, `fal/`, and
+  `local-docs/results/ch32v208-pr61-review-20261220/`.
 
 ## Explicitly outside this milestone
 

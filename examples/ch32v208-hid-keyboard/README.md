@@ -31,9 +31,10 @@ cargo build --release                                 # plain link, HID table on
 
 `accept-control` adds the vendor bond-command characteristic (`1A01`) used by
 `tools/bond_wipe.swift`; it is non-default and must never be part of a product
-image. `hot-low.x` places `.highcode` below `0x20000` and asserts that the
-loadable image ends at or before `0x70000`, where the bond/client-ATT stores
-begin. `tools/hid_run.py` validates that layout before flashing.
+image. `hot-low.x` places `.highcode`, `memcpy`, and `memset` below `0x20000`
+and asserts that the loadable image ends at or before `0x70000`, where the
+bond/client-ATT stores begin. `tools/hid_run.py` validates that layout before
+flashing.
 
 Privacy/FAL images publish the encrypted `00001000`/`00001001` fixture used by
 the shared `android-pair` APK, omit Battery/HID from the live GATT table (a
@@ -186,12 +187,24 @@ python3 examples/ch32v208-hid-keyboard/tools/privacy_run.py \
 
 Offline: `python3 -m unittest discover -s examples/ch32v208-hid-keyboard/tools -p 'test_privacy_run.py'`.
 
-Board evidence (2026-12-16, probe `7E238F0602BE`, CPH2411):
+Board evidence (2026-12-16, probe `7E238F0602BE`, CPH2411; original image
+`d888e5d`):
 
 - Privacy `rpa-fast`: `privacy_rotation_ok`, 2 connections, IRK fingerprint
   persisted, smoke restored (`…/privacy/rpa-fast-2/`, bond-preserved
   `…/privacy/rpa-fast-bond/`).
 - FAL `fal-filter`: Mac connect-probe silent refuse, `rejected_not_listed=26`,
+  filter policy 2, phone `reconnect_encrypted_read_write_ok`, fingerprint
+  match (`…/fal/filter-1/`).
+
+Re-run 2026-12-20 after the `9d0056f` privacy CCCD snapshot fix, same probe
+and phone, using images rebuilt with the review `hot-low.x` memcpy/memset
+placement:
+
+- Privacy `rpa-fast`: `privacy_rotation_ok`, 2 connections, IRK fingerprint
+  `00f5887f`, `tx_late=0`, smoke restored
+  (`local-docs/results/ch32v208-pr61-review-20261220/privacy/rpa-fast-1/`).
+- FAL `fal-filter`: Mac connect-probe silent refuse, `rejected_not_listed=31`,
   filter policy 2, phone `reconnect_encrypted_read_write_ok`, fingerprint
   match (`…/fal/filter-1/`).
 

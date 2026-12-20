@@ -40,7 +40,8 @@ const TARGET_NAMES: [&[u8]; 3] = [b"wch208-c1", b"wch208-c2", b"wch208-c3"];
 const TARGET_NAMES: [&[u8]; 1] = [TARGET_NAME];
 /// macOS may put the local name in the scan response, which a passive scanner
 /// never requests. Plain CP fixtures also advertise a unique 16-bit UUID;
-/// HOGP matches the HID advertiser by name, like CH585.
+/// HOGP matches the scripted HID fixture by name (`wch208-h1`), like CH585.
+/// In-tree `ch32v208-hid-keyboard` advertises `wch208-hid` and is not that fixture.
 #[cfg(feature = "multi-link")]
 const TARGET_UUIDS: [u16; 3] = [0xfff1, 0xfff2, 0xfff3];
 #[cfg(all(not(feature = "multi-link"), not(feature = "hogp")))]
@@ -69,7 +70,6 @@ const RECOVERY_ROUNDS: u32 = 2;
 
 /// Polls inside the window may hold the Host for the LESC P-256 work.
 #[cfg(feature = "secure")]
-#[allow(dead_code)]
 pub fn pairing_window() -> bool {
     PAIRING_WINDOW.load(Ordering::Relaxed)
 }
@@ -253,9 +253,11 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
     let mut central = stack.central();
 
     let mut storage = [0u8; 4];
+    #[cfg(feature = "acceptance")]
+    let mut control_storage = [0u8; 4];
     let mut uart_rx_storage = [0u8; 4];
     let mut uart_tx_storage = [0u8; 4];
-    let mut table: AttributeTable<'_, NoopRawMutex, 24> = AttributeTable::new();
+    let mut table: AttributeTable<'_, NoopRawMutex, 32> = AttributeTable::new();
     let mut gap = table.add_service(Service::new(0x1800u16));
     gap.add_characteristic_ro(0x2a00u16, host::LOCAL_NAME);
     gap.add_characteristic_ro(0x2a01u16, &[0u8, 0]);
@@ -271,6 +273,16 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
             ],
             0u32,
             &mut storage,
+        )
+        .build();
+    // Unauthenticated lab commands: DEL! / WIPE / FALT. Acceptance images only.
+    #[cfg(feature = "acceptance")]
+    let control: Characteristic<[u8; 4]> = service
+        .add_characteristic(
+            host::BOND_CONTROL_UUID,
+            &[CharacteristicProp::Write],
+            [0u8; 4],
+            &mut control_storage,
         )
         .build();
     service.build();
@@ -292,7 +304,7 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
         )
         .build();
     uart.build();
-    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 24, 2>::new(table);
+    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 32, 2>::new(table);
 
     #[cfg(feature = "secure")]
     let mut irks = [None; BOND_CAPACITY];
@@ -316,7 +328,18 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
             let connection = accept(&mut peripheral, &server).await;
             stats.inc(host::STAT_CONNECTIONS);
             stats.phase(host::PHASE_CONNECTED);
-            serve(&value, &uart_rx, &uart_tx, &connection, None, stats).await;
+            serve(
+                &value,
+                &uart_rx,
+                &uart_tx,
+                &connection,
+                None,
+                stats,
+                &stack,
+                #[cfg(feature = "acceptance")]
+                &control,
+            )
+            .await;
             stats.inc(host::STAT_DISCONNECTS);
         }
     };
@@ -329,7 +352,17 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
             stats.phase(host::PHASE_CONNECTED);
             let second = match select(
                 accept(&mut peripheral, &server),
-                serve(&value, &uart_rx, &uart_tx, &first, None, stats),
+                serve(
+                    &value,
+                    &uart_rx,
+                    &uart_tx,
+                    &first,
+                    None,
+                    stats,
+                    &stack,
+                    #[cfg(feature = "acceptance")]
+                    &control,
+                ),
             )
             .await
             {
@@ -341,19 +374,61 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
             };
             stats.inc(host::STAT_CONNECTIONS);
             match select(
-                serve(&value, &uart_rx, &uart_tx, &first, Some(&second), stats),
-                serve(&value, &uart_rx, &uart_tx, &second, Some(&first), stats),
+                serve(
+                    &value,
+                    &uart_rx,
+                    &uart_tx,
+                    &first,
+                    Some(&second),
+                    stats,
+                    &stack,
+                    #[cfg(feature = "acceptance")]
+                    &control,
+                ),
+                serve(
+                    &value,
+                    &uart_rx,
+                    &uart_tx,
+                    &second,
+                    Some(&first),
+                    stats,
+                    &stack,
+                    #[cfg(feature = "acceptance")]
+                    &control,
+                ),
             )
             .await
             {
                 Either::First(()) => {
                     stats.inc(host::STAT_DISCONNECTS);
-                    serve(&value, &uart_rx, &uart_tx, &second, None, stats).await;
+                    serve(
+                        &value,
+                        &uart_rx,
+                        &uart_tx,
+                        &second,
+                        None,
+                        stats,
+                        &stack,
+                        #[cfg(feature = "acceptance")]
+                        &control,
+                    )
+                    .await;
                     stats.inc(host::STAT_DISCONNECTS);
                 }
                 Either::Second(()) => {
                     stats.inc(host::STAT_DISCONNECTS);
-                    serve(&value, &uart_rx, &uart_tx, &first, None, stats).await;
+                    serve(
+                        &value,
+                        &uart_rx,
+                        &uart_tx,
+                        &first,
+                        None,
+                        stats,
+                        &stack,
+                        #[cfg(feature = "acceptance")]
+                        &control,
+                    )
+                    .await;
                     stats.inc(host::STAT_DISCONNECTS);
                 }
             }
@@ -378,7 +453,7 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
 
 async fn accept<'d, 's, C: Controller>(
     peripheral: &mut Peripheral<'d, C, DefaultPacketPool>,
-    server: &'s AttributeServer<'_, NoopRawMutex, DefaultPacketPool, 24, 2>,
+    server: &'s AttributeServer<'_, NoopRawMutex, DefaultPacketPool, 32, 2>,
 ) -> GattConnection<'d, 's, DefaultPacketPool> {
     let mut adv_data = [0u8; 14];
     adv_data[..3].copy_from_slice(&[0x02, 0x01, 0x06]);
@@ -408,12 +483,23 @@ async fn serve<P: PacketPool>(
     connection: &GattConnection<'_, '_, P>,
     peer: Option<&GattConnection<'_, '_, P>>,
     stats: &HostStats,
+    #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))] stack: &Stack<
+        '_,
+        wchble::hci::SoftController,
+        DefaultPacketPool,
+    >,
+    #[cfg(feature = "acceptance")] control: &Characteristic<[u8; 4]>,
 ) {
     loop {
         match connection.next().await {
             GattConnectionEvent::Disconnected { .. } => return,
             GattConnectionEvent::Gatt { event } => {
                 let mut updated = None;
+                #[cfg(feature = "acceptance")]
+                let wrote_control = matches!(
+                    &event,
+                    GattEvent::Write(write) if write.handle() == control.handle
+                );
                 let reply = match &event {
                     GattEvent::Write(write) if write.handle() == value.handle => {
                         stats.inc(host::STAT_WRITES);
@@ -445,9 +531,54 @@ async fn serve<P: PacketPool>(
                         stats.inc(host::STAT_NOTIFICATIONS);
                     }
                 }
+                #[cfg(feature = "acceptance")]
+                if wrote_control {
+                    if let Ok(command) = connection.get(control) {
+                        apply_bond_control(stack, &command);
+                    }
+                }
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(feature = "acceptance")]
+fn apply_bond_control(
+    stack: &Stack<'_, wchble::hci::SoftController, DefaultPacketPool>,
+    command: &[u8; 4],
+) {
+    crate::bond::bump(crate::bond::STAT_CONTROL_WRITES);
+    match command {
+        b"DEL!" => {
+            crate::bond::bump(crate::bond::STAT_CLEAR_REQUESTS);
+            remove_all_bonds(stack);
+            crate::bond::set_rl_expected(&[]);
+            crate::bond::signals().discard_pending();
+            crate::bond::signals().delete.set(true);
+        }
+        b"WIPE" => {
+            remove_all_bonds(stack);
+            crate::bond::set_rl_expected(&[]);
+            crate::bond::signals().discard_pending();
+            crate::bond::signals().wipe.set(true);
+        }
+        b"FALT" => crate::bond::signals().fault.set(true),
+        _ => crate::bond::bump(crate::bond::STAT_MALFORMED_CONTROL_WRITES),
+    }
+}
+
+#[cfg(feature = "acceptance")]
+fn remove_all_bonds(stack: &Stack<'_, wchble::hci::SoftController, DefaultPacketPool>) {
+    let identities = stack.with_bond_information(|bonds| {
+        let mut list = heapless::Vec::<Identity, BOND_CAPACITY>::new();
+        for bond in bonds {
+            let _ = list.push(bond.identity);
+        }
+        list
+    });
+    for identity in identities {
+        let _ = stack.remove_bond_information(identity);
     }
 }
 

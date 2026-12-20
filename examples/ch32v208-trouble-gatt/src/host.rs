@@ -31,7 +31,16 @@ pub const UART_TX_UUID: Uuid =
 
 // V208 identities — different from CH585 so peers never confuse the two.
 // S3 fixes the address: the bond store answers the peer's old LTK.
+// `acceptance` adds characteristic 1002, so that image gets its own identity.
+#[cfg(feature = "acceptance")]
+pub const RANDOM_ADDRESS: [u8; 6] = [0x29, 0x00, 0x00, 0xee, 0xff, 0xc1];
+#[cfg(not(feature = "acceptance"))]
 pub const RANDOM_ADDRESS: [u8; 6] = [0x28, 0x00, 0x00, 0xee, 0xff, 0xc1];
+
+/// Test-only delete/wipe/fault command characteristic (`acceptance` only).
+#[cfg(feature = "acceptance")]
+pub const BOND_CONTROL_UUID: Uuid =
+    Uuid::new_long(0x00001002_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 
 #[cfg(feature = "secure")]
 const BOND_CAPACITY: usize = crate::bond::MAX_BONDS;
@@ -228,14 +237,29 @@ pub async fn run(
             Err(_) => crate::bond::bump(crate::bond::STAT_ADD_BOND_FAIL),
         }
     }
+    #[cfg(feature = "acceptance")]
+    let remove_all_bonds = || {
+        let identities = stack.with_bond_information(|bonds| {
+            let mut list = heapless::Vec::<Identity, BOND_CAPACITY>::new();
+            for bond in bonds {
+                let _ = list.push(bond.identity);
+            }
+            list
+        });
+        for identity in identities {
+            let _ = stack.remove_bond_information(identity);
+        }
+    };
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
     let appearance = [0u8, 0];
     let mut storage = [0u8; 4];
+    #[cfg(feature = "acceptance")]
+    let mut control_storage = [0u8; 4];
     let mut uart_rx_storage = [0u8; 4];
     let mut uart_tx_storage = [0u8; 4];
-    let mut table: AttributeTable<'_, NoopRawMutex, 24> = AttributeTable::new();
+    let mut table: AttributeTable<'_, NoopRawMutex, 32> = AttributeTable::new();
     let mut gap = table.add_service(Service::new(0x1800u16));
     gap.add_characteristic_ro(0x2a00u16, LOCAL_NAME);
     gap.add_characteristic_ro(0x2a01u16, &appearance);
@@ -263,6 +287,16 @@ pub async fn run(
         .read_permission(VALUE_PERMISSION)
         .write_permission(VALUE_PERMISSION)
         .build();
+    // Unauthenticated lab commands: DEL! / WIPE / FALT. Acceptance images only.
+    #[cfg(feature = "acceptance")]
+    let control: Characteristic<[u8; 4]> = vendor
+        .add_characteristic(
+            BOND_CONTROL_UUID,
+            &[CharacteristicProp::Write],
+            [0u8; 4],
+            &mut control_storage,
+        )
+        .build();
     vendor.build();
 
     let mut uart = table.add_service(Service::new(UART_SERVICE_UUID));
@@ -283,7 +317,7 @@ pub async fn run(
         )
         .build();
     uart.build();
-    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 24, 1>::new(table);
+    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 32, 1>::new(table);
 
     let runner_task = async {
         use core::fmt::Write;
@@ -428,6 +462,8 @@ pub async fn run(
                     GattConnectionEvent::Gatt { event } => {
                         let mut wrote_value = false;
                         let mut wrote_uart = false;
+                        #[cfg(feature = "acceptance")]
+                        let mut wrote_control = false;
                         match &event {
                             GattEvent::Read(event) if event.handle() == value.handle => {
                                 stats.inc(STAT_READS);
@@ -437,6 +473,10 @@ pub async fn run(
                             }
                             GattEvent::Write(event) if event.handle() == uart_rx.handle => {
                                 wrote_uart = true;
+                            }
+                            #[cfg(feature = "acceptance")]
+                            GattEvent::Write(event) if event.handle() == control.handle => {
+                                wrote_control = true;
                             }
                             _ => stats.inc(STAT_OTHER),
                         }
@@ -490,6 +530,33 @@ pub async fn run(
                                     Ok(()) => stats.inc(STAT_UART_NOTIFICATIONS),
                                     Err(_) => stats.error(12),
                                 }
+                            }
+                        }
+                        #[cfg(feature = "acceptance")]
+                        if wrote_control {
+                            let command = match connection.get(&control) {
+                                Ok(command) => command,
+                                Err(_) => fatal(stats, 17).await,
+                            };
+                            crate::bond::bump(crate::bond::STAT_CONTROL_WRITES);
+                            match &command {
+                                b"DEL!" => {
+                                    crate::bond::bump(crate::bond::STAT_CLEAR_REQUESTS);
+                                    remove_all_bonds();
+                                    crate::bond::set_rl_expected(&[]);
+                                    crate::bond::signals().discard_pending();
+                                    crate::client_att::clear_shadow(&mut att_shadow);
+                                    crate::bond::signals().delete.set(true);
+                                }
+                                b"WIPE" => {
+                                    remove_all_bonds();
+                                    crate::bond::set_rl_expected(&[]);
+                                    crate::bond::signals().discard_pending();
+                                    crate::client_att::clear_shadow(&mut att_shadow);
+                                    crate::bond::signals().wipe.set(true);
+                                }
+                                b"FALT" => crate::bond::signals().fault.set(true),
+                                _ => crate::bond::bump(crate::bond::STAT_MALFORMED_CONTROL_WRITES),
                             }
                         }
                     }

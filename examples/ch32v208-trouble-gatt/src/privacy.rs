@@ -125,7 +125,7 @@ pub fn note_connection(soft: &SoftRunner) {
     }
 }
 
-/// Publish the 23-word block read over SWD after a finite run.
+/// Publish the 24-word block read over SWD after a finite run.
 pub fn publish(soft: &SoftRunner) {
     let stats = soft.privacy_stats();
     // SAFETY: single-threaded.

@@ -803,8 +803,28 @@ fn idle<F: Future>(
             inc(63);
         }
         let took = clock.now_us().wrapping_sub(before);
-        if took > get(61) {
-            put(61, took);
+        // Pairing-window polls may hold LESC P-256; boot polls with no live
+        // link cannot starve a connection, so they are not measured.
+        #[cfg(feature = "secure")]
+        let pairing = matches!(
+            stats.word(host::STAT_SECURITY),
+            host::SECURITY_REQUESTED | host::SECURITY_PAIRED
+        );
+        #[cfg(not(feature = "secure"))]
+        let pairing = false;
+        #[cfg(feature = "secure")]
+        if soft.any_link_connected() {
+            let slot = if pairing { 60 } else { 61 };
+            if took > get(slot) {
+                put(slot, took);
+            }
+        }
+        #[cfg(not(feature = "secure"))]
+        {
+            let _ = pairing;
+            if took > get(61) {
+                put(61, took);
+            }
         }
         if took > 100_000 {
             diag_put(DIAG_SLOW_POLLS, diag_get(DIAG_SLOW_POLLS).wrapping_add(1));

@@ -56,6 +56,19 @@ PROBE = io.PROBE
 NM = io.NM
 
 
+def _fixture_events(rows):
+    return [row.get('event') for row in rows]
+
+
+def _is_ch585_fixture(rows):
+    return any(row.get('source') == 'ch585' for row in rows)
+
+
+def _is_android_fixture(rows):
+    events = set(_fixture_events(rows))
+    return 'cccd_write' in events or 'connected' in events
+
+
 def evaluate_host(host, stats, fixtures, inbound, outbound_only=False):
     errors = []
     phase, connections, disconnects = host[0], host[1], host[2]
@@ -90,18 +103,27 @@ def evaluate_host(host, stats, fixtures, inbound, outbound_only=False):
     if stats[CONNECT_FAIL] != 0:
         errors.append(f'CONNECT_FAIL={stats[CONNECT_FAIL]}')
     for name, rows in fixtures.items():
-        events = [row.get('event') for row in rows]
+        events = _fixture_events(rows)
         if 'advertising' not in events:
             errors.append(f'{name} never advertised')
-        if name.startswith('wch208-c') and 'subscribed' not in events and 'write' not in events:
-            # Android fixture uses different event names; Mac requires both.
-            if not any(row.get('event') == 'advertising' for row in rows):
-                errors.append(f'{name} missing advertising evidence')
+            continue
+        if _is_ch585_fixture(rows):
+            # Board peer has no JSONL GATT transcript; SCAN_MATCH covers discovery.
+            continue
+        if 'write' not in events:
+            errors.append(f'{name} saw no write')
+        if _is_android_fixture(rows):
+            if 'cccd_write' not in events and 'connected' not in events:
+                errors.append(f'{name} saw no Android connection evidence')
+        elif 'subscribed' not in events:
+            errors.append(f'{name} saw no central subscription')
     if not outbound_only:
         if inbound.get('event') != 'summary':
             errors.append('the inbound macOS central has no completion summary')
         elif inbound.get('exit_code') != 0:
             errors.append(f'inbound central exit_code={inbound.get("exit_code")}')
+        elif inbound.get('cycles_completed', 0) < 1:
+            errors.append('the inbound macOS central completed no GATT cycle')
     return errors
 
 
