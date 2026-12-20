@@ -1017,7 +1017,8 @@ impl Ch573Radio {
     /// Shared by [`Radio::tx_basic`] (adds the cleanup tail) and
     /// [`Self::tx_then_listen`] (arms RX instead). The BLE lines are masked
     /// on success and stay masked.
-    // CH573-only backend: keep the TX window in `.highcode` under `small-ram`.
+    // Keep the TX window in `.highcode` on every CH573 build, `small-ram`
+    // included; this module is only compiled with `feature = "ch573"`.
     #[cfg_attr(
         all(
             target_arch = "riscv32",

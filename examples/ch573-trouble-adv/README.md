@@ -52,7 +52,10 @@ wlink -d 1a86:8010:5CED8F06E1D2 --chip CH57X \
 
 After a `wlink` program, convert the ELF and compare a flash read-back.
 `rust-objcopy` ships with the Rust toolchain
-(`$(rustc --print sysroot)/lib/rustlib/<host>/bin/rust-objcopy`):
+(`$(rustc --print sysroot)/lib/rustlib/<host>/bin/rust-objcopy`).
+`wlink dump` halts the core and rounds the length up to a multiple of four
+bytes, so compare only the image length and reset afterwards; the board does
+not advertise again until it runs:
 
 ```sh
 rust-objcopy -O binary \
@@ -61,7 +64,8 @@ rust-objcopy -O binary \
 LEN=$(wc -c < /tmp/ch573-trouble-adv.bin | tr -d ' ')
 wlink -d 1a86:8010:5CED8F06E1D2 --chip CH57X dump 0x0 "$LEN" \
   -o /tmp/ch573-trouble-adv.readback.bin
-cmp /tmp/ch573-trouble-adv.bin /tmp/ch573-trouble-adv.readback.bin
+cmp -n "$LEN" /tmp/ch573-trouble-adv.bin /tmp/ch573-trouble-adv.readback.bin
+wlink -d 1a86:8010:5CED8F06E1D2 reset run
 ```
 
 When the preflight path is healthy, it remains the verify gate. Run this

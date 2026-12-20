@@ -681,7 +681,9 @@ async fn advertise_task(
                     Ok(connection) => {
                         stat(16, 3);
                         let Ok(gatt) = connection.with_attribute_server(server) else {
+                            // Dropping `connection` disconnects.
                             stat(16, 5);
+                            Timer::after(Duration::from_millis(100)).await;
                             continue;
                         };
                         loop {
@@ -722,7 +724,14 @@ async fn advertise_task(
                                                 gatt_add(3);
                                             }
                                         }
-                                        Err(_) => gatt_add(3),
+                                        Err(_) => {
+                                            // Like the other Host examples,
+                                            // treat a failed accept as fatal:
+                                            // leave the session so the link drops.
+                                            gatt_add(3);
+                                            gatt_add(5);
+                                            break;
+                                        }
                                     }
                                 }
                                 GattConnectionEvent::RequestConnectionParams(request) => {

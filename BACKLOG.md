@@ -268,8 +268,9 @@ bounded and does not include security or multi-role work.
   a passing small-ram suite does not establish equivalent coverage. The 54
   two-slot scheduler tests and two two-slot link tests are also gated
   (`not(feature = "small-ram")`). After restoring the three HCI packet-capacity
-  tests that PR #62 had gated, `--features ch585,controller --lib` is 601
-  passed and `--features ch585,controller,small-ram --lib` /
+  tests that PR #62 had gated, `--features ch585,controller --lib` is 602
+  passed (601 before the rebase onto `main` @ `9d536be`, which added one
+  scheduler test) and `--features ch585,controller,small-ram --lib` /
   `--features ch32v208,controller,small-ram --lib` are 507 passed (255-byte
   `small-ram`). CH573 128-byte bounds cannot run as host lib tests with
   `ch573` (RISC-V asm); they are covered by
