@@ -198,8 +198,8 @@ Board evidence (2026-12-16, probe `7E238F0602BE`, CPH2411; original image
   match (`…/fal/filter-1/`).
 
 Re-run 2026-12-20 after the `9d0056f` privacy CCCD snapshot fix, same probe
-and phone, using images rebuilt with the review `hot-low.x` memcpy/memset
-placement:
+and phone, using images rebuilt at `7f104bb` (review `hot-low.x`
+memcpy/memset placement):
 
 - Privacy `rpa-fast`: `privacy_rotation_ok`, 2 connections, IRK fingerprint
   `00f5887f`, `tx_late=0`, smoke restored
