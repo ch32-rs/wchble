@@ -33,9 +33,9 @@ const HCI_COMMAND_DISALLOWED: u8 = 0x0c;
 const HCI_UNKNOWN_CONNECTION: u8 = 0x02;
 /// `LE Read Periodic Advertiser List Size` return value.
 const PERIODIC_LIST_SIZE: [u8; 1] = [PERIODIC_LIST_MAX as u8];
-/// Periodic report data cap: 255-byte event packet minus the 10-byte header
+/// Periodic report data cap: the HCI packet minus the 10-byte header
 /// (event code, length, subevent, handle[2], tx_power, rssi, cte, status, data_len).
-const PERIODIC_REPORT_DATA_MAX: usize = 245;
+const PERIODIC_REPORT_DATA_MAX: usize = transport::HCI_PACKET_CAPACITY - 10;
 /// Memory capacity exceeded (resolving or filter accept list full).
 const HCI_MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 /// Unsupported Feature or Parameter Value.
@@ -166,9 +166,10 @@ struct PeriodicListEntry {
 /// device address matches one already reported (§4.4.3.5; payload ignored).
 const DEDUP_SLOTS: usize = 4;
 
-/// AdvData octets one extended report can carry: the packet holds 255 octets,
-/// the event header takes 2 and the fixed report prefix 26.
-const EXT_REPORT_DATA_MAX: usize = 255 - 2 - 26;
+/// AdvData octets one extended report can carry: the packet holds
+/// `HCI_PACKET_CAPACITY` octets, the event header takes 2 and the fixed
+/// report prefix 26.
+const EXT_REPORT_DATA_MAX: usize = transport::HCI_PACKET_CAPACITY - 2 - 26;
 
 /// Legacy reports use `sid = NO_ADI`; extended reports use the ADI's SID.
 const NO_ADI: u8 = 0xff;
@@ -3732,6 +3733,10 @@ mod tests {
     }
 
     fn inject_cmd(opcode: u16, params: &[u8]) {
+        assert!(
+            params.len() <= transport::HCI_PACKET_CAPACITY.saturating_sub(3),
+            "HCI command exceeds packet capacity"
+        );
         let mut bytes = [0u8; transport::HCI_PACKET_CAPACITY];
         bytes[0..2].copy_from_slice(&opcode.to_le_bytes());
         bytes[2] = params.len() as u8;
@@ -3923,7 +3928,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
     fn ext_adv_data_operations_overflow_and_did_rotation() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -3960,15 +3964,40 @@ mod tests {
             assert_eq!(runner.ll.ext_adv.data_len, 2);
             assert_ne!(runner.ll.ext_adv.did, did_before);
 
-            // 240 + 6 exceeds the single-AUX limit of 245.
-            let mut big = [0u8; 244];
-            big[0] = 0;
-            big[1] = 3;
-            big[2] = 0;
-            big[3] = 240;
-            inject_cmd(0x2037, &big);
-            runner.serve_one().await;
-            expect_command_complete(0x2037, HCI_SUCCESS, &[]);
+            // 240 + 6 exceeds the single-AUX limit of 245. Fragment when one
+            // HCI command cannot carry 240 data octets.
+            let max_chunk = transport::HCI_PACKET_CAPACITY.saturating_sub(7);
+            if 240 <= max_chunk {
+                let mut big = std::vec![0u8; 244];
+                big[0] = 0;
+                big[1] = 3;
+                big[2] = 0;
+                big[3] = 240;
+                inject_cmd(0x2037, &big);
+                runner.serve_one().await;
+                expect_command_complete(0x2037, HCI_SUCCESS, &[]);
+            } else {
+                let mut remaining = 240usize;
+                let mut first = true;
+                while remaining > 0 {
+                    let chunk = remaining.min(max_chunk);
+                    remaining -= chunk;
+                    let mut frag = std::vec![0u8; 4 + chunk];
+                    frag[0] = 0;
+                    frag[1] = if first {
+                        0x01
+                    } else if remaining == 0 {
+                        0x02
+                    } else {
+                        0x00
+                    };
+                    frag[3] = chunk as u8;
+                    inject_cmd(0x2037, &frag);
+                    runner.serve_one().await;
+                    expect_command_complete(0x2037, HCI_SUCCESS, &[]);
+                    first = false;
+                }
+            }
             inject_cmd(0x2037, &[0, 0, 0, 6, 1, 2, 3, 4, 5, 6]);
             runner.serve_one().await;
             expect_command_complete(0x2037, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
@@ -4279,6 +4308,7 @@ mod tests {
     }
 
     fn acl(handle: u16, pb: u16, data: &[u8]) -> Packet {
+        assert!(4 + data.len() <= transport::HCI_PACKET_CAPACITY);
         let mut packet = Packet::empty(PacketKind::AclData);
         packet.bytes[..2].copy_from_slice(&(handle | (pb << 12)).to_le_bytes());
         packet.bytes[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
@@ -4393,7 +4423,15 @@ mod tests {
         pollster::block_on(async {
             inject_cmd(0x2002, &[]);
             runner.serve_one().await;
-            expect_command_complete(0x2002, HCI_SUCCESS, &[0xfb, 0, ACL_CREDITS]);
+            expect_command_complete(
+                0x2002,
+                HCI_SUCCESS,
+                &[
+                    ACL_DATA_PACKET_LENGTH as u8,
+                    (ACL_DATA_PACKET_LENGTH >> 8) as u8,
+                    ACL_CREDITS,
+                ],
+            );
 
             inject_cmd(0x2003, &[]);
             runner.serve_one().await;
@@ -4418,7 +4456,18 @@ mod tests {
 
             inject_cmd(0x2060, &[]);
             runner.serve_one().await;
-            expect_command_complete(0x2060, HCI_SUCCESS, &[0xfb, 0, ACL_CREDITS, 0, 0, 0]);
+            expect_command_complete(
+                0x2060,
+                HCI_SUCCESS,
+                &[
+                    ACL_DATA_PACKET_LENGTH as u8,
+                    (ACL_DATA_PACKET_LENGTH >> 8) as u8,
+                    ACL_CREDITS,
+                    0,
+                    0,
+                    0,
+                ],
+            );
 
             inject_cmd(0x2023, &[]);
             runner.serve_one().await;
@@ -7871,7 +7920,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
     fn ext_scan_report_truncates_oversized_data() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -7887,10 +7935,96 @@ mod tests {
         assert!(runner.pump_once());
         let packet = transport::try_receive_controller_packet().unwrap();
         let p = packet.payload();
-        assert_eq!(p[1], 253);
+        assert_eq!(p[1] as usize, 26 + EXT_REPORT_DATA_MAX);
+        assert_eq!(packet.len, transport::HCI_PACKET_CAPACITY);
         assert_eq!(p[4] & 0x60, 0x40, "data status = truncated");
         assert_eq!(p[27], EXT_REPORT_DATA_MAX as u8);
         assert!(p[28..].iter().all(|&b| b == 0xab));
+        assert_eq!(p[28..].len(), EXT_REPORT_DATA_MAX);
+    }
+
+    #[test]
+    fn report_data_caps_follow_hci_packet_capacity() {
+        assert_eq!(EXT_REPORT_DATA_MAX, transport::HCI_PACKET_CAPACITY - 28);
+        assert_eq!(
+            PERIODIC_REPORT_DATA_MAX,
+            transport::HCI_PACKET_CAPACITY - 10
+        );
+        if transport::HCI_PACKET_CAPACITY == 128 {
+            assert_eq!(EXT_REPORT_DATA_MAX, 100);
+            assert_eq!(PERIODIC_REPORT_DATA_MAX, 118);
+        }
+    }
+
+    #[test]
+    fn report_data_fits_or_truncates_at_packet_capacity() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, false);
+
+        let fit = std::vec![0xcd; EXT_REPORT_DATA_MAX];
+        let primary_dma = ext_primary(0x1123, [0x19, 0x14, 0x00]);
+        let aux_dma = ext_aux(0x1123, [1; 6], &fit);
+        let primary = scan::Pdu::parse(&primary_dma[..9], true).unwrap();
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &fit)));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(packet.len, transport::HCI_PACKET_CAPACITY);
+        assert_eq!(p[4] & 0x60, 0, "data status = complete");
+        assert_eq!(p[27] as usize, EXT_REPORT_DATA_MAX);
+        assert_eq!(&p[28..], fit.as_slice());
+
+        transport::drain_channels_for_test();
+        let over = std::vec![0xcd; EXT_REPORT_DATA_MAX + 1];
+        let aux_dma = ext_aux(0x1123, [1; 6], &over);
+        let aux = scan::Pdu::parse(&aux_dma, true).unwrap();
+        assert!(runner.push_ext_adv_report(&ext_report(&primary, &aux, &over)));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(packet.len, transport::HCI_PACKET_CAPACITY);
+        assert_eq!(p[4] & 0x60, 0x40, "data status = truncated");
+        assert_eq!(p[27] as usize, EXT_REPORT_DATA_MAX);
+
+        transport::drain_channels_for_test();
+        periodic_event_mask(&mut runner);
+        let addr = [0xc1, 0xff, 0xee, 0, 0, 0x2a];
+        let mut params = [0u8; 14];
+        params[1] = 5;
+        params[2] = 1;
+        params[3..9].copy_from_slice(&addr);
+        params[11..13].copy_from_slice(&0x0064u16.to_le_bytes());
+        pollster::block_on(async {
+            inject_cmd(0x2044, &params);
+            runner.serve_one().await;
+            expect_command_status(0x2044, HCI_SUCCESS);
+        });
+        let request = runner.pending_create_sync().unwrap();
+        assert!(runner.sync_established(0, 0x0041, &request, 2, 80, 3, None));
+        assert!(runner.pump_once());
+        let _ = transport::try_receive_controller_packet().unwrap();
+
+        let fit = std::vec![0x5a; PERIODIC_REPORT_DATA_MAX];
+        assert!(runner.push_periodic_report(-4, -50, 0xff, 0, &fit));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(packet.len, 10 + PERIODIC_REPORT_DATA_MAX);
+        assert_eq!(p[8], 0, "data status = complete");
+        assert_eq!(p[9] as usize, PERIODIC_REPORT_DATA_MAX);
+        assert_eq!(&p[10..], fit.as_slice());
+
+        let over = std::vec![0x5a; PERIODIC_REPORT_DATA_MAX + 1];
+        assert!(runner.push_periodic_report(-4, -50, 0xff, 0, &over));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(packet.len, 10 + PERIODIC_REPORT_DATA_MAX);
+        assert_eq!(p[8], 0x02, "data status = truncated");
+        assert_eq!(p[9] as usize, PERIODIC_REPORT_DATA_MAX);
     }
 
     #[test]
@@ -8233,7 +8367,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
     fn periodic_adv_data_operations_and_capacity() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -8252,15 +8385,28 @@ mod tests {
             inject_cmd(0x203f, &[0, 0, 2, 4, 5]);
             runner.serve_one().await;
             expect_command_complete(0x203f, HCI_SUCCESS, &[]);
-            let mut big = std::vec![0u8; 3 + 249];
+            let mut stored = 5usize;
+            let max_chunk = transport::HCI_PACKET_CAPACITY.saturating_sub(6);
+            while stored + max_chunk <= 250 {
+                let mut fill = std::vec![0u8; 3 + max_chunk];
+                fill[0] = 0;
+                fill[1] = 0x00;
+                fill[2] = max_chunk as u8;
+                inject_cmd(0x203f, &fill);
+                runner.serve_one().await;
+                expect_command_complete(0x203f, HCI_SUCCESS, &[]);
+                stored += max_chunk;
+            }
+            let overflow = 250 - stored + 1;
+            let mut big = std::vec![0u8; 3 + overflow];
             big[0] = 0;
-            big[1] = 0x00; // Intermediate: 5 + 249 > 250
-            big[2] = 249;
+            big[1] = 0x00;
+            big[2] = overflow as u8;
             inject_cmd(0x203f, &big);
             runner.serve_one().await;
             expect_command_complete(0x203f, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
+            assert_eq!(runner.ll.periodic.data_len, stored);
         });
-        assert_eq!(runner.ll.periodic.data_len, 5);
         assert_eq!(&runner.ll.periodic.data[..5], &[1, 2, 3, 4, 5]);
     }
 
@@ -8377,6 +8523,18 @@ mod tests {
         assert_eq!(rep.tx_power, -4);
         assert_eq!(rep.rssi, -50);
         assert_eq!(rep.data, &[1, 2, 3]);
+
+        // Oversized periodic data is truncated to one HCI event packet.
+        let oversized = [0x5a; 250];
+        assert!(runner.push_periodic_report(-4, -50, 0xff, 0, &oversized));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[2], 0x0f);
+        assert_eq!(packet.len, 10 + PERIODIC_REPORT_DATA_MAX);
+        assert_eq!(p[8], 0x02, "data status = truncated");
+        assert_eq!(p[9] as usize, PERIODIC_REPORT_DATA_MAX);
+        assert!(p[10..].iter().all(|&b| b == 0x5a));
 
         pollster::block_on(async {
             inject_cmd(0x2059, &[0x41, 0, 0x02]);

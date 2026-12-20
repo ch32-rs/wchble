@@ -103,15 +103,18 @@ static GAP_APPEARANCE: [u8; 2] = [0, 0];
 
 // RAM-readable diagnostics: probe-rs read the symbol after halting.
 // 0 stage, 1 poll iters, 2 adv_enabled, 3 pdu len, 4 tx ok, 5 tx err,
-// 6 bursts, 7 last HCI failure, 8..16 newest HCI commands, 16 host state.
+// 6 bursts, 7 last HCI failure, 8..15 newest HCI commands, 16 host state.
 // 17 panic marker, 18..22 panic location, 23..29 stack-pointer probes,
-// 37..39 task spawn failures, 50..58 CONNECT_IND facts, 59 map[4],
+// 37/39 controller/advertise spawn failures, 46/47 session loop/continue,
+// 50..58 CONNECT_IND facts, 59 map[4],
 // 60/61 event-0 arm and post-arm offset from the anchor (us, signed),
 // 62 executor wake lateness (us, signed), 63 miss time offset from anchor.
+// 64..66 host control/rx/tx spawn failures, 67..69 host task state
+// (1=entered, 2=run returned), 70 SCAN_REQ validate fail, 71 SCAN_RSP build miss.
 // CONNECT_IND_POLL_LAG is a separate symbol (µs subtracted from poll end).
 #[no_mangle]
 #[used]
-pub static P5STATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+pub static P5STATS: [AtomicU32; 72] = [const { AtomicU32::new(0) }; 72];
 
 /// Anchor of the event the engine is about to serve, for trace offsets.
 static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
@@ -538,10 +541,10 @@ async fn controller_task(
                                     SCAN_RSP_ERR.fetch_add(1, Ordering::Relaxed);
                                 }
                             } else {
-                                stat_add(47); // build_scan_rsp None
+                                stat_add(71); // build_scan_rsp None
                             }
                         } else {
-                            stat_add(46); // SCAN_REQ failed validate
+                            stat_add(70); // SCAN_REQ failed validate
                         }
                     } else {
                         // Any other advertising-channel PDU.
@@ -604,10 +607,10 @@ async fn controller_task(
 async fn host_control_task(
     mut control: ControlRunner<'static, wchble::hci::SoftController, DefaultPacketPool>,
 ) -> ! {
-    // Slot 38: 1=entered, 2=run returned (should not).
-    stat(38, 1);
+    // Slot 67: 1=entered, 2=run returned (should not).
+    stat(67, 1);
     let _ = control.run().await;
-    stat(38, 2);
+    stat(67, 2);
     loop {
         Timer::after(Duration::from_secs(1)).await;
     }
@@ -617,9 +620,9 @@ async fn host_control_task(
 async fn host_rx_task(
     mut rx: RxRunner<'static, wchble::hci::SoftController, DefaultPacketPool>,
 ) -> ! {
-    stat(37, 1);
+    stat(68, 1);
     let _ = rx.run().await;
-    stat(37, 2);
+    stat(68, 2);
     loop {
         Timer::after(Duration::from_secs(1)).await;
     }
@@ -629,9 +632,9 @@ async fn host_rx_task(
 async fn host_tx_task(
     mut tx: TxRunner<'static, wchble::hci::SoftController, DefaultPacketPool>,
 ) -> ! {
-    stat(39, 1);
+    stat(69, 1);
     let _ = tx.run().await;
-    stat(39, 2);
+    stat(69, 2);
     loop {
         Timer::after(Duration::from_secs(1)).await;
     }
@@ -655,8 +658,8 @@ async fn advertise_task(
     ];
 
     let mut params = AdvertisementParameters::default();
-    // 50 ms: denser than 100 ms for Android LOW_LATENCY scan windows; still
-    // within Core legacy advertising interval limits.
+    // Requested 50 ms; the radio task then adds 0-10 ms advDelay (about
+    // 50-60 ms). Denser than 100 ms for Android LOW_LATENCY scan windows.
     params.interval_min = Duration::from_millis(50);
     params.interval_max = Duration::from_millis(50);
     params.own_addr_kind = Some(AddrKind::RANDOM);
@@ -688,28 +691,44 @@ async fn advertise_task(
                                     break;
                                 }
                                 GattConnectionEvent::Gatt { event } => {
-                                    let mut updated = None;
+                                    let mut pending_read = false;
+                                    let mut pending_write = None;
                                     match &event {
                                         GattEvent::Read(read) if read.handle() == value.handle => {
-                                            gatt_add(0);
+                                            pending_read = true;
                                         }
                                         GattEvent::Write(write)
                                             if write.handle() == value.handle =>
                                         {
-                                            gatt_add(1);
-                                            updated = write.value(value).ok();
+                                            pending_write = Some((
+                                                write.validate(0, 4).is_ok(),
+                                                write.value(value).ok(),
+                                            ));
                                         }
-                                        _ => gatt_add(3),
+                                        _ => {}
                                     }
-                                    if let Ok(reply) = event.accept() {
-                                        let _ = reply.send().await;
-                                    }
-                                    if let Some(v) = updated {
-                                        gatt_stat(4, v);
-                                        if value.notify(&gatt, &v, false).await.is_ok() {
-                                            gatt_add(2);
+                                    match event.accept() {
+                                        Ok(reply) => {
+                                            let _ = reply.send().await;
+                                            if pending_read {
+                                                gatt_add(0);
+                                            } else if let Some((true, Some(v))) = pending_write {
+                                                gatt_add(1);
+                                                gatt_stat(4, v);
+                                                if value.notify(&gatt, &v, false).await.is_ok() {
+                                                    gatt_add(2);
+                                                }
+                                            } else {
+                                                gatt_add(3);
+                                            }
                                         }
+                                        Err(_) => gatt_add(3),
                                     }
+                                }
+                                GattConnectionEvent::RequestConnectionParams(request) => {
+                                    // Peripheral-only: `accept` needs `central`
+                                    // or `connection-params-update`.
+                                    let _ = request.reject(&stack).await;
                                 }
                                 _ => {}
                             }
@@ -837,15 +856,15 @@ async fn main(spawner: Spawner) -> ! {
     let (host_rx, host_control, host_tx) = stack.runner().split();
     match host_control_task(host_control) {
         Ok(token) => spawner.spawn(token),
-        Err(_) => stat(38, 2),
+        Err(_) => stat(64, 1),
     }
     match host_rx_task(host_rx) {
         Ok(token) => spawner.spawn(token),
-        Err(_) => stat(38, 3),
+        Err(_) => stat(65, 1),
     }
     match host_tx_task(host_tx) {
         Ok(token) => spawner.spawn(token),
-        Err(_) => stat(38, 4),
+        Err(_) => stat(66, 1),
     }
     match advertise_task(stack, gatt_server, gatt_value) {
         Ok(token) => spawner.spawn(token),

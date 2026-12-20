@@ -20,9 +20,16 @@ HCI `0x3E` / `FAILED_ESTABLISHMENT` while the board accepted the link. Do not
 pull the full RF hot set into `.highcode` on this 18 KiB part — stack collapses
 and advertising stops.
 
-`small-ram` HCI packets are capped at 128 bytes (and the controller→host ring
-at one slot) so the 18 KiB SRAM still leaves enough system stack for Trouble's
-`gatt` feature during Host init.
+CH573 `small-ram` HCI packets are capped at 128 bytes so the 18 KiB SRAM
+still leaves enough system stack for Trouble's `gatt` feature during Host
+init. The controller→host ring stays at two slots. Other `small-ram` targets
+keep the 255-byte HCI ceiling. `LE Read Buffer Size` still advertises a
+251-octet ACL payload; a 4-octet HCI ACL header plus payload must fit the
+128-byte transport, so this CH573 build can carry at most 124 ACL payload
+octets. The example uses Trouble MTU 27, so that ceiling is unused here.
+The 2026-12-17 GATT image without the TX `.highcode` carve-out recorded
+about 6 KiB of remaining stack; the 2026-12-18 Android GATT image with that
+carve-out recorded about 4.1 KiB.
 
 ## Build and flash
 
@@ -35,19 +42,43 @@ shasum -a 256 target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv
 ```
 
 Prefer `wlink` to program this board (`probe-rs download` has left images
-silent / not advertising in 2026-12-18 sessions):
+silent / not advertising in 2026-12-18 sessions). `wlink flash` programs
+flash and does not verify the image:
 
 ```sh
 wlink -d 1a86:8010:5CED8F06E1D2 --chip CH57X \
   flash target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv
 ```
 
-Preflight verify + `probe-rs reset` remain available when that path is healthy.
+After a `wlink` program, convert the ELF and compare a flash read-back.
+`rust-objcopy` ships with the Rust toolchain
+(`$(rustc --print sysroot)/lib/rustlib/<host>/bin/rust-objcopy`):
+
+```sh
+rust-objcopy -O binary \
+  target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv \
+  /tmp/ch573-trouble-adv.bin
+LEN=$(wc -c < /tmp/ch573-trouble-adv.bin | tr -d ' ')
+wlink -d 1a86:8010:5CED8F06E1D2 --chip CH57X dump 0x0 "$LEN" \
+  -o /tmp/ch573-trouble-adv.readback.bin
+cmp /tmp/ch573-trouble-adv.bin /tmp/ch573-trouble-adv.readback.bin
+```
+
+When the preflight path is healthy, it remains the verify gate. Run this
+from the repository root after the example build:
+
+```sh
+tools/ch5xx-preflight/target/release/ch5xx-preflight --chip CH573 \
+  --probe 1a86:8010:5CED8F06E1D2 \
+  --verify examples/ch573-trouble-adv/target/riscv32imac-unknown-none-elf/release/ch573-trouble-adv
+probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
+```
 
 ## What to expect
 
 - The device advertises as `C2:FF:EE:00:00:75` (static random, complete local
-  name `ch573-p5` in both ADV and SCAN_RSP) at 50 ms on channels 37/38/39.
+  name `ch573-p5` in both ADV and SCAN_RSP) at a 50 ms requested interval
+  plus 0–10 ms advertising delay (about 50–60 ms) on channels 37/38/39.
 - macOS CoreBluetooth can connect, discover `0xFFF0` / `0xFFF1`, read, write,
   subscribe, and receive a notification of the written value. A 2026-12-17
   image (`34f658a5…`) completed that path; board `GATTSTATS` showed read=1,
@@ -64,8 +95,11 @@ Preflight verify + `probe-rs reset` remain available when that path is healthy.
 `P5STATS` and `GATTSTATS` are readable with `probe-rs read` (addresses from
 `nm`), but a read halts the core: always run `probe-rs reset` afterwards or
 the board stops advertising. Useful `P5STATS` slots: 16 (host state), 31
-(close reason), 32/33 (CONNECT_IND count/parse), 48 (events served), 52–56
-(interval/win offset/AA/CRC init/hop), 60/61 (event-0 arm offsets, signed µs).
+(close reason), 32/33 (CONNECT_IND count/parse), 37/39 (controller/advertise
+spawn failures), 46/47 (session loop / continue), 48 (events served), 52–56
+(interval/win offset/AA/CRC init/hop), 60/61 (event-0 arm offsets, signed µs),
+64–66 (host control/rx/tx spawn failures), 67–69 (host task state), 70/71
+(SCAN_REQ validate fail / SCAN_RSP build miss).
 `GATTSTATS`: 0 reads, 1 writes, 2 notifies, 3 other ATT, 4 last written u32,
 5 GATT disconnects.
 
@@ -75,6 +109,7 @@ the board stops advertising. Useful `P5STATS` slots: 16 (host state), 31
 - Android advertisement visibility and the minimal unencrypted GATT path above
   are board-verified on CPH2411; reconnection and deadline expiry remain open.
 - Some earlier runs panicked after a board-side disconnect when consuming
-  `Connection::next()` without an attribute server; the GATT path uses
-  `GattConnection::next()` instead. Reconnection and deadline expiry have not
-  been verified on hardware.
+  `Connection::next()` without an attribute server. The cause is still
+  unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution
+  open. The GATT path uses `GattConnection::next()` instead. Reconnection and
+  deadline expiry have not been verified on hardware.

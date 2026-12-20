@@ -10,9 +10,11 @@ use super::transport::{self, LinkKey, Packet};
 /// Maximum Host ACL payload advertised through `LE Read Buffer Size`: the
 /// DLE on-air maximum of 251 octets. The Host may still hand over smaller
 /// packets, and the LL fragments them to the negotiated on-air length.
+/// A 4-octet ACL header plus payload must still fit `HCI_PACKET_CAPACITY`
+/// (128 on CH573 `small-ram`, 255 otherwise).
 pub const ACL_DATA_PACKET_LENGTH: usize = 251;
 /// Per-link rings sized for a Host and Controller on a small MCU; every slot
-/// holds a 260-byte HCI packet, so the defaults cost about 7 KiB per link.
+/// holds one HCI packet (`HCI_PACKET_CAPACITY` octets).
 #[cfg(feature = "small-ram")]
 pub const ACL_CREDITS: usize = 1;
 #[cfg(not(feature = "small-ram"))]
@@ -989,10 +991,14 @@ fn shift<const N: usize>(queue: &mut [Option<Packet>; N]) {
 
 pub(crate) fn event_packet(code: u8, parameters: &[u8]) -> Packet {
     let mut packet = Packet::empty(PacketKind::Event);
+    // Event packets are two header octets plus parameters; never write past
+    // the configured HCI ceiling.
+    let max = transport::HCI_PACKET_CAPACITY.saturating_sub(2);
+    let n = parameters.len().min(max);
     packet.bytes[0] = code;
-    packet.bytes[1] = parameters.len() as u8;
-    packet.bytes[2..2 + parameters.len()].copy_from_slice(parameters);
-    packet.len = 2 + parameters.len();
+    packet.bytes[1] = n as u8;
+    packet.bytes[2..2 + n].copy_from_slice(&parameters[..n]);
+    packet.len = 2 + n;
     packet
 }
 

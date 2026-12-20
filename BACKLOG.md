@@ -225,7 +225,7 @@ bounded and does not include security or multi-role work.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
   - 2026-12-17 (branch `ch573-p5-rebase`): macOS CoreBluetooth completed
     service discovery, read, write and notify on image `34f658a5…` (custom
-    `0xFFF0`/`0xFFF1`; `small-ram` HCI packet ceiling 128). Board
+    `0xFFF0`/`0xFFF1`; CH573 `small-ram` HCI packet ceiling 128). Board
     `GATTSTATS` read=1 write=1 notify=1 last `0x44332211`, close 0x13.
     Evidence: `local-docs/results/ch573-p5-clue1-20261217/` (local).
   - **2026-12-18 (branch `ch573-p5-rebase`):** Android CPH2411 completed the
@@ -243,8 +243,10 @@ bounded and does not include security or multi-role work.
     `connection_manager::set_link_credits`. Fix: `runner.split()` into three
     embassy tasks. Enabling Trouble `gatt` then overflowed the ~4 KiB system
     stack during HCI init (no-LTO panic in `hci/transport.rs` `payload`);
-    `small-ram` now uses `HCI_PACKET_CAPACITY=128` and a one-slot
-    controller→host ring so ~6 KiB stack remains. Mac A/B: `CONNECT_IND_POLL_LAG`
+    CH573 `small-ram` now uses `HCI_PACKET_CAPACITY=128` (other `small-ram`
+    targets keep 255) and a two-slot controller→host ring. The 2026-12-17
+    GATT image recorded ~6 KiB remaining stack; the later TX `.highcode`
+    Android image recorded ~4.1 KiB. Mac A/B: `CONNECT_IND_POLL_LAG`
     30 and 0 both held ~8 s — lag defaults to 0. Evidence:
     `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection and
     deadline expiry remain open.
@@ -265,8 +267,16 @@ bounded and does not include security or multi-role work.
   Some default-profile tests for these behaviors are gated in small-ram;
   a passing small-ram suite does not establish equivalent coverage. The 54
   two-slot scheduler tests and two two-slot link tests are also gated
-  (`not(feature = "small-ram")`); `--features ch585,controller,small-ram`
-  passes 504 tests (2026-12-15).
+  (`not(feature = "small-ram")`). After restoring the three HCI packet-capacity
+  tests that PR #62 had gated, `--features ch585,controller --lib` is 601
+  passed and `--features ch585,controller,small-ram --lib` /
+  `--features ch32v208,controller,small-ram --lib` are 507 passed (255-byte
+  `small-ram`). CH573 128-byte bounds cannot run as host lib tests with
+  `ch573` (RISC-V asm); they are covered by
+  `--features controller,small-ram,hci-packet-128 --lib` (507 passed).
+  Remaining coverage gaps are still the gated single-link backpressure,
+  lifecycle/reset, ACL credit recovery and generation-reuse cases listed
+  above.
 - [ ] Record image hash, commands, probe, peer, failures and raw captures;
   keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
   CSA #2 and OTA.
