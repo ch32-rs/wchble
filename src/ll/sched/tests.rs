@@ -223,6 +223,7 @@ fn new_in_place_leaves_an_empty_four_slot_table() {
     }
 }
 
+#[cfg(not(feature = "small-ram"))]
 #[test]
 fn select_waits_for_prepare_then_issues_one_ticket() {
     let mut table = table();

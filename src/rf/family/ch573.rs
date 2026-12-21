@@ -1017,8 +1017,13 @@ impl Ch573Radio {
     /// Shared by [`Radio::tx_basic`] (adds the cleanup tail) and
     /// [`Self::tx_then_listen`] (arms RX instead). The BLE lines are masked
     /// on success and stay masked.
+    // Keep the TX window in `.highcode` on every CH573 build, `small-ram`
+    // included; this module is only compiled with `feature = "ch573"`.
     #[cfg_attr(
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        all(
+            target_arch = "riscv32",
+            any(not(feature = "small-ram"), feature = "ch573")
+        ),
         link_section = ".highcode"
     )]
     #[inline(never)]
@@ -1738,6 +1743,9 @@ impl Radio for Ch573Radio {
     /// re-arm and publish into the new window. On `Err(Busy)` the BLE lines
     /// stay masked; the next successful arm re-enables them.
     #[cfg_attr(
+        // Keep out of `.highcode` under CH573 `small-ram`: TX deadline path
+        // needs RAM, but RX arming is outside the 150 µs response window and
+        // the 18 KiB SRAM budget cannot hold the full RF hot set.
         all(target_arch = "riscv32", not(feature = "small-ram")),
         link_section = ".highcode"
     )]
@@ -2086,6 +2094,7 @@ impl LinkRadio for Ch573Radio {
     }
 
     #[cfg_attr(
+        // Same SRAM budget note as `rx_basic`: stop is post-TX cleanup.
         all(target_arch = "riscv32", not(feature = "small-ram")),
         link_section = ".highcode"
     )]

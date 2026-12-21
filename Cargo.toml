@@ -79,6 +79,9 @@ controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:emb
 # SRAM (CH573: 18 KiB). Cuts per-link events 16->4, RX 5->2, ACL 5->2 and
 # controller command slots 4->2. Not for throughput tests.
 small-ram = []
+# 128-byte HCI packets. Selected with `ch573` + `small-ram` on device, and by
+# host tests (`small-ram,hci-packet-128`) that cannot enable the CH573 RF backend.
+hci-packet-128 = []
 # Four concurrent links (1 peripheral + 3 central). Requires the larger
 # non-small-ram HCI rings; not available together with `small-ram`.
 multi-link = []

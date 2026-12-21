@@ -209,11 +209,12 @@ family and run a real Trouble Host. The optional local execution entry is
 `local-docs/ch573-p5-current-stage.md` (not tracked); its first milestone is
 bounded and does not include security or multi-role work.
 
-- [ ] Build a minimal CH573 Host example (`examples/ch573-trouble-gatt`),
-  reusing the CH573 P4 radio/clock/IRQ pump and the non-secure single-connection
-  Host subset of `examples/ch585-trouble-gatt`. Single connection, one custom
-  GATT service.
-- [ ] Verify Host-driven advertising and connection on air, then Android
+- [x] Build a minimal CH573 Host example (landed as `examples/ch573-trouble-adv`,
+  not a separate `ch573-trouble-gatt` crate), reusing the CH573 P4
+  radio/clock/IRQ pump and the non-secure single-connection Host subset of
+  `examples/ch585-trouble-gatt`. Single connection, one custom GATT service
+  (`0xFFF0` / `0xFFF1`).
+- [x] Verify Host-driven advertising and connection on air, then Android
   service discovery, read, write and notification, with an independent capture
   and board-side evidence.
   - 2026-12-05: Host-driven advertising and a maintained connection are
@@ -222,23 +223,61 @@ bounded and does not include security or multi-role work.
     a macOS peer connected at 10:40:11 HKT and held ~13 s; the board accepted
     the connection and served 480 events before supervision close 0x08.
     Evidence: `local-docs/results/ch573-p5-adv-20261205/connection-20261205.md`.
-    GATT discovery/read/write/notify and Android observation remain open.
+  - 2026-12-17 (branch `ch573-p5-rebase`): macOS CoreBluetooth completed
+    service discovery, read, write and notify on image `34f658a5…` (custom
+    `0xFFF0`/`0xFFF1`; CH573 `small-ram` HCI packet ceiling 128). Board
+    `GATTSTATS` read=1 write=1 notify=1 last `0x44332211`, close 0x13.
+    Evidence: `local-docs/results/ch573-p5-clue1-20261217/` (local).
+  - **2026-12-18 (branch `ch573-p5-rebase`):** Android CPH2411 completed the
+    same `0xFFF0`/`0xFFF1` discover/read/write/notify path on image
+    `d4c838c2…` after placing `link::transmit` + `Ch573Radio::tx_window` in
+    `.highcode` under `small-ram` (full RF hot-set overflowed the 18 KiB
+    stack). Board `GATTSTATS` 1/1/1 last `0x44332211`, close 0x13; phone
+    `summary` reads=1 writes=1 notifications=1. Evidence:
+    `local-docs/results/ch573-p5-android-gatt-20261218/` (local).
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
+  - 2026-12-17 (branch `ch573-p5-rebase`): Host HCI-init panic on current
+    `main` was a CH573 stack overflow inside `trouble` `Runner::run`
+    (`select3` of rx/control/tx). LTO mis-attributed it to
+    `connection_manager::set_link_credits`. Fix: `runner.split()` into three
+    embassy tasks. Enabling Trouble `gatt` then overflowed the ~4 KiB system
+    stack during HCI init (no-LTO panic in `hci/transport.rs` `payload`);
+    CH573 `small-ram` now uses `HCI_PACKET_CAPACITY=128` (other `small-ram`
+    targets keep 255) and a two-slot controller→host ring. The 2026-12-17
+    GATT image recorded ~6 KiB remaining stack; the later TX `.highcode`
+    Android image recorded ~4.1 KiB. Mac A/B: `CONNECT_IND_POLL_LAG`
+    30 and 0 both held ~8 s — lag defaults to 0. Evidence:
+    `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection and
+    deadline expiry remain open.
 - [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
   session without reporting a disconnect to the Host.
-- [ ] Resolve why the Android probe app does not receive the CH573
-    advertisement although the ADV is on air (other scanners send SCAN_REQ) and
-    the app's control device matches in 109 ms. Blocks the Android GATT
-    acceptance step; application-side 8-result log cap and no HCI snoop are
-    known unknowns. Evidence in the same 2026-12-05 record.
+- [x] Resolve why the Android probe app does not receive the CH573
+    advertisement although the ADV is on air (other scanners send SCAN_REQ).
+    **2026-12-18 (branch `ch573-p5-rebase`):** root cause was firmware
+    SCAN_RSP — a 16-byte `rsp_buf` dropped non-empty scan data, and the
+    SCAN_RSP software IFS offset needed P4-style calibration (110 µs) so
+    active scanners (Android reassembler) get a T_IFS response. Image
+    `095798d7…`: two CPH2411 `scan_match` runs (87 ms and 15.8 s). The app
+    8-result log cap does not block `scan_match`. Android GATT acceptance
+    closed the same day on `d4c838c2…` (see gate above). Evidence:
+    `local-docs/results/ch573-p5-android-vis-20261218/` (local).
 - [ ] Adapt small-ram regression coverage for single-link backpressure,
   lifecycle and reset handling, ACL credit recovery, and generation reuse.
   Some default-profile tests for these behaviors are gated in small-ram;
   a passing small-ram suite does not establish equivalent coverage. The 54
   two-slot scheduler tests and two two-slot link tests are also gated
-  (`not(feature = "small-ram")`); `--features ch585,controller,small-ram`
-  passes 504 tests (2026-12-15).
+  (`not(feature = "small-ram")`). After restoring the three HCI packet-capacity
+  tests that PR #62 had gated, `--features ch585,controller --lib` is 602
+  passed (601 before the rebase onto `main` @ `9d536be`, which added one
+  scheduler test) and `--features ch585,controller,small-ram --lib` /
+  `--features ch32v208,controller,small-ram --lib` are 507 passed (255-byte
+  `small-ram`). CH573 128-byte bounds cannot run as host lib tests with
+  `ch573` (RISC-V asm); they are covered by
+  `--features controller,small-ram,hci-packet-128 --lib` (507 passed).
+  Remaining coverage gaps are still the gated single-link backpressure,
+  lifecycle/reset, ACL credit recovery and generation-reuse cases listed
+  above.
 - [ ] Record image hash, commands, probe, peer, failures and raw captures;
   keep this milestone separate from SMP/bonding, 2M, DLE, multi-connection,
   CSA #2 and OTA.

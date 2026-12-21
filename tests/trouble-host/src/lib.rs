@@ -688,6 +688,57 @@ mod tests {
     /// X2a: the beacon's `advertise_ext` drives the whole 0x2035-0x2039
     /// surface through the real Host and lands in the controller's set 0.
     #[test]
+    fn peripheral_answers_connection_parameter_request_over_l2cap() {
+        let _guard = crate::serialize();
+        let stats = host::HostStats::new();
+        let controller = SoftRunner::new();
+        let mut future = pin!(host::run(
+            wchble::hci::new(),
+            &stats,
+            host::RANDOM_ADDRESS,
+            None,
+            900
+        ));
+        let mut fixture = Fixture {
+            host: future.as_mut(),
+            stats: &stats,
+            controller,
+            acknowledged: 0,
+        };
+        fixture.until("Host initializes and advertises", |f| {
+            f.controller.adv_enabled()
+        });
+        fixture.connect(1);
+
+        // L2CAP Connection Parameter Update Request (CID 0x0005, code 0x12,
+        // identifier 0x2a): interval 24..40, latency 0, timeout 500 (units as
+        // in Core Vol 3 Part A 4.20).
+        let mut request = vec![12, 0, 5, 0, 0x12, 0x2a, 8, 0];
+        for field in [24u16, 40, 0, 500] {
+            request.extend_from_slice(&field.to_le_bytes());
+        }
+        fixture.send_fragment(2, &request);
+
+        // Only a Central accepts that request, so the peripheral Host answers
+        // Command Reject (code 0x01, reason 0) on air instead of dropping it.
+        // A Central's `reject()` sends Connection Parameter Update Response
+        // (code 0x13, result 1); either way the requester gets an answer.
+        let mut response = None;
+        for _ in 0..PUMP_LIMIT {
+            fixture.pump();
+            if let Some(tx) = fixture.controller.bridge.take_tx_acl() {
+                fixture.ack(tx.tag);
+                response = Some(tx);
+                break;
+            }
+        }
+        let tx = response.expect("L2CAP parameter request went unanswered");
+        assert_eq!(tx.llid, 2);
+        assert_eq!(&tx.bytes[..tx.len], &[6, 0, 5, 0, 0x01, 0x2a, 2, 0, 0, 0]);
+        assert_eq!(stats.word(host::STAT_ERRORS), 0);
+    }
+
+    #[test]
     fn beacon_advertise_ext_configures_and_enables_set0() {
         let _guard = crate::serialize();
         let stats = host::HostStats::new();

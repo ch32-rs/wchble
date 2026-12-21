@@ -7,12 +7,20 @@ use crate::ll::Role;
 
 use super::transport::{self, LinkKey, Packet};
 
-/// Maximum Host ACL payload advertised through `LE Read Buffer Size`: the
-/// DLE on-air maximum of 251 octets. The Host may still hand over smaller
-/// packets, and the LL fragments them to the negotiated on-air length.
+/// Largest ACL payload one LL PDU carries: the DLE on-air maximum of 251
+/// octets. Sizes the TX staging buffer; the Host-facing limit is
+/// [`ACL_HOST_PACKET_LENGTH`].
 pub const ACL_DATA_PACKET_LENGTH: usize = 251;
+/// Host ACL payload advertised by `LE Read Buffer Size`: the DLE maximum, or
+/// `HCI_PACKET_CAPACITY - 4` when that is smaller (124 on CH573 `small-ram`).
+pub const ACL_HOST_PACKET_LENGTH: usize =
+    if transport::HCI_PACKET_CAPACITY - 4 < ACL_DATA_PACKET_LENGTH {
+        transport::HCI_PACKET_CAPACITY - 4
+    } else {
+        ACL_DATA_PACKET_LENGTH
+    };
 /// Per-link rings sized for a Host and Controller on a small MCU; every slot
-/// holds a 260-byte HCI packet, so the defaults cost about 7 KiB per link.
+/// holds one HCI packet (`HCI_PACKET_CAPACITY` octets).
 #[cfg(feature = "small-ram")]
 pub const ACL_CREDITS: usize = 1;
 #[cfg(not(feature = "small-ram"))]
@@ -183,6 +191,8 @@ pub struct ConnectionBridge {
     rx: [Option<Packet>; RX_CAPACITY],
     events: [Option<Packet>; EVENT_CAPACITY],
     completed: u16,
+    /// Host ACL packets refused by `enqueue_tx` (malformed or over the buffer).
+    tx_rejected: u32,
     radio_request: Option<RadioRequest>,
     disconnecting: bool,
     resetting: bool,
@@ -227,6 +237,7 @@ impl ConnectionBridge {
             rx: [None; RX_CAPACITY],
             events: [None; EVENT_CAPACITY],
             completed: 0,
+            tx_rejected: 0,
             radio_request: None,
             disconnecting: false,
             resetting: false,
@@ -654,7 +665,8 @@ impl ConnectionBridge {
             && !self.disconnecting
             && !self.resetting
             && matches!(llid, 1 | 2)
-            && len <= ACL_DATA_PACKET_LENGTH
+            // Same bound as `receive_acl`: never ACK a PDU the bridge drops.
+            && 4 + len <= transport::HCI_PACKET_CAPACITY
             && (llid == 1 && len == 0 || self.rx.iter().any(Option::is_none))
     }
 
@@ -669,10 +681,7 @@ impl ConnectionBridge {
         let info = self.info.ok_or(BridgeError::NotConnected)?;
         // Do not rely on the destination buffer happening to be large enough:
         // a 4-octet ACL header plus payload must fit one HCI packet.
-        if !matches!(llid, 1 | 2)
-            || payload.len() > ACL_DATA_PACKET_LENGTH
-            || 4 + payload.len() > transport::HCI_PACKET_CAPACITY
-        {
+        if !matches!(llid, 1 | 2) || 4 + payload.len() > transport::HCI_PACKET_CAPACITY {
             return Err(BridgeError::InvalidPacket);
         }
         if !self.can_receive_acl(llid, payload.len()) {
@@ -689,6 +698,20 @@ impl ConnectionBridge {
         packet.len = 4 + payload.len();
         *self.rx.iter_mut().find(|slot| slot.is_none()).unwrap() = Some(packet);
         Ok(())
+    }
+
+    /// Count and complete a Host ACL that `enqueue_tx` refused. The Host spent
+    /// a buffer on it, so it still owes a Number_Of_Completed_Packets credit.
+    pub(crate) fn reject_tx(&mut self) {
+        self.tx_rejected = self.tx_rejected.saturating_add(1);
+        if self.info.is_some() {
+            self.completed = self.completed.saturating_add(1);
+        }
+    }
+
+    /// Host ACL packets refused since the bridge was created.
+    pub fn tx_rejected(&self) -> u32 {
+        self.tx_rejected
     }
 
     /// Host ACL packets accepted but not yet completed. The controller-wide
@@ -823,7 +846,7 @@ impl ConnectionBridge {
         if flags & 0x0fff != info.handle
             || flags & 0xc000 != 0
             || !matches!(pb, 0 | 1)
-            || len > ACL_DATA_PACKET_LENGTH
+            || len > ACL_HOST_PACKET_LENGTH
             || bytes.len() != len + 4
         {
             return Err(BridgeError::InvalidPacket);
@@ -989,10 +1012,16 @@ fn shift<const N: usize>(queue: &mut [Option<Packet>; N]) {
 
 pub(crate) fn event_packet(code: u8, parameters: &[u8]) -> Packet {
     let mut packet = Packet::empty(PacketKind::Event);
+    // Event packets are two header octets plus parameters; never write past
+    // the configured HCI ceiling.
+    let max = transport::HCI_PACKET_CAPACITY.saturating_sub(2);
+    // Callers size to `max`; a longer body would disagree with its own length fields.
+    debug_assert!(parameters.len() <= max);
+    let n = parameters.len().min(max);
     packet.bytes[0] = code;
-    packet.bytes[1] = parameters.len() as u8;
-    packet.bytes[2..2 + parameters.len()].copy_from_slice(parameters);
-    packet.len = 2 + parameters.len();
+    packet.bytes[1] = n as u8;
+    packet.bytes[2..2 + n].copy_from_slice(&parameters[..n]);
+    packet.len = 2 + n;
     packet
 }
 
