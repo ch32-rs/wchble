@@ -23,10 +23,12 @@ and advertising stops.
 CH573 `small-ram` HCI packets are capped at 128 bytes so the 18 KiB SRAM
 still leaves enough system stack for Trouble's `gatt` feature during Host
 init. The controller→host ring stays at two slots. Other `small-ram` targets
-keep the 255-byte HCI ceiling. `LE Read Buffer Size` still advertises a
-251-octet ACL payload; a 4-octet HCI ACL header plus payload must fit the
-128-byte transport, so this CH573 build can carry at most 124 ACL payload
-octets. The example uses Trouble MTU 27, so that ceiling is unused here.
+keep the 255-byte HCI ceiling. `LE Read Buffer Size` advertises at most
+`HCI_PACKET_CAPACITY - 4` ACL payload octets (124 on this build, 251
+otherwise), because a 4-octet HCI ACL header plus payload must fit one
+transport packet. A Host ACL the controller refuses is counted and its
+credit returned in Number Of Completed Packets. The example uses Trouble
+MTU 27, so that ceiling is unused here.
 The 2026-12-17 GATT image without the TX `.highcode` carve-out recorded
 about 6 KiB of remaining stack; the 2026-12-18 Android GATT image with that
 carve-out recorded about 4.1 KiB.

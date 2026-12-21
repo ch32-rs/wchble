@@ -49,8 +49,9 @@ const HCI_LIMIT_REACHED: u8 = 0x43;
 /// Operation cancelled by host (`LE Periodic Advertising Create Sync Cancel`).
 const HCI_OPERATION_CANCELLED_BY_HOST: u8 = 0x44;
 
-/// ACL data packet length reported by `LE Read Buffer Size`: the DLE maximum.
-const ACL_DATA_PACKET_LENGTH: u16 = super::connection::ACL_DATA_PACKET_LENGTH as u16;
+/// ACL data packet length reported by `LE Read Buffer Size`: the DLE maximum,
+/// capped so one ACL packet fits `HCI_PACKET_CAPACITY`.
+const ACL_DATA_PACKET_LENGTH: u16 = super::connection::ACL_HOST_PACKET_LENGTH as u16;
 /// Number of ACL credits advertised to the Host.
 const ACL_CREDITS: u8 = super::connection::ACL_CREDITS as u8;
 
@@ -2055,7 +2056,15 @@ impl SoftRunner {
                     return Err(host);
                 }
                 match self.bridge_slot_mut(slot).enqueue_tx(&host.packet) {
-                    Ok(()) | Err(BridgeError::InvalidPacket | BridgeError::NotConnected) => Ok(()),
+                    Ok(()) => Ok(()),
+                    // The Host spent a buffer on a packet we will not send;
+                    // count it and hand the credit back or Host TX stalls.
+                    Err(BridgeError::InvalidPacket) => {
+                        self.bridge_slot_mut(slot).reject_tx();
+                        Ok(())
+                    }
+                    // A disconnecting link: Disconnection Complete ends it.
+                    Err(BridgeError::NotConnected) => Ok(()),
                     Err(BridgeError::Full) => Err(host),
                     Err(_) => Ok(()),
                 }
@@ -4414,6 +4423,83 @@ mod tests {
     }
 
     #[test]
+    fn refused_host_acl_is_counted_and_returns_its_credit() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+        assert_eq!(runner.bridge.tx_rejected(), 0);
+
+        // Data_Total_Length one past the advertised buffer: the Host still
+        // spent a credit, so the controller must hand it back.
+        const MAX_PAYLOAD: usize = transport::HCI_PACKET_CAPACITY - 4;
+        let mut oversized = acl(1, 0, &[1; MAX_PAYLOAD]);
+        oversized.bytes[2..4].copy_from_slice(&((MAX_PAYLOAD as u16) + 1).to_le_bytes());
+        transport::try_send_host_packet(oversized).unwrap();
+        for _ in 0..4 {
+            runner.pump_once();
+        }
+        assert_eq!(runner.bridge.tx_rejected(), 1);
+        assert!(runner.bridge.take_tx_acl().is_none());
+        assert_eq!(
+            transport::try_receive_controller_packet()
+                .expect("refused ACL owes Number Of Completed Packets")
+                .payload(),
+            &[0x13, 5, 1, 1, 0, 1, 0]
+        );
+
+        // A malformed packet on the live handle gets the same treatment.
+        transport::try_send_host_packet(acl(1, 3, &[1])).unwrap();
+        for _ in 0..4 {
+            runner.pump_once();
+        }
+        assert_eq!(runner.bridge.tx_rejected(), 2);
+        assert_eq!(
+            transport::try_receive_controller_packet()
+                .expect("refused ACL owes Number Of Completed Packets")
+                .payload(),
+            &[0x13, 5, 1, 1, 0, 1, 0]
+        );
+
+        // The returned credit lets the Host keep sending.
+        transport::try_send_host_packet(acl(1, 0, &[7; MAX_PAYLOAD])).unwrap();
+        for _ in 0..4 {
+            runner.pump_once();
+        }
+        let tx = runner.bridge.take_tx_acl().expect("legal ACL accepted");
+        assert_eq!(tx.len, MAX_PAYLOAD);
+        assert!(runner.bridge.ack_tx(tx.tag));
+    }
+
+    #[test]
+    fn rx_acl_longer_than_one_hci_packet_is_not_acknowledged() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+        const MAX_PAYLOAD: usize = transport::HCI_PACKET_CAPACITY - 4;
+        // `can_receive_acl` gates the LL ACK, so it must refuse what
+        // `receive_acl` would drop.
+        assert!(!runner.bridge.can_receive_acl(2, MAX_PAYLOAD + 1));
+        // The pre-fix bound (251) sat above the 128-byte transport's 124.
+        assert_eq!(
+            runner.bridge.can_receive_acl(2, 251),
+            transport::HCI_PACKET_CAPACITY >= 4 + 251
+        );
+        assert_eq!(
+            runner
+                .bridge
+                .receive_acl(2, &std::vec![0x5a; MAX_PAYLOAD + 1]),
+            Err(BridgeError::InvalidPacket)
+        );
+        assert!(runner.bridge.can_receive_acl(2, MAX_PAYLOAD));
+        runner
+            .bridge
+            .receive_acl(2, &std::vec![0x5a; MAX_PAYLOAD])
+            .unwrap();
+    }
+
+    #[test]
     fn host_reads_buffer_size_and_features() {
         let _guard = test_lock();
         transport::drain_channels_for_test();
@@ -5654,6 +5740,15 @@ mod tests {
         let _guard = test_lock();
         transport::drain_channels_for_test();
         let mut runner = SoftRunner::new();
+        // The Host segments to this value, so the controller must accept it:
+        // a 4-octet header plus the payload fits one HCI packet.
+        assert!(4 + usize::from(ACL_DATA_PACKET_LENGTH) <= transport::HCI_PACKET_CAPACITY);
+        assert!(usize::from(ACL_DATA_PACKET_LENGTH) <= 251);
+        if transport::HCI_PACKET_CAPACITY == 128 {
+            assert_eq!(ACL_DATA_PACKET_LENGTH, 124);
+        } else {
+            assert_eq!(ACL_DATA_PACKET_LENGTH, 251);
+        }
 
         pollster::block_on(async {
             inject_cmd(0x2002, &[]);
@@ -5665,6 +5760,20 @@ mod tests {
                     ACL_DATA_PACKET_LENGTH as u8,
                     (ACL_DATA_PACKET_LENGTH >> 8) as u8,
                     ACL_CREDITS,
+                ],
+            );
+            inject_cmd(0x2060, &[]);
+            runner.serve_one().await;
+            expect_command_complete(
+                0x2060,
+                HCI_SUCCESS,
+                &[
+                    ACL_DATA_PACKET_LENGTH as u8,
+                    (ACL_DATA_PACKET_LENGTH >> 8) as u8,
+                    ACL_CREDITS,
+                    0,
+                    0,
+                    0,
                 ],
             );
         });

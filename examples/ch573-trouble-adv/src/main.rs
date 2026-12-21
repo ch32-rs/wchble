@@ -37,13 +37,12 @@ const RAND_ADDR: [u8; 6] = [0x75, 0x00, 0x00, 0xEE, 0xFF, 0xC2];
 /// Optional pull-back from the RX_DONE poll stamp (V208-style). Mac A/B on
 /// 2026-12-17 held ~8 s with 0 and with 30; keep 0 until a peer needs it.
 const CONNECT_IND_POLL_LAG_US: u32 = 0;
-/// SCAN_RSP uses a separate poll-lag: Android's LE scan reassembler often
-/// waits for a T_IFS SCAN_RSP on ADV_IND, and the poll stamp is later than
-/// the air end. P4 calibrated software offsets ~100–111 µs to land 148–151 µs
-/// on air; 150 from an uncorrected poll stamp was too late for discovery.
+/// Pull-back applied to the SCAN_RSP poll stamp before `SCAN_RSP_IFS_OFFSET_US`.
+/// Kept at 0: the measured T_IFS correction lives entirely in that offset.
 const SCAN_RSP_POLL_LAG_US: u32 = 0;
-/// SCAN_RSP software deadline from the corrected end stamp. Offset 100 gave
-/// ~141–144 µs on air (Android-blind per P4); 110 aims for the 148–151 µs band.
+/// SCAN_RSP software deadline from the poll stamp less `SCAN_RSP_POLL_LAG_US`.
+/// Offset 100 gave ~141–144 µs on air (Android-blind per P4); 110 aims for the
+/// 148–151 µs band. Android's scan reassembly waits for this T_IFS response.
 const SCAN_RSP_IFS_OFFSET_US: u32 = 110;
 
 /// Readable so a halted dump shows which lag this image used.

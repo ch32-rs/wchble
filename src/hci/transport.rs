@@ -21,15 +21,11 @@ use embassy_sync::channel::Channel;
 /// CH573 `small-ram` keeps a 128-byte ceiling (covers HCI Supported Commands
 /// and 27-byte ACL) so that 18 KiB part has enough system stack for Trouble's
 /// `gatt` init. Other `small-ram` targets, including CH32V208, keep 255.
-#[cfg(any(
-    all(feature = "small-ram", feature = "ch573"),
-    feature = "hci-packet-128"
-))]
+/// `build.rs` sets `hci_packet_128` for CH573 `small-ram` or the
+/// `hci-packet-128` host-test feature.
+#[cfg(hci_packet_128)]
 pub const HCI_PACKET_CAPACITY: usize = 128;
-#[cfg(not(any(
-    all(feature = "small-ram", feature = "ch573"),
-    feature = "hci-packet-128"
-)))]
+#[cfg(not(hci_packet_128))]
 pub const HCI_PACKET_CAPACITY: usize = 255;
 
 const HOST_TO_CONTROLLER_CAPACITY: usize = 1;
@@ -641,6 +637,8 @@ pub(crate) fn command_complete_packet(opcode: u16, status: u8, data: &[u8]) -> P
     let mut packet = Packet::empty(PacketKind::Event);
     // Command Complete is six header octets plus return parameters.
     let max = HCI_PACKET_CAPACITY.saturating_sub(6);
+    // Callers size to `max`; a longer body would disagree with its own length fields.
+    debug_assert!(data.len() <= max);
     let n = data.len().min(max);
     packet.bytes[0] = 0x0e;
     packet.bytes[1] = (4 + n) as u8;
@@ -676,24 +674,17 @@ mod tests {
     #[test]
     fn acl_maximum_packet_fits_without_truncation() {
         // The configured ceiling fits exactly; one byte more is rejected.
-        #[cfg(not(any(
-            all(feature = "small-ram", feature = "ch573"),
-            feature = "hci-packet-128"
-        )))]
-        {
-            assert_eq!(HCI_PACKET_CAPACITY, 4 + 251);
-            assert_eq!(
-                HCI_PACKET_CAPACITY,
-                crate::hci::connection::ACL_DATA_PACKET_LENGTH + 4
-            );
-        }
-        #[cfg(any(
-            all(feature = "small-ram", feature = "ch573"),
-            feature = "hci-packet-128"
-        ))]
+        // The advertised Host ACL length always fits one packet.
+        assert_eq!(
+            crate::hci::connection::ACL_HOST_PACKET_LENGTH,
+            (HCI_PACKET_CAPACITY - 4).min(crate::hci::connection::ACL_DATA_PACKET_LENGTH)
+        );
+        #[cfg(not(hci_packet_128))]
+        assert_eq!(HCI_PACKET_CAPACITY, 4 + 251);
+        #[cfg(hci_packet_128)]
         {
             assert_eq!(HCI_PACKET_CAPACITY, 128);
-            assert!(crate::hci::connection::ACL_DATA_PACKET_LENGTH + 4 > HCI_PACKET_CAPACITY);
+            assert_eq!(crate::hci::connection::ACL_HOST_PACKET_LENGTH, 124);
         }
         let max = [0x5au8; HCI_PACKET_CAPACITY];
         let packet = Packet::from_bytes(PacketKind::AclData, &max).unwrap();
@@ -716,9 +707,10 @@ mod tests {
     }
 
     #[test]
-    fn event_and_command_complete_clamp_to_packet_capacity() {
-        let too_long = [0x11u8; HCI_PACKET_CAPACITY];
-        let event = super::super::connection::event_packet(0x3e, &too_long);
+    fn event_and_command_complete_fill_packet_capacity() {
+        // Callers size to the cap; `debug_assert` catches anything longer.
+        let full = [0x11u8; HCI_PACKET_CAPACITY - 2];
+        let event = super::super::connection::event_packet(0x3e, &full);
         assert_eq!(event.len, HCI_PACKET_CAPACITY);
         assert_eq!(event.bytes[0], 0x3e);
         assert_eq!(event.bytes[1] as usize, HCI_PACKET_CAPACITY - 2);
@@ -726,7 +718,7 @@ mod tests {
             .iter()
             .all(|&b| b == 0x11));
 
-        let complete = command_complete_packet(0x0c03, 0, &too_long);
+        let complete = command_complete_packet(0x0c03, 0, &full[..HCI_PACKET_CAPACITY - 6]);
         assert_eq!(complete.len, HCI_PACKET_CAPACITY);
         assert_eq!(complete.bytes[0], 0x0e);
         assert_eq!(complete.bytes[1] as usize, HCI_PACKET_CAPACITY - 2);
