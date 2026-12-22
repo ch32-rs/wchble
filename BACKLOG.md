@@ -321,6 +321,15 @@ bounded and does not include security or multi-role work.
     `an_owner_terminate_sends_0x13_and_reports_0x16_to_the_host`,
     `a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued`,
     `t_terminate_starts_when_the_pdu_is_queued_not_when_it_is_requested`.
+  - 2026-12-22 18:09–18:25 board run of the review fixes (`e329d19`, CH573
+    probe `5CED8F06E1D2`, ChipID `0x73000000`): default image `319a310d…`, one
+    CPH2411 GATT pass connected in 635 ms and read/wrote/notified correctly,
+    `GATTSTATS` 1/1/1, no panic. 20 s image `7c0259e7…`: same GATT steps, then
+    the phone reported status 19 (`0x13`, peer terminated) where the `0c5e8e90…`
+    runs gave 22; board `[31]=0x16`, `[16]=2`, `[38]=0`. The capture followed
+    the link to event 340 but has no `LL_TERMINATE_IND`, so `0x13` on air is
+    inferred from the phone status, not seen in a frame. Open: one capture
+    showing the PDU with error code `0x13`.
     Open: no board run has seen `0x13` from the budget terminate yet.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image

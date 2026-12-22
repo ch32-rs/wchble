@@ -126,8 +126,10 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   `close_session` alone stops the radio without sending that PDU, so the peer
   would only see its supervision timeout. If the handshake has not finished by
   the budget end, the controller still closes locally with `0x16`. The runs
-  below predate this change and sent `0x16` on air; the `0x13` form is
-  host-tested only. A 20 s diagnostic image
+  below predate this change and sent `0x16` on air. On the 20 s image of
+  `e329d19` (`7c0259e7…`, 2026-12-22 18:15) CPH2411 reported status 19 and
+  the board closed with `0x16`; that capture does not contain the PDU, so
+  `0x13` on air is inferred from the phone status, not seen. A 20 s diagnostic image
   built before this change was committed gave one run where CPH2411 saw
   status 22 and the capture showed the `LL_TERMINATE_IND`. On the committed
   20 s image (`0c5e8e90…`, 2026-12-22), three runs each ended with the phone
