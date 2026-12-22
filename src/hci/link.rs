@@ -1146,4 +1146,62 @@ mod tests {
         assert!(notify_host_link_lost(&mut b.soft, 0x1f));
         assert!(drain_packets().is_empty());
     }
+
+    /// The CH573 controller loop's own flush: queue the notice, then pump.
+    fn queue_and_pump(soft: &mut SoftRunner, reason: u8) -> usize {
+        soft.connection_closed(reason);
+        let mut pumps = 0;
+        while soft.pump_once() {
+            pumps += 1;
+            assert!(pumps < 64, "flush did not settle");
+        }
+        pumps
+    }
+
+    #[test]
+    fn a_queued_unconfirmed_stop_notice_reaches_the_host_once_the_loop_pumps() {
+        let _serial = serial();
+        let mut b = Bench::new();
+        b.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
+        assert_eq!(b.event(), EventEnd::Continue);
+        while b.soft.pump_once() {}
+        let handle = b.soft.bridge.handle().expect("published handle");
+        drain_packets();
+
+        b.clock.advance(60_000_000);
+        b.radio.set_stop_ok(false);
+        let extras = b.extras();
+        let mut host = RunnerHost::new(&mut b.soft, extras);
+        let control = unsafe {
+            // SAFETY: FakeRadio never touches memory; buffers outlive the call.
+            link::step(
+                &mut b.session,
+                &mut host,
+                &mut b.radio,
+                &b.clock,
+                &mut b.rx,
+                &mut b.tx,
+                FINISH,
+            )
+        };
+        drop(host);
+        assert_eq!(control, Control::StopTimeout);
+        assert!(b.soft.bridge.is_connected(), "shared close must not run");
+
+        // Queued but not pumped: the Host has not seen the disconnect yet.
+        b.soft.connection_closed(0x1f);
+        assert!(drain_packets().is_empty());
+        while b.soft.pump_once() {}
+        assert!(!b.soft.bridge.is_connected());
+        let [lo, hi] = handle.to_le_bytes();
+        assert_eq!(
+            drain_packets(),
+            std::vec![std::vec![0x05, 4, 0, lo, hi, 0x1f]]
+        );
+
+        // Pumping on, or queueing again, produces no second event.
+        assert_eq!(queue_and_pump(&mut b.soft, 0x1f), 0);
+        while b.soft.pump_once() {}
+        assert!(drain_packets().is_empty());
+    }
 }
