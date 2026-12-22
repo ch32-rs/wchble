@@ -97,8 +97,9 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
 - Re-advertise after disconnect is coded but not yet a formal acceptance gate.
   On the 2026-12-22 `23fd1c5` image (`06eb5a5b…`), one macOS and one Android
   pass each completed discover / read / write / notify and the board returned
-  to advertising (`P5STATS[16]=2`); a second connection in the same boot was
-  not exercised.
+  to advertising (`P5STATS[16]=2`). On the `c74c3a1` default image
+  (`883e0dfb…`), two Android passes in one boot both completed the same path
+  (board `GATTSTATS` 2/2/2, close `0x13`, no panic); one boot, one run.
 - An unconfirmed radio stop (`StopTimeout`, also from the deadline close)
   makes the controller tell the Host the link ended (Disconnection Complete,
   reason `0x1f`) and then park with `P5STATS[31]=0xfffc`. The controller loop
@@ -112,6 +113,9 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   is readable from the `CONNECTION_BUDGET_US` symbol. The budget close (local
   host `0x16`) only runs when the peer's supervision timeout outlasts it;
   macOS and CPH2411 default to 5 s, which closes the link with `0x08` first.
+- The budget close stops the link locally: a queued `LL_TERMINATE_IND` is not
+  transmitted first, so the peer sees its supervision timeout (CPH2411
+  status 8) rather than `0x16`, even though the board records `0x16`.
 
 ## Board-side diagnostics
 
@@ -131,8 +135,9 @@ spawn failures), 46/47 (session loop / continue), 48 (events served), 52–56
 - No SMP/bonding, no 2M, no DLE, no multiple connections.
 - Android advertisement visibility and the minimal unencrypted GATT path above
   are board-verified on CPH2411, and the PR #62 review-fix image was re-run
-  once on macOS and once on CPH2411 (2026-12-22); reconnection and deadline
-  expiry remain open.
+  once on macOS and once on CPH2411 (2026-12-22); the `c74c3a1` image also
+  served two Android connections in one boot. The deadline close works on
+  the board, but the peer is not sent `LL_TERMINATE_IND` first.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server. The cause is still
   unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution

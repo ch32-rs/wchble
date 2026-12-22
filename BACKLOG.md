@@ -268,6 +268,10 @@ bounded and does not include security or multi-role work.
     covers the engine rule and the notice. `P5_BUDGET_SECS` builds a
     short-budget diagnostic image for the deadline run; the default 30-minute
     budget cannot trigger with a 5 s peer supervision timeout.
+  - 2026-12-22 board re-run of the default image `883e0dfb…` (`c74c3a1`):
+    one Android GATT pass and two Android passes in one boot each closed
+    with `0x13` from the phone, `P5STATS[31]=0x13`, no panic. The `0x1f`
+    notice path did not trigger and is still unobserved on hardware.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed
@@ -275,9 +279,21 @@ bounded and does not include security or multi-role work.
   discover/read/write/notify pass, each with an nRF capture; board
   `GATTSTATS` 2/2/2 (macOS) and 1/1/1 (Android), close `0x13`, no panic,
   re-advertising afterwards. Evidence:
-  `local-docs/results/ch573-p5-next-20261222/` (local). Reconnection in one
-  boot, deadline expiry, the disconnect panic and intermittent connection
-  failures remain unverified.
+  `local-docs/results/ch573-p5-next-20261222/` (local).
+  **2026-12-22, default image `883e0dfbd68b…` of `c74c3a1`:** one Android
+  pass (`GATTSTATS` 1/1/1) and two Android passes in one boot (`GATTSTATS`
+  2/2/2, two CONNECT_IND to the board in one capture, pass 2 read back the
+  value written in pass 1) completed discover/read/write/notify; close
+  `0x13`, no panic, `[16]=2` afterwards. Same evidence directory.
+  Deadline runs used `P5_BUDGET_SECS=20` images. A local close alone
+  (`f3230e17…`) ended the link with `0x16` on the board, but the phone saw
+  status 8 (supervision timeout): the engine does not transmit a queued
+  `LL_TERMINATE_IND` before the forced close. An uncommitted diagnostic
+  edit that requests the terminate one supervision window before the
+  budget ends (`6291eb90…`) gave one run where the phone saw status 22 and
+  the capture shows `LL_TERMINATE_IND` `0x16`; that edit is not in this PR.
+  The disconnect panic and intermittent connection failures remain
+  unverified.
 - [x] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ).
     **2026-12-18 (branch `ch573-p5-rebase`):** root cause was firmware
