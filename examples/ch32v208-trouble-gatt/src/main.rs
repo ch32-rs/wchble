@@ -1083,7 +1083,7 @@ fn main() -> ! {
                 },
             );
             match unsafe {
-                wchble::ll::link::step(s, &mut host, &mut radio, &clock, rx, data, finish)
+                wchble::ll::link::step_budget(s, &mut host, &mut radio, &clock, rx, data, finish)
             } {
                 wchble::ll::link::Control::Continue => continue,
                 wchble::ll::link::Control::Closed(_) => {

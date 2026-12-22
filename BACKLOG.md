@@ -378,6 +378,29 @@ bounded and does not include security or multi-role work.
     `central_encrypted_protocol_failure_keeps_its_own_report_once_built`).
     Not run on a board.
     Open: no board run has seen `0x13` from the budget terminate yet.
+  - 2026-12-22 (fourth review of `e741a23`, host-tested only): (1) a PDU
+    fixed in the first event predates the bridge handle, so `terminate_committed`
+    was ignored; `report_connection` now repeats it once the link is published
+    (`a_terminate_fixed_in_the_first_event_is_committed_after_the_connection_is_published`,
+    `central_terminate_fixed_in_the_first_event_is_committed_after_publish`).
+    A third path, the `terminate_after_control` PDUs, now commits too.
+    (2) T_terminate expiry without an ACK closes with `0x22`, not `0x08`/`0x16`
+    (Core Vol 4 Part E §7.1.6), also for the scheduler's `Termination` cause
+    (`an_unacknowledged_terminate_closes_with_0x22_not_the_budget_finish`,
+    `central_unacknowledged_terminate_closes_with_0x22_after_the_budget`).
+    (3) The session budget and the RF slot boundary are separate again:
+    `link::step` treats `finish` as a hard slot end, and only the new
+    `link::step_budget` (peripheral and central) holds it off a running
+    T_terminate. Budget examples use `step_budget`; schedulers such as
+    `ch32v208-cp-gatt` and the `ch585-trouble-gatt` table keep `step` with
+    `ticket.hard_end_us()`
+    (`an_rf_slot_boundary_is_not_stretched_by_a_running_t_terminate`,
+    `central_slot_boundary_is_not_stretched_by_a_running_t_terminate`).
+    Cross-built: `ch32v208-cp-gatt` (default, secure, privacy, acceptance,
+    hogp, multi-link) and the other `step` users. Not run on a board.
+    Open: a budget cap reached while an accepted Host Disconnect has not been
+    queued yet still closes with `0x16` through `Finish`, so that reason is
+    unconfirmed too.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed

@@ -70,7 +70,8 @@ impl CloseCause {
         match self {
             Self::EstablishmentTimeout | Self::AdvanceError | Self::InvalidWindow => 0x3e,
             Self::SupervisionTimeout => 0x08,
-            Self::Termination => 0x13,
+            // No ACK for LL_TERMINATE_IND within T_terminate: receipt unconfirmed.
+            Self::Termination => 0x22,
         }
     }
 }

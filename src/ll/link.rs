@@ -577,6 +577,9 @@ pub struct Session<E: AesEngine> {
     terminate_owner: bool,
     /// The encrypted PDU is already built, so its reason can no longer change.
     terminate_frozen: bool,
+    /// `finish` is the session budget, so a running T_terminate outlasts it;
+    /// otherwise it is an RF slot boundary that nothing may cross.
+    finish_is_budget: bool,
     /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
     remote_terminate: Option<u8>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
@@ -657,6 +660,7 @@ impl<E: AesEngine> Session<E> {
             terminate_report: None,
             terminate_owner: false,
             terminate_frozen: false,
+            finish_is_budget: false,
             remote_terminate: None,
             terminate_after_control: None,
             terminate_requested: None,
@@ -774,7 +778,8 @@ impl<E: AesEngine> Session<E> {
     fn expiration<H: LinkHost>(&mut self, host: &mut H, now: u32) -> Option<u8> {
         if self.control.termination_expired(now) {
             host.stat_inc(STAT_TERMINATION_EXPIRED);
-            return Some(0x08);
+            // No ACK for LL_TERMINATE_IND: the peer's receipt is unconfirmed.
+            return Some(0x22);
         }
         if self.conn.supervision_expired(now) {
             let established = self.conn.established();
@@ -835,11 +840,15 @@ impl<E: AesEngine> Session<E> {
         self.terminate_owner = origin == Origin::Owner;
     }
 
-    /// The budget cap, pushed out to the end of a T_terminate that is already
-    /// running (Core Vol 6 Part B §5.1.6).
+    /// A session budget, pushed out to the end of a T_terminate that is
+    /// already running (Core Vol 6 Part B §5.1.6). An RF slot boundary stays.
     fn effective_finish(&self, finish: u32) -> u32 {
         match self.control.termination_deadline_us() {
-            Some(end) if self.terminating.is_some() && reached(end, finish) => end,
+            Some(end)
+                if self.finish_is_budget && self.terminating.is_some() && reached(end, finish) =>
+            {
+                end
+            }
             _ => finish,
         }
     }
@@ -1156,6 +1165,11 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
     if !host.publish_connection(&mut info) {
         host.stat_inc(STAT_BRIDGE_FAIL);
         return Some(0x1f);
+    }
+    // A PDU fixed in the first event predates the bridge handle, so its
+    // commit was not seen: repeat it, or the Host could still disconnect.
+    if s.terminating.is_some() || s.terminate_frozen {
+        host.terminate_committed();
     }
     None
 }
@@ -1627,6 +1641,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 s.enc_rsp_sent = true;
                 if let Some(reason) = s.terminate_after_control.take() {
                     s.terminating = Some(reason);
+                    host.terminate_committed();
                 }
             } else if s.enc_rsp_sent && s.start.stage() == StartStage::Prepared {
                 // Core 5.4 Vol 6 Part B §5.1.3.1: the Peripheral sends the
@@ -1662,6 +1677,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 s.link.queue(3, pdu.as_bytes()).unwrap();
                 if let Some(reason) = s.terminate_after_control.take() {
                     s.terminating = Some(reason);
+                    host.terminate_committed();
                 }
             } else if let Some(reply) = s.pending_acl_reply.take() {
                 // No higher-priority control or retransmission this event.
@@ -2373,8 +2389,9 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
 
 /// Plan a budgeted close: `(terminate_at, finish)` in the clock's µs. It
 /// reserves one T_terminate (`timeout` plus four intervals) before the cap so
-/// the usual case needs no extension; `step` still holds the cap off a running
-/// T_terminate when the reservation is too short (Core Vol 6 Part B §5.1.6).
+/// the usual case needs no extension; `step_budget` still holds the cap off a
+/// running T_terminate when the reservation is too short (Core Vol 6 Part B
+/// §5.1.6).
 /// `timeout` is in 10 ms units, `interval` in 1.25 ms units.
 pub fn budget_schedule(start_us: u32, budget_us: u32, timeout: u16, interval: u16) -> (u32, u32) {
     let window = u32::from(timeout) * 10_000 + 4 * u32::from(interval) * 1_250;
@@ -2460,6 +2477,9 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 /// drops the session, resets its re-advertise timer and must let the Host
 /// re-enable advertising through its own disconnect path.
 ///
+/// `finish` is a hard RF boundary (a scheduler slot end): no event, idle gap
+/// or close runs past it. For a session budget use [`step_budget`].
+///
 /// # Safety
 ///
 /// `rx` and `tx` must stay valid and unmodified at the same address until
@@ -2475,12 +2495,50 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
     tx: &mut DmaBuf<MAX_PDU>,
     finish: u32,
 ) -> Control {
+    s.finish_is_budget = false;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(s, host, radio, clock, rx, tx, finish) }
+}
+
+/// [`step`] with `budget` as the session's own end. A T_terminate already
+/// running outlasts it until its ACK or expiry (Core Vol 6 Part B §5.1.6); an
+/// expiry closes with 0x22, not `Finish`.
+///
+/// # Safety
+///
+/// Same as [`step`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn step_budget<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    s: &mut Session<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    budget: u32,
+) -> Control {
+    s.finish_is_budget = true;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(s, host, radio, clock, rx, tx, budget) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    s: &mut Session<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    finish: u32,
+) -> Control {
     host.pre_iteration();
     s.event_served = false;
-    // A running T_terminate outlasts the budget: it ends on the ACK or its own
-    // expiry, not on a cap that would cut the handshake off.
     let finish = s.effective_finish(finish);
-    if reached(clock.now_us(), finish) {
+    // An expired T_terminate falls through to `expiration` for its 0x22.
+    if reached(clock.now_us(), finish)
+        && !(s.finish_is_budget && s.control.termination_expired(clock.now_us()))
+    {
         return Control::Finish;
     }
     if let Some(request) = host.take_radio_request() {

@@ -836,7 +836,7 @@ async fn controller_task(
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
                 // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
-                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
+                unsafe { link::step_budget(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {

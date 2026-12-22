@@ -63,6 +63,9 @@ pub struct CentralLink<E: AesEngine> {
     terminate_report: Option<u8>,
     /// The encrypted terminate PDU is already built, so its reason is final.
     terminate_frozen: bool,
+    /// `finish` is the session budget, so a running T_terminate outlasts it;
+    /// otherwise it is an RF slot boundary that nothing may cross.
+    finish_is_budget: bool,
     /// Last `(tx, tx_time, rx, rx_time)` exported as LE Data Length Change.
     dl_reported: Option<(u16, u16, u16, u16)>,
     began: u32,
@@ -124,6 +127,7 @@ impl<E: AesEngine> CentralLink<E> {
             terminate_requested: None,
             terminate_report: None,
             terminate_frozen: false,
+            finish_is_budget: false,
             dl_reported: None,
             began: now,
             complete_sent: false,
@@ -182,7 +186,8 @@ impl<E: AesEngine> CentralLink<E> {
     fn expiration<H: LinkHost>(&mut self, host: &mut H, now: u32) -> Option<u8> {
         if self.control.termination_expired(now) {
             host.stat_inc(STAT_TERMINATION_EXPIRED);
-            return Some(0x08);
+            // No ACK for LL_TERMINATE_IND: the peer's receipt is unconfirmed.
+            return Some(0x22);
         }
         if self.conn.supervision_expired(now) {
             let established = self.conn.established();
@@ -218,11 +223,17 @@ impl<E: AesEngine> CentralLink<E> {
         self.terminate_report = Some(0x16);
     }
 
-    /// The budget cap, pushed out to the end of a T_terminate that is already
-    /// running (Core Vol 6 Part B §5.1.6).
+    /// A session budget, pushed out to the end of a T_terminate that is
+    /// already running (Core Vol 6 Part B §5.1.6). An RF slot boundary stays.
     fn effective_finish(&self, finish: u32) -> u32 {
         match self.control.termination_deadline_us() {
-            Some(end) if self.terminating.is_some() && time_reached(end, finish) => end,
+            Some(end)
+                if self.finish_is_budget
+                    && self.terminating.is_some()
+                    && time_reached(end, finish) =>
+            {
+                end
+            }
             _ => finish,
         }
     }
@@ -460,6 +471,10 @@ fn report_connection<E: AesEngine, H: LinkHost>(
     if !host.publish_connection(&mut info) {
         host.stat_inc(STAT_BRIDGE_FAIL);
         return Some(0x1f);
+    }
+    // A PDU fixed before the bridge had a handle was not seen as committed.
+    if l.terminating.is_some() || l.terminate_frozen {
+        host.terminate_committed();
     }
     None
 }
@@ -941,12 +956,50 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
     tx: &mut DmaBuf<MAX_PDU>,
     finish: u32,
 ) -> Control {
+    l.finish_is_budget = false;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(l, host, radio, clock, rx, tx, finish) }
+}
+
+/// [`step`] with `budget` as the link's own end. A T_terminate already
+/// running outlasts it until its ACK or expiry (Core Vol 6 Part B §5.1.6); an
+/// expiry closes with 0x22, not `Finish`.
+///
+/// # Safety
+///
+/// Same as [`step`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn step_budget<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    l: &mut CentralLink<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    budget: u32,
+) -> Control {
+    l.finish_is_budget = true;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(l, host, radio, clock, rx, tx, budget) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    l: &mut CentralLink<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    finish: u32,
+) -> Control {
     host.pre_iteration();
     l.event_served = false;
-    // A running T_terminate outlasts the budget: it ends on the ACK or its own
-    // expiry, not on a cap that would cut the handshake off.
     let finish = l.effective_finish(finish);
-    if reached(clock.now_us(), finish) {
+    // An expired T_terminate falls through to `expiration` for its 0x22.
+    if reached(clock.now_us(), finish)
+        && !(l.finish_is_budget && l.control.termination_expired(clock.now_us()))
+    {
         return Control::Finish;
     }
     if let Some(request) = host.take_radio_request() {

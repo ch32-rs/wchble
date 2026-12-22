@@ -281,6 +281,8 @@ struct RecHost {
     resets: u32,
     /// Times the LL reported a terminate reason as fixed.
     commits: u32,
+    /// Of those, the ones that came after the connection was published.
+    live_commits: u32,
     radio_requests: VecDeque<RadioRequest>,
     x1: Option<X1Snapshot>,
     published: Vec<ConnectionInfo>,
@@ -335,6 +337,7 @@ impl RecHost {
             after_close: 0,
             resets: 0,
             commits: 0,
+            live_commits: 0,
             radio_requests: VecDeque::new(),
             x1: None,
             published: Vec::new(),
@@ -563,6 +566,9 @@ impl LinkHost for RecHost {
     fn on_disconnect_request(&mut self, _reason: u8) {}
     fn terminate_committed(&mut self) {
         self.commits += 1;
+        if self.connected {
+            self.live_commits += 1;
+        }
     }
     fn take_disconnect_request(&mut self) -> Option<u8> {
         match self.radio_requests.front() {
@@ -679,6 +685,21 @@ impl Harness {
                 &mut self.rx,
                 &mut self.tx,
                 finish,
+            )
+        }
+    }
+
+    fn step_budget(&mut self, budget: u32) -> Control {
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            super::step_budget(
+                &mut self.session,
+                &mut self.host,
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                budget,
             )
         }
     }
@@ -1667,7 +1688,10 @@ fn an_accepted_host_disconnect_is_ranked_before_the_pdu_is_fixed() {
         std::vec![0x07, 2, 2, 0x14],
         "the accepted Host reason is not dropped"
     );
-    assert_eq!(h.host.commits, 1, "the HCI layer was told the PDU is fixed");
+    assert_eq!(
+        h.host.live_commits, 1,
+        "the HCI layer was told the PDU is fixed"
+    );
     assert!(h.host.radio_requests.is_empty());
 
     h.radio.push(FakeRadio::frame(empty_with(true, true)));
@@ -1698,28 +1722,47 @@ fn a_running_t_terminate_outlasts_the_budget_cap() {
 
     // The cap is already reached, the T_terminate is not: keep going.
     let cap = h.clock.now();
-    assert_ne!(h.step(cap), Control::Finish);
+    assert_ne!(h.step_budget(cap), Control::Finish);
 
     // The peer's ACK ends the link with the Host's reason, not the cap.
     h.radio.push(FakeRadio::frame(empty_with(true, true)));
     h.radio.push(FakeRadio::missed());
-    assert_eq!(h.step(cap), Control::Closed(0x16));
+    assert_eq!(h.step_budget(cap), Control::Closed(0x16));
     assert_eq!(h.host.closes, std::vec![0x16]);
 }
 
 #[test]
-fn the_budget_cap_closes_once_the_t_terminate_has_run_out() {
+fn an_unacknowledged_terminate_closes_with_0x22_not_the_budget_finish() {
     let mut h = Harness::new();
-    h.session.request_owner_terminate(&mut h.host, 0);
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
     h.radio.push(FakeRadio::frame(empty_pdu()));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     let end = h.session.termination_deadline().expect("T_terminate runs");
     let cap = h.clock.now();
 
+    // The peer never ACKs: once T_terminate has run out the Host learns that
+    // the reason was not confirmed (Core Vol 4 Part E §7.1.6).
     let late = end.wrapping_sub(h.clock.now()).wrapping_add(1);
     h.clock.advance(late);
-    assert_eq!(h.step(cap), Control::Finish);
+    assert_eq!(h.step_budget(cap), Control::Closed(0x22));
+    assert_eq!(h.host.closes, std::vec![0x22]);
+}
+
+#[test]
+fn an_rf_slot_boundary_is_not_stretched_by_a_running_t_terminate() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.termination_deadline().is_some());
+
+    // `step` is the scheduler entry: its `finish` is this slot's end, and a
+    // T_terminate must not carry the event past it into the next RF user.
+    let slot_end = h.clock.now();
+    assert_eq!(h.step(slot_end), Control::Finish);
+    assert!(h.host.closes.is_empty(), "the session budget did not apply");
 }
 
 #[test]
@@ -1728,7 +1771,21 @@ fn a_cap_that_is_reached_before_the_terminate_is_queued_still_closes() {
     h.session.request_owner_terminate(&mut h.host, 0);
     assert_eq!(h.session.termination_deadline(), None);
     let cap = h.clock.now();
-    assert_eq!(h.step(cap), Control::Finish);
+    assert_eq!(h.step_budget(cap), Control::Finish);
+}
+
+#[test]
+fn a_terminate_fixed_in_the_first_event_is_committed_after_the_connection_is_published() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.connections, 1, "first event publishes the link");
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13]);
+    // The bridge had no handle when the PDU was fixed; it must hear of it
+    // once it has one, or it would still accept a Disconnect.
+    assert_eq!(h.host.live_commits, 1);
 }
 
 #[test]
@@ -2668,6 +2725,21 @@ impl CentralHarness {
         }
     }
 
+    fn step_budget(&mut self, budget: u32) -> Control {
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            central::step_budget(
+                &mut self.link,
+                &mut self.host,
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                budget,
+            )
+        }
+    }
+
     /// The table advances the counter before the next dispatch.
     fn complete(&mut self) {
         self.link.advance_one().unwrap();
@@ -3555,6 +3627,61 @@ fn central_encrypted_protocol_failure_keeps_its_own_report_once_built() {
     // the air reason stays 0x1e, so the local report must stay 0x1e too.
     h.link.request_host_terminate(0x14, 0);
     assert_eq!(h.link.terminate_state(), (None, None, Some(0x1e)));
+}
+
+#[test]
+fn central_terminate_fixed_in_the_first_event_is_committed_after_publish() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    assert_eq!(h.host.connections, 1);
+    assert_eq!(&h.radio.sent[0][2..], &[0x02, 0x14], "Host reason on air");
+    // The terminate was queued before the first reply published the link.
+    assert_eq!(h.host.live_commits, 1);
+}
+
+#[test]
+fn central_unacknowledged_terminate_closes_with_0x22_after_the_budget() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let end = h.link.termination_deadline_us().expect("T_terminate runs");
+    let cap = h.clock.now();
+
+    let late = end.wrapping_sub(h.clock.now()).wrapping_add(1);
+    h.clock.advance(late);
+    assert_eq!(h.step_budget(cap), Control::Closed(0x22));
+    assert_eq!(h.host.closes, std::vec![0x22]);
+}
+
+#[test]
+fn central_slot_boundary_is_not_stretched_by_a_running_t_terminate() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    assert!(h.link.termination_deadline_us().is_some());
+
+    let slot_end = h.clock.now();
+    // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+    let control = unsafe {
+        central::step(
+            &mut h.link,
+            &mut h.host,
+            &mut h.radio,
+            &h.clock,
+            &mut h.rx,
+            &mut h.tx,
+            slot_end,
+        )
+    };
+    assert_eq!(control, Control::Finish);
+    assert!(h.host.closes.is_empty());
 }
 
 #[test]

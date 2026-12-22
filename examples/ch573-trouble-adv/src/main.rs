@@ -370,7 +370,7 @@ async fn controller_task(
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
                 // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
-                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
+                unsafe { link::step_budget(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -385,8 +385,8 @@ async fn controller_task(
                     adv_len = 0;
                 }
                 Control::Finish => {
-                    // Hard cap: the terminate handshake did not finish, so close
-                    // locally (0x16) without a PDU the peer could act on.
+                    // Cap reached before any terminate PDU was queued: close
+                    // locally (0x16). A running T_terminate ends via Closed.
                     let closed = {
                         let mut host = RunnerHost::new(soft, Extras);
                         link::close_session(&mut host, radio, clock, s, 0x16)

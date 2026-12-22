@@ -119,10 +119,12 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   `P5_BUDGET_SECS=<1..1800>` for a diagnostic deadline image; the value in µs
   is readable from the `CONNECTION_BUDGET_US` symbol. A budget shorter than
   one T_terminate (supervision timeout plus four intervals) is stretched to
-  it (`link::budget_schedule`). Even then `link::step` holds the hard cap off
+  it (`link::budget_schedule`). Even then `link::step_budget` holds the cap off
   a T_terminate that is already running until it gets its ACK or expires, so
   a late queue or a longer timeout after a connection update cannot cut it
-  short. A Reset accepted just as the link closes is answered when the close
+  short. Plain `link::step` keeps its `finish` as a hard RF slot boundary
+  (schedulers pass the ticket end), so a T_terminate never carries an event
+  into the next RF user's slot. A Reset accepted just as the link closes is answered when the close
   lands (Command Complete `0x00`), not dropped.
   The budget only matters
   when the peer's supervision timeout outlasts it; macOS and CPH2411 default
@@ -134,11 +136,17 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   still waiting for its slot replaces the owner reason on air (the Host still
   sees `0x16`); once the PDU is queued, or built on an encrypted link, its
   reason is final and the Host's HCI_Disconnect is refused with Command
-  Disallowed (`0x0c`), so no accepted command loses its reason. T_terminate starts when
+  Disallowed (`0x0c`), so no accepted command loses its reason; that also holds
+  when the PDU was fixed in the first event, before the Host had a handle
+  (the commit is repeated once the connection is published). T_terminate starts when
   the PDU is queued, not when it is requested (Core Vol 6 Part B §5.1.6).
   `close_session` alone stops the radio without sending that PDU, so the peer
   would only see its supervision timeout. If the handshake has not finished by
-  the budget end, the controller still closes locally with `0x16`. The runs
+  the budget end the link keeps running until its ACK or the T_terminate expiry;
+  an expiry without an ACK closes with `0x22` (LMP/LL Response Timeout, the
+  code Core Vol 4 Part E §7.1.6 suggests when the peer's receipt of the reason
+  is unconfirmed). Only a cap reached before the
+  PDU was queued closes locally with `0x16`. The runs
   below predate this change and sent `0x16` on air. On the 20 s image of
   `e329d19` (`7c0259e7…`, 2026-12-22 18:15) CPH2411 reported status 19 and
   the board closed with `0x16`; that capture does not contain the PDU, so
