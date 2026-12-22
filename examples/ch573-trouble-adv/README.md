@@ -145,9 +145,10 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   the budget end the link keeps running until its ACK or the T_terminate expiry;
   an expiry without an ACK closes with `0x22` (LMP/LL Response Timeout, the
   code Core Vol 4 Part E §7.1.6 suggests when the peer's receipt of the reason
-  is unconfirmed). The table deadline follows suit: while the PDU is
-  unacknowledged it is the earlier of T_terminate and supervision, reported as
-  termination, so a tie or a refreshed supervision timer cannot change it. Only a cap reached before the
+  is unconfirmed). The table deadline follows suit: the timer that runs out
+  first names the close, and a tie goes to T_terminate (Core Vol 1 Part F
+  §2.8). A supervision timeout that is strictly earlier keeps `0x08`, so a
+  refreshed supervision timer cannot move the close either way. Only a cap reached before the
   PDU was queued closes locally with `0x16`. The runs
   below predate this change and sent `0x16` on air. On the 20 s image of
   `e329d19` (`7c0259e7…`, 2026-12-22 18:15) CPH2411 reported status 19 and

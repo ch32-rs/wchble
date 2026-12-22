@@ -416,6 +416,19 @@ bounded and does not include security or multi-role work.
     Cross-built: those four plus `ch573-trouble-adv` (default and
     `P5_BUDGET_SECS=1`), `ch573-peripheral`, `ch585-peripheral`, `ch32v208-ble`
     and `ch32v208-cp-gatt` in six feature combinations. Not run on a board.
+    Item (1) over-reached and is refined in the next entry: it reported
+    termination even when supervision ran out first.
+  - 2026-12-22 (sixth review of `427bf38`, host-tested only): the close is
+    named by the timer that runs out first, and a tie goes to T_terminate
+    (Core Vol 1 Part F §2.8). `ControlState::terminate_first_deadline_us`
+    returns T_terminate only when it is not later than supervision, in
+    `event_deadline()` and `expiration()` of both roles, so a Central that
+    queued the terminate after its last valid packet and then lost the peer
+    keeps `0x08` (`a_supervision_timeout_that_runs_out_first_keeps_0x08`,
+    `central_supervision_timeout_that_runs_out_first_keeps_0x08`; both fail
+    with the previous selection). Cross-built `ch573-trouble-adv`,
+    `ch585-trouble-gatt`, `ch32v208-ble` and `ch32v208-cp-gatt` in six feature
+    combinations. Not run on a board.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed

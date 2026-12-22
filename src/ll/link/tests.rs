@@ -1817,6 +1817,33 @@ fn equal_supervision_and_terminate_deadlines_report_the_terminate() {
 }
 
 #[test]
+fn a_supervision_timeout_that_runs_out_first_keeps_0x08() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+
+    // Supervision runs out one microsecond before T_terminate does.
+    let timeout_us = u32::from(h.session.conn.params.timeout) * 10_000;
+    let base = end.wrapping_sub(timeout_us).wrapping_sub(1);
+    assert!(h.session.conn.on_rx_anchor(base, 0));
+    let supervision = end.wrapping_sub(1);
+    assert_eq!(h.session.conn.supervision_deadline_us(), supervision);
+    assert_eq!(
+        h.session.event_deadline(),
+        (supervision, CloseCause::SupervisionTimeout)
+    );
+
+    // Polled late, with both timers gone, the earlier one still names the close.
+    h.clock
+        .advance(end.wrapping_sub(h.clock.now()).wrapping_add(10));
+    let now = h.clock.now();
+    assert_eq!(h.session.expiration(&mut h.host, now), Some(0x08));
+}
+
+#[test]
 fn a_terminate_fixed_in_the_first_event_is_committed_after_the_connection_is_published() {
     let mut h = Harness::new();
     h.session.request_owner_terminate(&mut h.host, 0);
@@ -3728,6 +3755,34 @@ fn central_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_pac
         (expiry.cause, expiry.reason),
         (CloseCause::Termination, 0x22)
     );
+}
+
+#[test]
+fn central_supervision_timeout_that_runs_out_first_keeps_0x08() {
+    use crate::ll::sched::ScheduledLink;
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let end = h.link.termination_deadline_us().expect("T_terminate runs");
+
+    // The terminate was queued after the last valid packet and the peer went
+    // silent: supervision runs out one microsecond before T_terminate does.
+    let timeout_us = u32::from(h.link.conn.params.timeout) * 10_000;
+    let base = end.wrapping_sub(timeout_us).wrapping_sub(1);
+    assert!(h.link.conn.on_rx(base, 0, true));
+    let supervision = end.wrapping_sub(1);
+    assert_eq!(h.link.conn.supervision_deadline_us(), supervision);
+    let window = h.link.window();
+    assert_eq!(window.deadline_cause, CloseCause::SupervisionTimeout);
+    assert_eq!(window.deadline_us, supervision);
+    assert_eq!(window.deadline_reason, 0x08);
+
+    h.clock
+        .advance(end.wrapping_sub(h.clock.now()).wrapping_add(10));
+    assert_eq!(h.step_budget(h.clock.now()), Control::Closed(0x08));
+    assert_eq!(h.host.closes, std::vec![0x08]);
 }
 
 #[test]

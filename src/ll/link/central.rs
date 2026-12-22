@@ -185,8 +185,8 @@ impl<E: AesEngine> CentralLink<E> {
 
     fn expiration<H: LinkHost>(&mut self, host: &mut H, now: u32) -> Option<u8> {
         let supervision = self.conn.supervision_deadline_us();
-        let unacked = self.control.unacked_terminate_deadline_us(supervision);
-        if unacked.is_some_and(|at| time_reached(now, at)) {
+        let terminate = self.control.terminate_first_deadline_us(supervision);
+        if terminate.is_some_and(|at| time_reached(now, at)) {
             host.stat_inc(STAT_TERMINATION_EXPIRED);
             // No ACK for LL_TERMINATE_IND: the peer's receipt is unconfirmed.
             return Some(0x22);
@@ -278,7 +278,7 @@ impl<E: AesEngine> CentralLink<E> {
     /// Hard deadline of the next event, with the cause the table reports.
     fn event_deadline(&self) -> (u32, CloseCause) {
         let supervision = self.conn.supervision_deadline_us();
-        match self.control.unacked_terminate_deadline_us(supervision) {
+        match self.control.terminate_first_deadline_us(supervision) {
             Some(at) => (at, CloseCause::Termination),
             None if self.conn.established() => (supervision, CloseCause::SupervisionTimeout),
             None => (supervision, CloseCause::EstablishmentTimeout),
