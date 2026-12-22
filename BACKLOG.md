@@ -315,6 +315,21 @@ bounded and does not include security or multi-role work.
   3 stopped capturing when the runner was interrupted. One captured
   terminate on the committed image. The default 30-minute budget is
   unchanged; the terminate now starts one supervision window before it.
+  **2026-12-22 13:59–14:01, two repeats on `0c5e8e90…`:** repeat 2's capture
+  shows the peripheral `LL_TERMINATE_IND` `0x16` (event 348, CRC ok), with
+  phone status 22 and board close `0x16`; that run's GATT pass stopped after
+  the reads because the phone app logged duplicate callbacks, cause unknown.
+  Repeat 1 completed GATT but ended with phone status 22 and board close
+  `0x08`, and its capture lost the connection early; the phone's 16 s hold
+  ended near the disconnect, so that run does not show who ended the link.
+  **2026-12-22 14:05, macOS on `883e0dfb…` (the image the user named; not the
+  `b47f6a6` head build):** one pass and two passes in one boot each completed
+  discover/read/write/notify on the Mac; board `GATTSTATS` 1/1/1 and 2/2/2,
+  CONNECT_IND count 1 and 2, close `0x13`, no panic; pass 2 read back the
+  value written in pass 1. Captures show each CONNECT_IND but not every ATT
+  packet. The first flash of this image read back wrong at the tail of each
+  4 KiB page; a reflash read back correctly before the runs. The head default
+  image `95b9649f…` has not been run with macOS.
   The disconnect panic and intermittent connection failures remain
   unverified.
 - [x] Resolve why the Android probe app does not receive the CH573

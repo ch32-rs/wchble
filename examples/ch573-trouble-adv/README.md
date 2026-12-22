@@ -124,7 +124,9 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   20 s image (`0c5e8e90…`, 2026-12-22), three runs each ended with the phone
   reporting status 22 and the board closing with `0x16`; one capture shows
   the peripheral's `LL_TERMINATE_IND` `0x16`, the other two stop just before
-  the link ends.
+  the link ends. Of two later repeats, one capture again shows the
+  `LL_TERMINATE_IND` `0x16`; the other ended with board close `0x08` and a
+  capture that lost the connection, cause unknown.
 
 ## Board-side diagnostics
 
@@ -146,8 +148,10 @@ spawn failures), 46/47 (session loop / continue), 48 (events served), 52–56
   are board-verified on CPH2411, and the PR #62 review-fix image was re-run
   once on macOS and once on CPH2411 (2026-12-22); the `c74c3a1` image also
   served two Android connections in one boot. The deadline close has run on
-  the board; on the committed terminate-before-close image, one capture
-  shows the `LL_TERMINATE_IND` `0x16` (2026-12-22).
+  the board; on the committed terminate-before-close image, two captures
+  show the `LL_TERMINATE_IND` `0x16` (2026-12-22). A later repeat ended with
+  board close `0x08` and no usable capture, cause unknown. The `c74c3a1`
+  image also served one macOS pass and two macOS passes in one boot.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server. The cause is still
   unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution
