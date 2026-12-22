@@ -301,8 +301,19 @@ bounded and does not include security or multi-role work.
   `LL_TERMINATE_IND` before the forced close. Requesting the terminate one
   supervision window before the budget ends (`6291eb90…`) gave one run where
   the phone saw status 22 and the capture shows `LL_TERMINATE_IND` `0x16`.
-  That change is committed after `5840943` and has not been re-run on the
-  board from the committed source. The default 30-minute budget is
+  **2026-12-22 13:47–13:54, committed 20 s image `0c5e8e90…` (`b47f6a6`,
+  read back with only padding bytes differing):** three boots, one Android
+  pass each. Every pass completed read/write/notify (`GATTSTATS` 1/1/1), the
+  phone reported status 22 about 15.2 s after connecting, the board closed
+  with `P5STATS[31]=0x16`, `[16]=2`, no panic, and the board advertised again
+  about 5 s after the link ended. Run 1 (`budget20-commit-0c5e8e90`): the
+  capture shows CONNECT_IND at 13:49:58.640 (access address `0xd37c12d3`),
+  the ATT discovery/read/write, and the peripheral's `LL_TERMINATE_IND`
+  `0x16` at 13:50:13.585 (event 349, CRC ok). Runs 2 and 3 also ended with
+  phone status 22 and board close `0x16`, but their captures stop on central
+  empty PDUs without the terminate: run 2 followed the whole connection, run
+  3 stopped capturing when the runner was interrupted. One captured
+  terminate on the committed image. The default 30-minute budget is
   unchanged; the terminate now starts one supervision window before it.
   The disconnect panic and intermittent connection failures remain
   unverified.
