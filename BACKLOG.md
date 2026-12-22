@@ -32,6 +32,20 @@ The connected CH57x bring-up board is **CH573**, with recorded probe
 A CH572 backend stub or historical plan does not identify the connected board
 or authorize CH572 hardware work.
 
+The current CH592 board is on WCH-Link probe `1a86:8010:2FC58F06B4A9`
+(`probe-rs info`: family CH59X, Chip ID `0x92000000`, detected CH592;
+re-checked 2026-12-22). The package variant and LED/button pins are not yet
+recorded. The older CH592 record naming `F93D8F067E10` is untrusted because
+that probe now maps to CH585.
+
+- **CH592 support status (2026-12-22):** only the RF smoke is board-verified.
+  `examples/ch592-rf-smoke` built from `main` @ `23fd1c5` (ELF sha256
+  `2433b12b…`) printed init/TX/RX markers on SDI, and the nRF sniffer saw
+  CRC-valid `ADV_IND` frames with AdvA bytes `c1:ff:ee:00:00:01` named
+  `wch592`, mostly on ch37 with only a few on ch38/ch39 (raw records
+  local-only: `local-docs/results/ch592-p1-s0-20261222/`). No CH592
+  connection, Host, GATT, 2M or DLE run exists yet.
+
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
   37/38/39 (AdvA `c1:ff:ee:00:00:73`, name `wch573`) **passes on air** with
@@ -1515,6 +1529,10 @@ fixture's fixed 600 µs single-AUX case.
   source got 186 reports / 0 misses (1M) and 181 / 1 (2M), interval 128, last
   0x0f payload matched. Evidence:
   `local-docs/results/ch32v208-parity-20261216/ext-scan/`.
+- [ ] **CH592 has no connection or Host example yet.** The 2026-12-22 RF
+  smoke re-run (see Current baseline) is the only CH592 board evidence;
+  the next step is a single-link peripheral example with an independent
+  T_IFS capture.
 - [ ] **CH592/CH573 extended scanning are code-only.** They share the
   controller code but have no extended-scan example or board run; do not infer
   capability from the shared path or the V208 result.

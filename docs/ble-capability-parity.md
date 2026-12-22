@@ -1,6 +1,9 @@
 # BLE capability parity: WCH EVT examples vs wchble
 
-Status: 2026-12-20. Baseline: `main` @ `196ba68` plus the `ch32v208-parity`
+Status: 2026-12-22. Baseline: `main` @ `23fd1c5`. CH592 rows updated after
+the 2026-12-22 RF smoke re-run on probe `1a86:8010:2FC58F06B4A9`.
+
+Previous status: 2026-12-20, `main` @ `196ba68` plus the `ch32v208-parity`
 branch commits. V208 CP dual-role now lives in `examples/ch32v208-cp-gatt`
 (crate split 2026-12-19, not re-run on the board). HOGP on that crate builds/links (binary)
 after `codegen-units = 1`; board not verified. HID privacy/FAL was re-run
@@ -39,7 +42,8 @@ Rules:
   `openwch/ch32v20x` are marked `external-evidence` with the commit.
 - Board identity must be re-checked for every hardware session. Recorded
   probes: CH573 `1a86:8010:5CED8F06E1D2`, CH32V208
-  `1a86:8010:7E238F0602BE`, CH585 `1a86:8010:F93D8F067E10`.
+  `1a86:8010:7E238F0602BE`, CH585 `1a86:8010:F93D8F067E10`,
+  CH592 `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`, 2026-12-22).
 
 ## Official inventory
 
@@ -117,8 +121,8 @@ connection. Coexistence must be tested separately.
 | CH585 BLE Host | CH585 EVT examples | Full vendor Host/GATT roles | `board-verified` Host/GATT/central/HOGP (`examples/ch585-trouble-gatt`, `ch585-central`) | Primary target |
 | CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`), SoftRunner DTM (`examples/ch32v208-dtm`), extended scan/sync (`examples/ch32v208-ext-scan`), raw-HCI extended/periodic advertising (`examples/ch32v208-ext-adv`), encrypted HID keyboard + privacy/FAL (`examples/ch32v208-hid-keyboard`, 2026-12-16; privacy/FAL re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix), Mac/Android central 3/3 via scheduled TX (`examples/ch32v208-central`, `CONNECT_OFFSET=120`, 2026-12-16), CP 1P+1C outbound GATT (`examples/ch32v208-cp-gatt`, 2026-12-16 combined image); HOGP builds/links (binary) on the 2026-12-19 split crate, board not verified; 1P+3C `multi-link` SRAM-limited | Secondary target; Coded explicitly rejected; PAwR not verified |
 | CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 Host/GATT Mac (2026-12-17) and Android ADV+GATT (2026-12-18) on `examples/ch573-trouble-adv` | Reconnection / deadline expiry still open |
-| CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController | `code` RF smoke only (`examples/ch592-rf-smoke`); no Host example | Code-only until a board is confirmed |
-| CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus PAwR | `code` RF smoke only (`examples/ch582-rf-smoke`); backend lacks `LinkRadio` | Code-only; no current board |
+| CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController; the local CH592 EVT has no PAwR folder | `board-verified` RF smoke only (`examples/ch592-rf-smoke`, 2026-12-22, probe `1a86:8010:2FC58F06B4A9`, nRF sniffer saw CRC-valid `ADV_IND` named `wch592`, mostly on ch37); no Host example | RF smoke only; connection, Host and GATT not started |
+| CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus RemoteController | `code` RF smoke only (`examples/ch582-rf-smoke`); backend lacks `LinkRadio` | Code-only; no current board |
 | CH572 / CH595 | CH572/CH595 EVT examples | CH572: peripheral/HID/SpeedTest/RF_PHY; CH595: broad family | `absent`; both are `stub_radio!` backends | Out of scope until MMIO is ported and a board is available |
 
 ## Per-chip support
@@ -128,7 +132,7 @@ connection. Coexistence must be tested separately.
 | CH585 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
 | CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM, extended scan/sync, raw-HCI ext/periodic adv, HID keyboard + privacy/FAL, central, CP 1P+1C | `board-verified` (HID/privacy/FAL/DTM/ext/periodic/central Mac+Android; CP outbound GATT) | Secondary target; 64 KiB SRAM; HOGP builds/links (binary), board not verified; 1P+3C multi-link SRAM-limited (`multi-link` Host links ~49 KiB BSS) |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable + Host GATT (Mac + Android) | `board-verified` | P5 Mac GATT 2026-12-17; Android ADV+GATT 2026-12-18 (`d4c838c2…`); 18 KiB SRAM; `small-ram` HCI 128 B; TX `.highcode` carve-out |
-| CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke only | Historical 2026-11-08 run on `F93D…`; probe serial now maps to CH585 | Code-only; 26 KiB SRAM; no Host example |
+| CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke only | `board-verified` RF smoke 2026-12-22 on probe `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`); the 2026-11-08 run on `F93D…` is untrusted history | 26 KiB SRAM; no connection or Host example yet |
 | CH583 | 5.0 | 2M/1M/500K/125K | `Radio` only, no `LinkRadio`; 1M-only `check_mode` | RF smoke only | No current board | Code-only; Coded/2M driver gap |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
 | CH595 | 5.4 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
@@ -150,10 +154,11 @@ connection. Coexistence must be tested separately.
 
 ## Known evidence conflicts and traps
 
-1. **CH592 probe serial.** `examples/ch592-rf-smoke/README.md` records a
-   2026-11-08 run on `1a86:8010:F93D8F067E10`, while the 2026-12-08 probe map
-   records that serial as CH585. The historical run is retained, but CH592
-   board identity must be re-confirmed before any current CH592 claim.
+1. **CH592 probe serial.** The older `examples/ch592-rf-smoke/README.md`
+   record named `1a86:8010:F93D8F067E10` for a 2026-11-08 run; that serial now
+   maps to the CH585 probe, so the run is retained only as untrusted history.
+   The current CH592 board is on `1a86:8010:2FC58F06B4A9` (Chip ID
+   `0x92000000`, re-checked 2026-12-22); re-check per session.
 2. **CH32V208 probe serial.** Older records use `2FC48F06B4A8`; the current
    map uses `7E238F0602BE`. Both are historical; re-check per session.
 3. **CH585/CH592/CH32V208 Coded.** `set_phy` now rejects Coded explicitly by

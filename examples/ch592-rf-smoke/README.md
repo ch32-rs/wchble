@@ -18,10 +18,33 @@ On-target verification for `wchble`'s CH592 (CH59x) RF path.
 SDI markers: `rf init ok`, `LLE …` / `RFEND …` / `BB …`, `tx ch{37,38,39} ok`,
 `rx listen hit|arm-clear`, `adv loop`, `rx loop hit len=N crc=true`.
 
-Verified 2026-11-08 on `1a86:8010:F93D8F067E10` (SDI
-`/dev/cu.usbmodemF93D8F067E102`): init + TX 37/38/39 + RX hits with `crc=true`.
-A CH32V208 reference receiver decodes the CH592 ADV_IND (`crc=true`) and macOS
-CoreBluetooth sees the local name `wch592` at ≈ −43 dBm.
+## Board evidence (2026-12-22)
+
+CH592 on WCH-Link probe `1a86:8010:2FC58F06B4A9`; `probe-rs info` reported
+family `0x0b` (CH59X), Chip ID `0x92000000`, detected as CH592. Image built
+with `cargo build --release` from `main` @ `23fd1c5` (ELF sha256
+`2433b12b33d73f4c1ca46970b5ed138fe66844c29bdb158dffd9ab97fc3422d9`), flashed
+with `wlink -d 1a86:8010:2FC58F06B4A9 flash --enable-sdi-print`.
+
+- SDI: `rf init ok`, the six `tx ch3x ok` lines, both RX rounds `arm-clear`,
+  then `adv loop` and `rx loop hit len=34 crc=true` (ambient advertiser).
+- nRF Sniffer for Bluetooth LE (`1915:522a`, serial `8D4391AA608D9EE4`):
+  two captures (78 s and 48 s; the sniffer ran past the requested 30 s and
+  10 s, cause not checked) hold 117 and 96 CRC-valid `ADV_IND` frames carrying
+  AdvA bytes `c1:ff:ee:00:00:01` and local name `wch592`, with no CRC-bad
+  target frame. RSSI was mostly −58 to −63 dBm. The 78 s capture also holds
+  one `SCAN_REQ` to that address from `28:af:42:30:5c:65`. Raw records are local-only under
+  `local-docs/results/ch592-p1-s0-20261222/`.
+- Limits: the passive sniffer scan saw ch37 far more often than ch38/ch39
+  (198/3/12 CRC-valid `ADV_IND` over both captures), so ch38/ch39 on-air TX
+  rests on a few frames each and the cause was not checked. `wlink flash`
+  printed no verify result. No connection, 2M, Host or GATT claim follows
+  from this example.
+
+The earlier 2026-11-08 record named probe `1a86:8010:F93D8F067E10` and a
+CH32V208 reference receiver plus macOS CoreBluetooth. That probe now maps to a
+CH585, so the 2026-11-08 board identity is not trustworthy and that record is
+kept only as history.
 
 Two CH592-specific traps this example guards: `TX_DONE` at window expiry is not
 radiation (verify with the second receiver), and the `IRQSTAT` W1C is gated by
@@ -36,7 +59,8 @@ wlink -d 1a86:8010:<SERIAL> flash --enable-sdi-print \
   target/riscv32imc-unknown-none-elf/release/ch592-rf-smoke
 ```
 
-Requires a sibling checkout of
+Open the probe's SDI serial port (`/dev/cu.usbmodem<SERIAL>2`) before flashing
+so the boot lines are not lost. Requires a sibling checkout of
 [`ch5xx-hal`](https://github.com/ch32-rs/ch5xx-hal) at `../../../ch5xx-hal` and
 `wlink` on `PATH`. `wlink --watch-serial` may open another attached probe's
 serial; pin the probe with `-d` for flashing and read SDI on its own
