@@ -1775,6 +1775,48 @@ fn a_cap_that_is_reached_before_the_terminate_is_queued_still_closes() {
 }
 
 #[test]
+fn the_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+
+    // A valid packet without an ACK refreshes supervision past T_terminate.
+    h.clock.advance(50_000);
+    assert!(h.session.conn.on_rx_anchor(h.clock.now(), 0));
+    assert!(crate::ll::conn::time_reached(
+        h.session.conn.supervision_deadline_us(),
+        end
+    ));
+    assert_eq!(h.session.event_deadline(), (end, CloseCause::Termination));
+
+    h.clock.advance(end.wrapping_sub(h.clock.now()));
+    let now = h.clock.now();
+    assert_eq!(h.session.expiration(&mut h.host, now), Some(0x22));
+}
+
+#[test]
+fn equal_supervision_and_terminate_deadlines_report_the_terminate() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+
+    // Put the supervision base exactly one timeout before T_terminate ends.
+    let timeout_us = u32::from(h.session.conn.params.timeout) * 10_000;
+    assert!(h.session.conn.on_rx_anchor(end.wrapping_sub(timeout_us), 0));
+    assert_eq!(h.session.conn.supervision_deadline_us(), end);
+    assert_eq!(h.session.event_deadline(), (end, CloseCause::Termination));
+    h.clock.advance(end.wrapping_sub(h.clock.now()));
+    let now = h.clock.now();
+    assert_eq!(h.session.expiration(&mut h.host, now), Some(0x22));
+}
+
+#[test]
 fn a_terminate_fixed_in_the_first_event_is_committed_after_the_connection_is_published() {
     let mut h = Harness::new();
     h.session.request_owner_terminate(&mut h.host, 0);
@@ -3656,6 +3698,36 @@ fn central_unacknowledged_terminate_closes_with_0x22_after_the_budget() {
     h.clock.advance(late);
     assert_eq!(h.step_budget(cap), Control::Closed(0x22));
     assert_eq!(h.host.closes, std::vec![0x22]);
+}
+
+#[test]
+fn central_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet() {
+    use crate::ll::sched::ScheduledLink;
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let end = h.link.termination_deadline_us().expect("T_terminate runs");
+
+    // A later valid packet without an ACK pushes supervision past T_terminate.
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let window = h.link.window();
+    assert_eq!(window.deadline_cause, CloseCause::Termination);
+    assert_eq!(window.deadline_us, end);
+    assert_eq!(window.deadline_reason, 0x22);
+
+    h.clock.advance(end.wrapping_sub(h.clock.now()));
+    let expiry = h
+        .link
+        .expiry(h.clock.now())
+        .expect("expires at the deadline");
+    assert_eq!(
+        (expiry.cause, expiry.reason),
+        (CloseCause::Termination, 0x22)
+    );
 }
 
 #[test]

@@ -746,6 +746,18 @@ impl ControlState {
             .is_some_and(|end| super::conn::time_reached(now_us, end))
     }
 
+    /// While LL_TERMINATE_IND is unacknowledged: the earlier of T_terminate and
+    /// the supervision deadline, so a refresh cannot push the close back.
+    pub fn unacked_terminate_deadline_us(&self, supervision_us: u32) -> Option<u32> {
+        self.termination_deadline_us.map(|end| {
+            if super::conn::time_reached(end, supervision_us) {
+                supervision_us
+            } else {
+                end
+            }
+        })
+    }
+
     /// Invoke once for each newly accepted LLID=3 packet, never for retries.
     /// Reserve a response slot before accepting the peer's SN. The caller must
     /// retain a reply until `LinkSequence::queue` succeeds (an empty packet may

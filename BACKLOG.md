@@ -401,6 +401,21 @@ bounded and does not include security or multi-role work.
     Open: a budget cap reached while an accepted Host Disconnect has not been
     queued yet still closes with `0x16` through `Finish`, so that reason is
     unconfirmed too.
+  - 2026-12-22 (fifth review of `db7e1fb`, host-tested only): (1) the
+    table's `event_deadline()` (peripheral and central) now returns the earlier
+    of T_terminate and supervision while an LL_TERMINATE_IND is unacknowledged,
+    with cause `Termination`, so a tie or a valid packet that refreshes
+    supervision cannot turn the close into `0x08` or push it later
+    (`equal_supervision_and_terminate_deadlines_report_the_terminate`,
+    `the_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet`,
+    `central_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet`).
+    (2) The outer `while` of `ch32v208-hid-keyboard`, `ch32v208-trouble-gatt`,
+    `ch585-hid-keyboard` and `ch585-trouble-gatt` (non-table path) stopped at the
+    raw `finish`, so `step_budget` never ran during a T_terminate; the loops now
+    continue while a session is live and leave through its `Control` result.
+    Cross-built: those four plus `ch573-trouble-adv` (default and
+    `P5_BUDGET_SECS=1`), `ch573-peripheral`, `ch585-peripheral`, `ch32v208-ble`
+    and `ch32v208-cp-gatt` in six feature combinations. Not run on a board.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed
