@@ -237,6 +237,16 @@ bounded and does not include security or multi-role work.
     `local-docs/results/ch573-p5-android-gatt-20261218/` (local).
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
+  - 2026-12-22 (branch `ch573-p5-next`): on Trouble `3aa6fd2`,
+    `Connection::next()` and `GattConnection::next()` take the connection
+    table borrow only inside one `poll_fn` call and drop it before
+    returning `Pending`, so neither holds a `RefCell` borrow across the
+    disconnect. Host tests in `tests/trouble-host` (`disconnect.rs`) keep
+    each `next()` pending, alone and beside another future, across a
+    controller disconnect with reason `0x08`; both deliver `Disconnected`
+    and reconnect without a panic. This does not reproduce the 2026-12-05
+    panics, which ran an older Trouble revision and example; their cause
+    stays unconfirmed.
   - 2026-12-17 (branch `ch573-p5-rebase`): Host HCI-init panic on current
     `main` was a CH573 stack overflow inside `trouble` `Runner::run`
     (`select3` of rx/control/tx). LTO mis-attributed it to
@@ -288,10 +298,12 @@ bounded and does not include security or multi-role work.
   Deadline runs used `P5_BUDGET_SECS=20` images. A local close alone
   (`f3230e17…`) ended the link with `0x16` on the board, but the phone saw
   status 8 (supervision timeout): the engine does not transmit a queued
-  `LL_TERMINATE_IND` before the forced close. An uncommitted diagnostic
-  edit that requests the terminate one supervision window before the
-  budget ends (`6291eb90…`) gave one run where the phone saw status 22 and
-  the capture shows `LL_TERMINATE_IND` `0x16`; that edit is not in this PR.
+  `LL_TERMINATE_IND` before the forced close. Requesting the terminate one
+  supervision window before the budget ends (`6291eb90…`) gave one run where
+  the phone saw status 22 and the capture shows `LL_TERMINATE_IND` `0x16`.
+  That change is committed after `5840943` and has not been re-run on the
+  board from the committed source. The default 30-minute budget is
+  unchanged; the terminate now starts one supervision window before it.
   The disconnect panic and intermittent connection failures remain
   unverified.
 - [x] Resolve why the Android probe app does not receive the CH573

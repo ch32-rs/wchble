@@ -110,12 +110,18 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   on hardware.
 - The per-connection budget defaults to 30 minutes. Build with
   `P5_BUDGET_SECS=<1..1800>` for a diagnostic deadline image; the value in µs
-  is readable from the `CONNECTION_BUDGET_US` symbol. The budget close (local
-  host `0x16`) only runs when the peer's supervision timeout outlasts it;
-  macOS and CPH2411 default to 5 s, which closes the link with `0x08` first.
-- The budget close stops the link locally: a queued `LL_TERMINATE_IND` is not
-  transmitted first, so the peer sees its supervision timeout (CPH2411
-  status 8) rather than `0x16`, even though the board records `0x16`.
+  is readable from the `CONNECTION_BUDGET_US` symbol. The budget only matters
+  when the peer's supervision timeout outlasts it; macOS and CPH2411 default
+  to 5 s, which closes the link with `0x08` first.
+- One supervision window (peer timeout plus four connection intervals)
+  before the budget ends, the controller requests `LL_TERMINATE_IND` with
+  reason `0x16`, as the other peripheral examples do. `close_session` alone
+  stops the radio without sending that PDU, so the peer would only see its
+  supervision timeout. If the handshake has not finished by the budget end,
+  the controller still closes locally with `0x16`. A 20 s diagnostic image
+  built before this change was committed gave one run where CPH2411 saw
+  status 22 and the capture showed the `LL_TERMINATE_IND`; the committed
+  image has not been re-run.
 
 ## Board-side diagnostics
 
@@ -136,8 +142,8 @@ spawn failures), 46/47 (session loop / continue), 48 (events served), 52–56
 - Android advertisement visibility and the minimal unencrypted GATT path above
   are board-verified on CPH2411, and the PR #62 review-fix image was re-run
   once on macOS and once on CPH2411 (2026-12-22); the `c74c3a1` image also
-  served two Android connections in one boot. The deadline close works on
-  the board, but the peer is not sent `LL_TERMINATE_IND` first.
+  served two Android connections in one boot. The deadline close has run on
+  the board; the committed terminate-before-close change has not.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server. The cause is still
   unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution

@@ -320,6 +320,10 @@ async fn controller_task(
     let mut session: Option<Session<Aes128>> = None;
     // Per-connection budget; `P5_BUDGET_SECS` shortens it for deadline runs.
     let mut finish = 0u32;
+    // Terminate starts one supervision window before `finish`, so the peer
+    // sees LL_TERMINATE_IND instead of waiting out its own timeout.
+    let mut terminate_at = 0u32;
+    let mut terminating = false;
     // Non-zero while an unconfirmed stop is being flushed by this loop.
     let mut flush_left = 0u8;
 
@@ -346,6 +350,12 @@ async fn controller_task(
             stat(30, 1);
             stat_add(46);
             STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
+            let now = clock.now_us();
+            if !terminating && now.wrapping_sub(terminate_at) as i32 >= 0 {
+                let mut host = RunnerHost::new(soft, Extras);
+                s.request_terminate(&mut host, 0x16, now);
+                terminating = true;
+            }
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
                 // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
@@ -364,9 +374,8 @@ async fn controller_task(
                     adv_len = 0;
                 }
                 Control::Finish => {
-                    // The per-connection budget expired: run the shared close so
-                    // the Host publishes Disconnection Complete (local host,
-                    // 0x16) and can advertise again.
+                    // Hard cap: the terminate handshake did not finish, so close
+                    // locally (0x16) without a PDU the peer could act on.
                     let closed = {
                         let mut host = RunnerHost::new(soft, Extras);
                         link::close_session(&mut host, radio, clock, s, 0x16)
@@ -593,6 +602,12 @@ async fn controller_task(
             // Budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
             finish = clock.now_us().wrapping_add(CONNECTION_BUDGET_US);
+            // The same lead the other peripheral examples use.
+            let term_us =
+                u32::from(params.timeout) * 10_000 + 4 * u32::from(params.interval) * 1_250;
+            // A budget no longer than that lead terminates at once.
+            terminate_at = finish.wrapping_sub(term_us.min(CONNECTION_BUDGET_US));
+            terminating = false;
             stat(50, link_done_lag_ticks());
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));
