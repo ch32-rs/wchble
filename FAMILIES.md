@@ -20,7 +20,7 @@ grade and gap for each row.
 | CH573 / `ch573` | [ch573.rs](src/rf/family/ch573.rs) | [RF smoke](examples/ch573-rf-smoke/README.md), [observer](examples/ch573-observer/README.md), [peripheral](examples/ch573-peripheral/README.md), [Trouble advertising / Host connection](examples/ch573-trouble-adv/README.md); [P4 status / P5](BACKLOG.md#ch573-p4--experimental-delivery-and-remaining-acceptance) | CH573 local roadmap below |
 | CH582M / `ch583` | [ch583.rs](src/rf/family/ch583.rs) | [CH582M RF smoke](examples/ch582-rf-smoke/README.md); this board result does not independently validate every CH583 variant | No dedicated roadmap currently identified |
 | CH585 / `ch585` | [ch585.rs](src/rf/family/ch585.rs) | [RF smoke](examples/ch585-rf-smoke/README.md), [Trouble GATT](examples/ch585-trouble-gatt/README.md), [central](examples/ch585-central/README.md), [extended scanner](examples/ch585-ext-scan/README.md), [DTM](examples/ch585-dtm/README.md); [BACKLOG](BACKLOG.md) | CH585 local roadmap below |
-| CH592 / `ch592` | [ch592.rs](src/rf/family/ch592.rs) | [RF smoke](examples/ch592-rf-smoke/README.md) | No dedicated roadmap currently identified |
+| CH592 / `ch592` | [ch592.rs](src/rf/family/ch592.rs) | [RF smoke](examples/ch592-rf-smoke/README.md); current board on probe `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`, 2026-12-22); package variant and LED pins not yet recorded | No dedicated roadmap currently identified |
 | CH595 / `ch595` | [ch595.rs](src/rf/family/ch595.rs) (stub) | No CH595 on-target example in this repository | No dedicated roadmap currently identified |
 
 The optional, separately managed `local-docs/` contains the CH573 roadmap
