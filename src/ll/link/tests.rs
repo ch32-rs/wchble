@@ -279,6 +279,8 @@ struct RecHost {
     idle_gaps: u32,
     after_close: u32,
     resets: u32,
+    /// Times the LL reported a terminate reason as fixed.
+    commits: u32,
     radio_requests: VecDeque<RadioRequest>,
     x1: Option<X1Snapshot>,
     published: Vec<ConnectionInfo>,
@@ -332,6 +334,7 @@ impl RecHost {
             idle_gaps: 0,
             after_close: 0,
             resets: 0,
+            commits: 0,
             radio_requests: VecDeque::new(),
             x1: None,
             published: Vec::new(),
@@ -558,6 +561,19 @@ impl LinkHost for RecHost {
         self.log.push("reset");
     }
     fn on_disconnect_request(&mut self, _reason: u8) {}
+    fn terminate_committed(&mut self) {
+        self.commits += 1;
+    }
+    fn take_disconnect_request(&mut self) -> Option<u8> {
+        match self.radio_requests.front() {
+            Some(RadioRequest::Disconnect { reason }) => {
+                let reason = *reason;
+                self.radio_requests.pop_front();
+                Some(reason)
+            }
+            _ => None,
+        }
+    }
     fn pre_iteration(&mut self) {}
     fn take_radio_request(&mut self) -> Option<RadioRequest> {
         self.radio_requests.pop_front()
@@ -1632,6 +1648,87 @@ fn an_accepted_host_disconnect_after_the_owner_pdu_still_ends_the_link() {
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
     assert_eq!(h.radio.sent.len(), 1, "no second terminate PDU");
+}
+
+#[test]
+fn an_accepted_host_disconnect_is_ranked_before_the_pdu_is_fixed() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    // Accepted by the HCI layer but not collected by the LL yet.
+    h.host
+        .radio_requests
+        .push_back(RadioRequest::Disconnect { reason: 0x14 });
+
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(
+        h.radio.sent[0],
+        std::vec![0x07, 2, 2, 0x14],
+        "the accepted Host reason is not dropped"
+    );
+    assert_eq!(h.host.commits, 1, "the HCI layer was told the PDU is fixed");
+    assert!(h.host.radio_requests.is_empty());
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+}
+
+#[test]
+fn a_reset_request_is_not_taken_by_the_terminate_ranking() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.host.radio_requests.push_back(RadioRequest::Reset);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13]);
+    assert_eq!(h.host.radio_requests.len(), 1, "Reset still waits for step");
+}
+
+#[test]
+fn a_running_t_terminate_outlasts_the_budget_cap() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.termination_deadline().is_some());
+
+    // The cap is already reached, the T_terminate is not: keep going.
+    let cap = h.clock.now();
+    assert_ne!(h.step(cap), Control::Finish);
+
+    // The peer's ACK ends the link with the Host's reason, not the cap.
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(cap), Control::Closed(0x16));
+    assert_eq!(h.host.closes, std::vec![0x16]);
+}
+
+#[test]
+fn the_budget_cap_closes_once_the_t_terminate_has_run_out() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+    let cap = h.clock.now();
+
+    let late = end.wrapping_sub(h.clock.now()).wrapping_add(1);
+    h.clock.advance(late);
+    assert_eq!(h.step(cap), Control::Finish);
+}
+
+#[test]
+fn a_cap_that_is_reached_before_the_terminate_is_queued_still_closes() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    assert_eq!(h.session.termination_deadline(), None);
+    let cap = h.clock.now();
+    assert_eq!(h.step(cap), Control::Finish);
 }
 
 #[test]
@@ -3424,6 +3521,40 @@ fn central_encrypted_terminate_closes_on_the_next_ack() {
     assert_eq!(h.step(), Control::Closed(0x13));
     assert_eq!(h.host.closes, std::vec![0x13]);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[test]
+fn central_host_disconnect_outranks_a_protocol_failure_until_the_pdu_is_built() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let _peer = establish_encryption(&mut h);
+    h.link.request_terminate(0x1e, 0);
+    h.host
+        .radio_requests
+        .push_back(RadioRequest::Disconnect { reason: 0x14 });
+
+    // The accepted Disconnect is ranked first: its reason is the one built.
+    assert!(central::prefetch_encrypted(&mut h.host, &mut h.link).is_none());
+    assert_eq!(
+        h.link.terminate_state(),
+        (None, Some(0x16), Some(0x14)),
+        "Host reason on air, 0x16 to the Host"
+    );
+    assert_eq!(h.host.commits, 1);
+}
+
+#[test]
+fn central_encrypted_protocol_failure_keeps_its_own_report_once_built() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let _peer = establish_encryption(&mut h);
+    h.link.request_terminate(0x1e, 0);
+    assert!(central::prefetch_encrypted(&mut h.host, &mut h.link).is_none());
+    assert_eq!(h.link.terminate_state(), (None, None, Some(0x1e)));
+    assert_eq!(h.host.commits, 1, "the HCI layer was told it is fixed");
+
+    // A Disconnect that slipped past the HCI check cannot relabel the link:
+    // the air reason stays 0x1e, so the local report must stay 0x1e too.
+    h.link.request_host_terminate(0x14, 0);
+    assert_eq!(h.link.terminate_state(), (None, None, Some(0x1e)));
 }
 
 #[test]

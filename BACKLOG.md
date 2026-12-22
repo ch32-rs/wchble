@@ -351,6 +351,32 @@ bounded and does not include security or multi-role work.
     cap cannot cut the handshake off; `ch573-trouble-adv` and `ch32v208-ble`
     use it (`a_short_budget_is_stretched_to_one_full_t_terminate`). Not run on
     a board.
+  - 2026-12-22 (third independent review of `d19bd97`, host-tested only):
+    (1) a Reset accepted as the budget cap closed the link was cleared with
+    the link and never answered; `ConnectionBridge::disconnected` now treats a
+    pending Reset as satisfied by the close (Command Complete `0x00`;
+    `a_reset_accepted_as_the_link_closes_is_still_answered`). (2) The bridge
+    could still accept an HCI_Disconnect after the LL fixed its PDU and lose
+    the reason. The LL now collects an accepted, uncollected Disconnect
+    (`LinkHost::take_disconnect_request`) and ranks it Host > protocol > owner
+    just before the PDU is fixed, and calls `LinkHost::terminate_committed`
+    when it is fixed; from then on the bridge refuses HCI_Disconnect with
+    `0x0c` (Core Vol 4 Part E §7.1.6). Tests:
+    `an_accepted_host_disconnect_is_ranked_before_the_pdu_is_fixed`,
+    `a_host_disconnect_is_refused_once_the_terminate_reason_is_fixed`.
+    (3) `link::step` (peripheral and central) holds the hard cap off a
+    T_terminate that is already running, so it ends on the ACK or its own
+    expiry and no longer depends on the reservation in `budget_schedule`
+    (`a_running_t_terminate_outlasts_the_budget_cap`,
+    `the_budget_cap_closes_once_the_t_terminate_has_run_out`,
+    `a_cap_that_is_reached_before_the_terminate_is_queued_still_closes`).
+    (4) Central encrypted: a protocol-failure PDU built early and a later Host
+    Disconnect left air `0x1e` but report `0x16`. This was introduced by the
+    earlier `request_host_terminate` in this PR, so it is fixed: the central
+    now has the same freeze and ranking
+    (`central_host_disconnect_outranks_a_protocol_failure_until_the_pdu_is_built`,
+    `central_encrypted_protocol_failure_keeps_its_own_report_once_built`).
+    Not run on a board.
     Open: no board run has seen `0x13` from the budget terminate yet.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image

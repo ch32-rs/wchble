@@ -5513,6 +5513,75 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_accepted_as_the_link_closes_is_still_answered() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+
+        inject_cmd(0x0c03, &[]);
+        assert!(runner.pump_once());
+        assert!(runner.reset_pending());
+
+        // The budget cap (or a supervision timeout) closes the link before the
+        // LL collects the Reset request.
+        runner.connection_closed(0x16);
+        assert!(runner.pump_once());
+        expect_command_complete(0x0c03, 0x00, &[]);
+        assert!(!runner.reset_pending());
+        assert!(!runner.bridge.is_connected());
+        assert!(!runner.host_event_pending());
+    }
+
+    #[test]
+    fn a_host_disconnect_is_refused_once_the_terminate_reason_is_fixed() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+
+        runner.bridge.terminate_committed();
+        inject_cmd(0x0406, &[1, 0, 0x14]);
+        assert!(runner.pump_once());
+        expect_command_status(0x0406, 0x0c);
+        assert_eq!(
+            runner.bridge.take_disconnect_request(),
+            None,
+            "the refused request is not handed to the LL"
+        );
+    }
+
+    #[test]
+    fn an_accepted_disconnect_can_be_collected_but_a_reset_cannot() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+
+        inject_cmd(0x0406, &[1, 0, 0x14]);
+        assert!(runner.pump_once());
+        expect_command_status(0x0406, 0x00);
+        assert_eq!(runner.bridge.take_disconnect_request(), Some(0x14));
+        assert_eq!(runner.bridge.take_disconnect_request(), None);
+    }
+
+    #[test]
+    fn a_reset_request_stays_queued_when_the_ll_asks_for_a_disconnect() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+
+        inject_cmd(0x0c03, &[]);
+        assert!(runner.pump_once());
+        assert_eq!(runner.bridge.take_disconnect_request(), None);
+        assert_eq!(
+            runner.bridge.take_radio_request(),
+            Some(super::super::connection::RadioRequest::Reset)
+        );
+    }
+
+    #[test]
     fn a_reset_after_an_unconfirmed_stop_fails_and_keeps_the_disconnect_event() {
         let _guard = test_lock();
         transport::drain_channels_for_test();

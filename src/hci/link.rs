@@ -474,6 +474,18 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     fn on_disconnect_request(&mut self, reason: u8) {
         self.extras.on_disconnect_request(reason);
     }
+    fn terminate_committed(&mut self) {
+        if self.live() {
+            self.bridge_mut().terminate_committed();
+        }
+    }
+    fn take_disconnect_request(&mut self) -> Option<u8> {
+        if self.live() {
+            self.bridge_mut().take_disconnect_request()
+        } else {
+            None
+        }
+    }
     fn pre_iteration(&mut self) {
         self.extras.pre_iteration();
     }
