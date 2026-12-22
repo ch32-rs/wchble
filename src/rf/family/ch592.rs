@@ -253,6 +253,19 @@ pub struct Ch592Radio {
 unsafe impl Send for Ch592Radio {}
 
 impl Ch592Radio {
+    /// Point the TX DMA at the frame the LLE sends by itself ~T_IFS after an RX
+    /// in the advertising window (the SCAN_RSP). `stop` before then cancels it.
+    ///
+    /// # Safety
+    /// `frame` must stay valid and unchanged until the engine is stopped.
+    pub unsafe fn set_response_dma(&mut self, frame: &[u8]) -> Result<()> {
+        if !tx_frame_valid(frame) || frame.as_ptr() as usize & 0x3 != 0 {
+            return Err(Error::InvalidState);
+        }
+        unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32) };
+        Ok(())
+    }
+
     /// `phy_status_clear`: drop a pending command and clear sticky status.
     ///
     /// The vendor version also touches PFIC enable bits and the `rfConfig`

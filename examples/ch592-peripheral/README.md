@@ -24,72 +24,80 @@ cargo build --release
 swiftc -O tools/central.swift -o /tmp/ch592-p3-central
 ```
 
-Confirm the probe before flashing. On 2026-12-22 the CH592 was
+Confirm the probe and chip before flashing. On 2026-12-22 the CH592 was
 `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`.
 
 ```sh
-wlink -d 1a86:8010:2FC58F06B4A9 flash --enable-sdi-print \
-  target/riscv32imc-unknown-none-elf/release/ch592-peripheral
+ELF=target/riscv32imc-unknown-none-elf/release/ch592-peripheral
+probe-rs info --probe 1a86:8010:2FC58F06B4A9
+probe-rs download --probe 1a86:8010:2FC58F06B4A9 --chip CH592 $ELF
+probe-rs verify --probe 1a86:8010:2FC58F06B4A9 --chip CH592 $ELF
+probe-rs reset --probe 1a86:8010:2FC58F06B4A9 --chip CH592
 ```
 
 `STATS` is a 64-word counter block. Slot meanings match the CH585 peripheral
-runner. This example has no automatic runner; read the block after the image
-parks. The 60-second ELF built on 2026-12-22 placed `STATS` at `0x20005658`.
-That address is build-specific.
+runner, except slots 10/11 count accepted `SCAN_REQ` and finished waits. There
+is no automatic runner; read the block after the 60 s image parks. Reads on a
+running board can freeze advertising, and `reset` clears the block. Its
+address is build-specific: the image below has it at `0x200056ec`.
 
-Start an nRF sniffer follow only after the name is on air. `--follow` sent
-before the address was seen did not lock in the 2026-12-22 runs. A capture
-that still contains other advertisers is not a follow capture.
+For a peripheral T_IFS capture use a wide sniffer capture (no `--follow`) and
+filter on the advertiser address in tshark. A `--follow` capture of this
+board never showed a `SCAN_RSP`.
+
+## How the SCAN_RSP is sent
+
+Before every advertising-window RX the example points the TX DMA pointer
+(`LLE+0x78`, `Ch592Radio::set_response_dma`) at the `SCAN_RSP` frame and
+does **not** call `tx_basic` after the request. The LLE then transmits that
+frame by itself about 150 us after the request. The example waits 600 us
+and stops the engine. Software `tx_basic` after `RX_DONE`, scheduled or not,
+never put a `SCAN_RSP` on air in earlier runs. That the hardware sends the
+frame itself is the working explanation, not a proven mechanism.
 
 ## Board result, 2026-12-22
 
-Probe `1a86:8010:2FC58F06B4A9`, `probe-rs info` Chip ID `0x92000000`.
-Images: 60 s ELF sha256
-`fad4732c7daf964e957459534e5574909a025c2fccd4747f7b0c2f53cbc4fb31`,
-360 s ELF sha256
-`202466228093d84a15c5935d186c7c5b56239ad0561c308d40c427f138513cc7`.
-Built from this example on branch `ch592-p3-peripheral`, base `23fd1c5`.
-Peer: macOS connect-only client, name `wch592-p3`. Sniffer
-`1915:522a` serial `8D4391AA608D9EE4`. Raw logs are local-only under
-`local-docs/results/ch592-p3-peripheral-20261222/`.
+Probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`. Branch
+`ch592-p3-peripheral`, base `23fd1c5`. Peer: Mac scan-only client and the
+Mac connect-only client. Sniffer `1915:522a` serial `8D4391AA608D9EE4`. Raw
+logs and captures are local-only.
 
-What the board did:
+### Peripheral T_IFS (SCAN_REQ end to SCAN_RSP start)
 
-- A `CONNECT_IND` was accepted. The follow capture of the 360 s image saw
-  one CRC-valid `CONNECT_IND` from the Mac, 150 us after the preceding
-  `ADV_IND` ended.
-- The Mac client never reported `connected`. Each attempt ended in
-  `timeout_connecting`.
-- Firmware then ran connection events, but most events received nothing.
-  One 60 s run recorded 30 events, 3 received PDUs, 3 transmitted PDUs,
-  27 missed events, and supervision timeout after 886644 us. The 360 s
-  follow run recorded 5 connections with data, 135 events, 9 received and
-  9 transmitted PDUs, 126 missed events, and 5 supervision timeouts.
-  Longest connection in that run was 855277 us. `tx_late` was 0.
-- The same follow capture saw four central `LL_VERSION_IND` packets on the
-  connection access address, about 60 ms apart, and no peripheral packet
-  after them. One of the four had a bad CRC. Firmware counted transmitted
-  PDUs for those connections, so a returned `tx_basic` success is not
-  evidence that the response was on air.
-- Four Mac `SCAN_REQ` packets arrived 150 or 151 us after the `ADV_IND`.
-  No `SCAN_RSP` was present in that capture. Firmware counted 3 scan
-  responses in the same run.
+Image: 60 s ELF sha256
+`4a0bab3432ab49fea19b085b13bbd1d442d9b04e2e72f3fead9f75ab6085e6d8`, flash
+verified. Wide capture, 55 s Mac scans.
 
-Peripheral T_IFS is **not measured**. The sniffer did not observe a
-peripheral `SCAN_RSP` or a peripheral connection response, so there is no
-150 us sample for this board. The 150 us figures above are the Mac's
-request spacing, not this peripheral's response spacing.
+- 5 samples where the sniffer stayed on the request channel: 147, 147, 148,
+  148, 148 us (min 147, max 148). All were `SCAN_RSP` headers `0x44`,
+  length 17, CRC good, on the request channel. Three samples are from this
+  image (two runs); two are from an earlier diagnostic image with the same
+  response behaviour.
+- The sample count is small. The sniffer hops about once per packet and left
+  the channel after most requests, so those requests say nothing about the
+  response. In the two runs that produced samples, 10 board-addressed
+  requests were captured and 3 have a same-channel `SCAN_RSP`; for the other
+  7 no response was captured, which is not evidence that none was sent.
+- Not measured: connection-event responses, 2M, other peers. The shared
+  `link::receive`/`link::transmit` still stop the engine right after the RX
+  or TX, so the connection path has no on-air T_IFS sample.
 
-The cause of the missing responses is not established. Advertising itself
-was received with a good CRC, and the connection receive windows stayed
-open for the widened interval, so the failure is after a received request
-or connection packet. Do not treat the firmware TX counters as an air
-result.
+### Connection attempt (earlier image, ELF sha256 `fad4732c...`)
+
+- A `CONNECT_IND` was accepted. The Mac client never reported `connected`
+  (`timeout_connecting`).
+- Connection events mostly received nothing. One 60 s run: 30 events, 3 RX,
+  3 TX, 27 missed, supervision timeout after 886644 us. The follow capture
+  saw central `LL_VERSION_IND` packets and no peripheral packet after them,
+  so firmware TX counters are not on-air evidence.
 
 ## Limits
 
 - No GATT, no Android run, no 2M, no DLE.
-- `wlink flash` printed no verify result.
+- Connection-event T_IFS is unmeasured and the connection is not accepted.
+- Software cannot veto the auto response: after any RX in the advertising
+  window the LLE may send the `SCAN_RSP`, including for a request addressed
+  to another device or a `CONNECT_IND`. Only one run checked for this (no
+  foreign requests arrived), so it is untested.
+- The 600 us wait blocks the advertising loop after each accepted request.
 - The package and LED pins of this board are still unrecorded.
-- A successful Mac hold needs the missing peripheral responses explained
-  first. This example is not a CH592 connection acceptance.

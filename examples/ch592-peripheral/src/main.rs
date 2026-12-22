@@ -166,8 +166,8 @@ fn receive_adv(
     // `until` allows packet completion, not just its latest preamble start.
     // The hardware WINDOW and software no-capture timeout must agree.
     let window = until.wrapping_sub(now).saturating_mul(2);
-    // SAFETY: `rx` is a static DMA buffer and every path below stops the
-    // engine before returning, so no window outlives this call.
+    // SAFETY: `rx` stays live until the caller stops the engine. A completed
+    // window is left running so the next transmit is not cut off by a stop.
     if unsafe { radio.rx_basic(clock, &mut rx.0, window) }.is_err() {
         inc(21);
         stop(radio, clock);
@@ -199,10 +199,11 @@ fn receive_adv(
             return None;
         }
     };
-    stop(radio, clock);
+    // RX_DONE means the frame is in `rx`. Leave the engine running so a
+    // scan response can transmit before the next stop.
     put(54, clock.now_us().wrapping_sub(end));
     inc(7);
-    // Never inspect DMA until the engine has acknowledged the stop.
+    // RX_DONE has already stored the frame. The engine is still running.
     let len = usize::from(rx.0[1]) + 2;
     if len > 40 {
         if !crc_ok {
@@ -215,6 +216,7 @@ fn receive_adv(
             });
         }
         inc(9);
+        stop(radio, clock);
         return None;
     }
     put(55, clock.now_us().wrapping_sub(end));
@@ -511,6 +513,12 @@ fn main() -> ! {
                 continue;
             }
             inc(4);
+            // The LLE answers an RX here by itself at T_IFS from the TX DMA pointer.
+            // SAFETY: `rsp_buf` is static and not written after setup.
+            if unsafe { radio.set_response_dma(&rsp_buf.0[..rsp_len]) }.is_err() {
+                inc(5);
+                continue;
+            }
             let Some(packet) = receive_adv(
                 &mut radio,
                 &clock,
@@ -523,22 +531,14 @@ fn main() -> ! {
             let pdu = &rx.0[..packet.len];
             if adv.validate_scan_req(pdu, packet.crc_ok) {
                 inc(10);
-                // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops the
-                // engine on error; the response frame only has to live for the call.
-                match unsafe {
-                    radio.tx_basic(
-                        &clock,
-                        &rsp_buf.0[..rsp_len],
-                        0,
-                        Some(packet.end.wrapping_add(120)),
-                    )
-                } {
-                    Ok(()) => inc(11),
-                    Err(wchble::Error::Late) => inc(12),
-                    Err(_) => inc(5),
-                }
+                // Accepted: the LLE is already sending the SCAN_RSP. Let it finish
+                // (150 us + 216 us airtime) before the stop.
+                let t = clock.now_us();
+                while clock.now_us().wrapping_sub(t) < 600 {}
+                inc(11);
                 stop(&mut radio, &clock);
             } else if pdu[0] & 0x0f == 5 {
+                stop(&mut radio, &clock);
                 inc(13);
                 match ConnectParams::parse(pdu, packet.crc_ok, adv.own_addr, adv.random_addr) {
                     Ok(params) => {
@@ -573,6 +573,7 @@ fn main() -> ! {
                     }
                     Err(error) => {
                         inc(9);
+                        stop(&mut radio, &clock);
                         trace(
                             &clock,
                             2,
@@ -587,6 +588,7 @@ fn main() -> ! {
                 }
             } else {
                 inc(9);
+                stop(&mut radio, &clock);
             }
         }
         clock.delay_us(20_000);
