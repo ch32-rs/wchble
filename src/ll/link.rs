@@ -1060,7 +1060,8 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
             };
         }
     };
-    let stopped = radio.stop(clock);
+    // A backend with a primed response keeps running until the caller stops.
+    let stopped = radio.finish_rx(clock);
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
     radio.diag_save_poll_gap(poll_max, poll_samples);
     if !stopped {

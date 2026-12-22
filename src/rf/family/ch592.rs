@@ -253,19 +253,6 @@ pub struct Ch592Radio {
 unsafe impl Send for Ch592Radio {}
 
 impl Ch592Radio {
-    /// Point the TX DMA at the frame the LLE sends by itself ~T_IFS after an RX
-    /// in the advertising window (the SCAN_RSP). `stop` before then cancels it.
-    ///
-    /// # Safety
-    /// `frame` must stay valid and unchanged until the engine is stopped.
-    pub unsafe fn set_response_dma(&mut self, frame: &[u8]) -> Result<()> {
-        if !tx_frame_valid(frame) || frame.as_ptr() as usize & 0x3 != 0 {
-            return Err(Error::InvalidState);
-        }
-        unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32) };
-        Ok(())
-    }
-
     /// `phy_status_clear`: drop a pending command and clear sticky status.
     ///
     /// The vendor version also touches PFIC enable bits and the `rfConfig`
@@ -713,5 +700,42 @@ ch58x_common! {
             );
         }
         rc
+    }
+
+    // After an RX the LLE sends whatever `TXBUFPTR` names ~T_IFS later, so the
+    // response goes out in hardware; software only patches the frame in place.
+    unsafe fn prime_response(&mut self, frame: &[u8]) {
+        if tx_frame_valid(frame) && frame.as_ptr() as usize & 0x3 == 0 {
+            unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32) };
+            self.isr.response_primed = true;
+        }
+    }
+
+    // Keep the engine running after RX_DONE when a response is primed.
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
+        self.isr.response_primed || self.stop(clock)
+    }
+
+    unsafe fn respond<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start: u32,
+    ) -> Result<()> {
+        // TXBUFPTR reads back only the low 16 bits of the SRAM address.
+        let primed = self.isr.response_primed
+            && unsafe { regs::read(LLE_BASE, lle5::TXBUFPTR) } & 0xffff
+                == frame.as_ptr() as u32 & 0xffff;
+        if !primed {
+            return unsafe { self.tx_basic(clock, frame, 0, Some(start)) };
+        }
+        if !tx_frame_valid(frame) {
+            return Err(Error::InvalidState);
+        }
+        // The hardware-sent frame does not raise TX_DONE on the board (run143),
+        // so wait T_IFS plus airtime plus slack; the caller stops the engine.
+        let limit = start.wrapping_add(150 + (u32::from(frame[1]) + 10) * 8 + 300);
+        while (clock.now_us().wrapping_sub(limit) as i32) < 0 {}
+        Ok(())
     }
 }

@@ -13,11 +13,11 @@ use wchble::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxTag};
 use wchble::hci::runner::LtkReply;
 use wchble::ll::adv::AdvState;
 use wchble::ll::conn::{ConnectParams, PeripheralConnection};
-use wchble::ll::link::{self, AclReply, Control, LinkHost, Session, X1Snapshot};
-use wchble::rf::family::ch592::{Ch592Radio, BB_BASE, LLE_BASE};
-use wchble::rf::regs::{self, bb, bb_irq, lle};
+use wchble::ll::link::{self, AclReply, Control, LinkHost, RxResult, Session, X1Snapshot};
+use wchble::rf::family::ch592::{Ch592Radio, LLE_BASE};
+use wchble::rf::regs::{self, lle};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
-use wchble::rf::{new_radio_with_dma, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
@@ -125,28 +125,17 @@ fn trace(clock: &Clock, kind: u32, event: u16, channel: u8, header: u8, len: u8,
     trace_at(clock.now_us(), kind, event, channel, header, len, a, b);
 }
 
+/// A stop that does not confirm idle may leave DMA running: park, as CH585 P3.
 fn stop(radio: &mut Ch592Radio, clock: &Clock) {
-    radio.shut();
-    let start = clock.now_us();
-    while reg(LLE_BASE, lle::CMD) & 3 != 0 {
-        if clock.now_us().wrapping_sub(start) >= 100 {
-            inc(22);
-            put(2, 0xee);
-            park();
-        }
-    }
-    // Same bounded stop policy as the CH585 P3 example, not a new generic DMA lifetime API.
-    unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack));
+    if !radio.stop(clock) {
+        inc(22);
+        put(2, 0xee);
+        park();
     }
 }
 
-struct Received {
-    len: usize,
-    end: u32,
-    crc_ok: bool,
-}
-
+/// One advertising-window RX through the shared link receive. The engine stays
+/// running after a packet when a response is primed; the caller must stop it.
 #[link_section = ".highcode"]
 #[inline(never)]
 fn receive_adv(
@@ -155,76 +144,40 @@ fn receive_adv(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     until: u32,
     expires: u32,
-) -> Option<Received> {
-    unsafe {
-        regs::write(BB_BASE, bb::IRQSTAT, 0xf0);
-    }
-    let now = clock.now_us();
-    if reached(now, until) || reached(now, expires) {
-        return None;
-    }
-    // `until` allows packet completion, not just its latest preamble start.
-    // The hardware WINDOW and software no-capture timeout must agree.
-    let window = until.wrapping_sub(now).saturating_mul(2);
-    // SAFETY: `rx` stays live until the caller stops the engine. A completed
-    // window is left running so the next transmit is not cut off by a stop.
-    if unsafe { radio.rx_basic(clock, &mut rx.0, window) }.is_err() {
-        inc(21);
-        stop(radio, clock);
-        return None;
-    }
-    inc(6);
-    let mut capture = None;
-    let (end, crc_ok) = loop {
-        let status = reg(LLE_BASE, lle::IRQSTAT);
-        let now = clock.now_us();
-        if reached(now, expires) {
+) -> Option<link::Received> {
+    let mut arm_times = [0; 2];
+    // SAFETY: `rx` is a static DMA buffer; every path that returns `None`
+    // stopped the engine, and the caller stops it after a packet.
+    match unsafe {
+        link::receive(
+            radio,
+            clock,
+            &mut P3Host { clock },
+            rx,
+            until,
+            expires,
+            700,
+            &mut arm_times,
+        )
+    } {
+        RxResult::Packet(packet) if packet.len <= 40 => Some(packet),
+        RxResult::Packet(_) => {
+            inc(9);
             stop(radio, clock);
-            return None;
+            None
         }
-        if status & 5 != 0 {
-            break (now, reg(BB_BASE, bb::IRQSTAT) & bb_irq::CRC_ERR == 0);
+        RxResult::Missed => None,
+        RxResult::Stopped => {
+            inc(22);
+            put(2, 0xee);
+            park();
         }
-        if capture.is_none() && reg(BB_BASE, bb::IRQSTAT) & bb_irq::CLKCAP != 0 {
-            radio.note_anchor_us(now);
-            radio.bb_isr();
-            capture = Some(now);
-        }
-        let expired = match capture {
-            Some(at) => now.wrapping_sub(at) >= 700,
-            None => reached(now, until),
-        };
-        if expired {
-            stop(radio, clock);
-            return None;
-        }
-    };
-    // RX_DONE means the frame is in `rx`. Leave the engine running so a
-    // scan response can transmit before the next stop.
-    put(54, clock.now_us().wrapping_sub(end));
-    inc(7);
-    // RX_DONE has already stored the frame. The engine is still running.
-    let len = usize::from(rx.0[1]) + 2;
-    if len > 40 {
-        if !crc_ok {
-            // A header-only error still consumes the frame.
-            inc(8);
-            return Some(Received {
-                len: 2,
-                end,
-                crc_ok,
-            });
-        }
-        inc(9);
-        stop(radio, clock);
-        return None;
     }
-    put(55, clock.now_us().wrapping_sub(end));
-    if !crc_ok {
-        inc(8);
-    }
-    Some(Received { len, end, crc_ok })
 }
+
+/// 20 ms is the minimum connectable advInterval; advDelay adds up to 10 ms.
+const ADV_INTERVAL_US: u32 = 20_000;
+const ADV_DELAY_MAX_US: u32 = 10_000;
 
 /// Legacy LL payload P3 accepts and answers with.
 const P3_PAYLOAD_LIMIT: usize = 27;
@@ -412,9 +365,20 @@ fn run_connection(
     radio.set_aa_crc(params.access_addr, params.crc_init);
     put(2, 3);
     put(37, 0);
+    // At the run limit send LL_TERMINATE_IND and wait for its ACK, bounded by
+    // the supervision timeout, instead of cutting the radio (Core 5.4 Vol 6
+    // Part B 5.1.6).
+    let hard = finish.wrapping_add(u32::from(params.timeout) * 10_000 + 200_000);
+    let mut terminating = false;
     loop {
+        if !terminating && reached(clock.now_us(), finish) {
+            // 0x16: connection terminated by the local Host.
+            session.request_terminate(&mut host, 0x16, clock.now_us());
+            terminating = true;
+            inc(61);
+        }
         // SAFETY: rx/tx are static cells; StopTimeout parks without reuse.
-        match unsafe { link::step(&mut session, &mut host, radio, clock, rx, tx, finish) } {
+        match unsafe { link::step(&mut session, &mut host, radio, clock, rx, tx, hard) } {
             Control::Continue => {}
             Control::Closed(_) | Control::Reset => {
                 put(2, 2);
@@ -497,7 +461,11 @@ fn main() -> ! {
     let started = clock.now_us();
     let finish = started.wrapping_add(budget);
     put(2, 2);
+    // advDelay (Core 5.4 Vol 6 Part B 4.4.2.2.1): 0-10 ms per event, from a
+    // xorshift seeded by the clock; the interval counts from the event start.
+    let mut rng = clock.now_us() | 1;
     while !reached(clock.now_us(), finish) {
+        let event_start = clock.now_us();
         radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
         for channel in [37u8, 38, 39] {
             if reached(clock.now_us(), finish) {
@@ -515,10 +483,7 @@ fn main() -> ! {
             inc(4);
             // The LLE answers an RX here by itself at T_IFS from the TX DMA pointer.
             // SAFETY: `rsp_buf` is static and not written after setup.
-            if unsafe { radio.set_response_dma(&rsp_buf.0[..rsp_len]) }.is_err() {
-                inc(5);
-                continue;
-            }
+            unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
             let Some(packet) = receive_adv(
                 &mut radio,
                 &clock,
@@ -531,11 +496,13 @@ fn main() -> ! {
             let pdu = &rx.0[..packet.len];
             if adv.validate_scan_req(pdu, packet.crc_ok) {
                 inc(10);
-                // Accepted: the LLE is already sending the SCAN_RSP. Let it finish
-                // (150 us + 216 us airtime) before the stop.
-                let t = clock.now_us();
-                while clock.now_us().wrapping_sub(t) < 600 {}
-                inc(11);
+                // The LLE is already sending the primed SCAN_RSP; wait for it to
+                // finish before the stop.
+                // SAFETY: `rsp_buf` is static and unchanged.
+                match unsafe { radio.respond(&clock, &rsp_buf.0[..rsp_len], packet.end) } {
+                    Ok(()) => inc(11),
+                    Err(_) => inc(12),
+                }
                 stop(&mut radio, &clock);
             } else if pdu[0] & 0x0f == 5 {
                 stop(&mut radio, &clock);
@@ -591,7 +558,13 @@ fn main() -> ! {
                 stop(&mut radio, &clock);
             }
         }
-        clock.delay_us(20_000);
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let next = event_start.wrapping_add(ADV_INTERVAL_US + rng % (ADV_DELAY_MAX_US + 1));
+        while !reached(clock.now_us(), next) && !reached(clock.now_us(), finish) {
+            core::hint::spin_loop();
+        }
     }
     stop(&mut radio, &clock);
     put(32, clock.now_us().wrapping_sub(started));

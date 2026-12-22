@@ -173,6 +173,31 @@ pub trait LinkRadio: Radio {
     /// `false` means the engine did not confirm idle; `true` must mean it can
     /// no longer read TX or write RX storage.
     fn stop<T: InstantUs>(&mut self, clock: &T) -> bool;
+
+    /// Arm the TX DMA before an RX window for an LLE that answers by itself.
+    ///
+    /// # Safety
+    /// `frame` must stay valid until `respond` or `stop` returns. No-op by
+    /// default.
+    unsafe fn prime_response(&mut self, _frame: &[u8]) {}
+
+    /// Called once RX is done: the frame in the RX buffer is final. Default is
+    /// `stop`; a backend with a primed response keeps the engine running
+    /// until `respond`, so the caller must then `respond` or `stop`.
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
+        self.stop(clock)
+    }
+
+    /// Send the response to the RX that just finished, starting at `start`.
+    /// A primed backend only waits for its own TX; the frame must live at
+    /// the primed address, patched in place before the LLE reads it.
+    ///
+    /// # Safety
+    /// Same contract as [`Radio::tx_basic`].
+    unsafe fn respond<T: InstantUs>(&mut self, clock: &T, frame: &[u8], start: u32) -> Result<()> {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.tx_basic(clock, frame, 0, Some(start)) }
+    }
 }
 
 /// Placeholder backend when no chip feature is selected.
