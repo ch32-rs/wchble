@@ -99,9 +99,19 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   pass each completed discover / read / write / notify and the board returned
   to advertising (`P5STATS[16]=2`); a second connection in the same boot was
   not exercised.
-- An unconfirmed radio stop (`StopTimeout`) parks the controller task with
-  `P5STATS[31]=0xfffc`; the radio and DMA buffers are left untouched and the
-  Host is not told about the link. Recovery needs a reset.
+- An unconfirmed radio stop (`StopTimeout`, also from the deadline close)
+  makes the controller tell the Host the link ended (Disconnection Complete,
+  reason `0x1f`) and then park with `P5STATS[31]=0xfffc`. `P5STATS[38]` is 1
+  when that notice reached the controller-to-Host path. The shared close rule
+  is unchanged: no disconnect is published by `close_session` itself, and the
+  radio and DMA buffers stay untouched. The parked controller no longer
+  advertises or serves commands, so recovery needs a reset. Not yet observed
+  on hardware.
+- The per-connection budget defaults to 30 minutes. Build with
+  `P5_BUDGET_SECS=<1..1800>` for a diagnostic deadline image; the value in µs
+  is readable from the `CONNECTION_BUDGET_US` symbol. The budget close (local
+  host `0x16`) only runs when the peer's supervision timeout outlasts it;
+  macOS and CPH2411 default to 5 s, which closes the link with `0x08` first.
 
 ## Board-side diagnostics
 

@@ -257,6 +257,16 @@ bounded and does not include security or multi-role work.
   callers. The remaining gap is that the parked controller no longer pumps
   the soft controller, so a Host that is connected (or connects later) is
   never told the link ended. This path has not been observed on hardware.
+  - 2026-12-22 (branch `ch573-p5-next`, not yet run on the board): on an
+    unconfirmed stop, including a failed deadline close, the example now
+    retires the link toward the Host with Disconnection Complete `0x1f`
+    (`hci::link::notify_host_link_lost`) and then parks as before; the radio
+    and DMA buffers stay untouched and the shared close rule is unchanged.
+    `P5STATS[38]` records whether the notice flushed. Host test
+    `an_unconfirmed_stop_keeps_the_shared_rule_and_the_owner_can_still_notify`
+    covers the engine rule and the notice. `P5_BUDGET_SECS` builds a
+    short-budget diagnostic image for the deadline run; the default 30-minute
+    budget cannot trigger with a 5 s peer supervision timeout.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed

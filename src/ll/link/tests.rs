@@ -117,6 +117,10 @@ impl FakeRadio {
             phys: Vec::new(),
         }
     }
+    /// Makes the next `stop` calls report an unconfirmed idle.
+    pub(crate) fn set_stop_ok(&mut self, ok: bool) {
+        self.stop_ok = ok;
+    }
     pub(crate) fn push(&mut self, window: Window) {
         self.windows.push_back(window);
     }

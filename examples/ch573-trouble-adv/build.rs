@@ -29,4 +29,9 @@ _stack_start = SIZEOF(.dma_buffer) ? ADDR(.dma_buffer) : ORIGIN(RAM) + LENGTH(RA
     .unwrap();
     println!("cargo:rustc-link-arg-bins=-T{}", script.display());
     println!("cargo:rerun-if-changed=build.rs");
+    // Diagnostic only: shorten the per-connection budget (seconds).
+    println!("cargo:rerun-if-env-changed=P5_BUDGET_SECS");
+    if let Ok(secs) = std::env::var("P5_BUDGET_SECS") {
+        println!("cargo:rustc-env=P5_BUDGET_SECS={secs}");
+    }
 }

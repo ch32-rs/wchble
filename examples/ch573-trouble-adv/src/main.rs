@@ -19,7 +19,7 @@ use static_cell::StaticCell;
 use trouble_host::advertise::{Advertisement, AdvertisementParameters};
 use trouble_host::prelude::*;
 use wchble::crypto::Aes128;
-use wchble::hci::link::{LinkExtras, RunnerHost};
+use wchble::hci::link::{notify_host_link_lost, LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
 use wchble::ll::link::{self, Control, Session, X1Snapshot};
@@ -27,6 +27,9 @@ use wchble::rf::family::ch573::{link_done_lag_ticks, Ch573Radio, RxPoll};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::{LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
+
+/// Disconnect reason reported when the radio did not confirm idle.
+const UNCONFIRMED_STOP_REASON: u8 = 0x1f;
 
 const ADV_AA: u32 = 0x8e89_bed6;
 const ADV_CRC_INIT: u32 = 0x55_5555;
@@ -110,6 +113,7 @@ static GAP_APPEARANCE: [u8; 2] = [0, 0];
 // 62 executor wake lateness (us, signed), 63 miss time offset from anchor.
 // 64..66 host control/rx/tx spawn failures, 67..69 host task state
 // (1=entered, 2=run returned), 70 SCAN_REQ validate fail, 71 SCAN_RSP build miss.
+// 38 unconfirmed-stop Host notice flushed (1) or still queued (0).
 // CONNECT_IND_POLL_LAG is a separate symbol (µs subtracted from poll end).
 #[no_mangle]
 #[used]
@@ -314,7 +318,7 @@ async fn controller_task(
     let mut was_enabled = false;
     let mut adv_len = 0usize;
     let mut session: Option<Session<Aes128>> = None;
-    // The single-link milestone runs for at most 30 minutes per connection.
+    // Per-connection budget; `P5_BUDGET_SECS` shortens it for deadline runs.
     let mut finish = 0u32;
 
     loop {
@@ -359,12 +363,17 @@ async fn controller_task(
                         session = None;
                         was_enabled = false;
                         adv_len = 0;
+                    } else {
+                        stat(31, 0xfffc);
+                        park_after_unconfirmed_stop(soft).await
                     }
                 }
                 Control::StopTimeout => {
-                    // Unconfirmed stop: park with the radio and buffers untouched.
+                    // Unconfirmed stop: the shared close did not run, so tell
+                    // the Host the link ended, then park with the radio and
+                    // buffers untouched.
                     stat(31, 0xfffc);
-                    core::future::pending::<()>().await
+                    park_after_unconfirmed_stop(soft).await
                 }
                 other => {
                     let code = match other {
@@ -570,7 +579,7 @@ async fn controller_task(
             // `end` is already poll_stamp − CONNECT_IND_POLL_LAG_US.
             // Budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
-            finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
+            finish = clock.now_us().wrapping_add(CONNECTION_BUDGET_US);
             stat(50, link_done_lag_ticks());
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));
@@ -748,6 +757,43 @@ async fn advertise_task(
             Err(_) => stat(16, 1),
         }
         Timer::after(Duration::from_millis(100)).await;
+    }
+}
+
+/// Per-connection budget in µs; readable from a halted dump.
+#[no_mangle]
+#[used]
+pub static CONNECTION_BUDGET_US: u32 = parse_budget_secs(option_env!("P5_BUDGET_SECS")) * 1_000_000;
+
+/// `P5_BUDGET_SECS` at build time, else the 30-minute milestone budget.
+const fn parse_budget_secs(value: Option<&str>) -> u32 {
+    let Some(text) = value else {
+        return 30 * 60;
+    };
+    let bytes = text.as_bytes();
+    let mut secs = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i] >= b'0' && bytes[i] <= b'9', "P5_BUDGET_SECS");
+        secs = secs * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+    }
+    assert!(secs > 0 && secs <= 30 * 60, "P5_BUDGET_SECS range");
+    secs
+}
+
+/// Reports the lost link to the Host, then parks for good.
+///
+/// Yields between flushes so the Host tasks can drain the two-slot ring.
+async fn park_after_unconfirmed_stop(soft: &mut SoftRunner) -> ! {
+    let flushed = notify_host_link_lost(soft, UNCONFIRMED_STOP_REASON);
+    stat(38, u32::from(flushed));
+    for _ in 0..20 {
+        Timer::after(Duration::from_millis(5)).await;
+        let _ = soft.pump_once();
+    }
+    loop {
+        core::future::pending::<()>().await
     }
 }
 
