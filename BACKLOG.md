@@ -299,6 +299,29 @@ bounded and does not include security or multi-role work.
     that stop fail, so the host tests `a_queued_unconfirmed_stop_notice_reaches_the_host_once_the_loop_pumps`
     and `an_unconfirmed_stop_keeps_the_shared_rule_and_the_owner_can_still_notify`
     stay the evidence.
+  - 2026-12-22 (independent review of PR #64, fixes host-tested only, not
+    re-run on the board): (1) the park path pumped a fixed 20 times and then
+    set `P5STATS[38]=1` even if the Host queue never took the event; it now
+    waits for `SoftRunner::host_event_pending()` to clear and sets `[38]=2`
+    after about 2 s while it keeps pumping (`notify_host_link_lost` follows
+    the same rule). (2) A `StopTimeout` during HCI_Reset left the Host with
+    neither a Command Complete nor a Disconnection Complete; the park path now
+    calls `SoftRunner::reset_failed(0x03)` first (Core Vol 4 Part E §7.3.2) and
+    the link end is reported afterwards. (3) The budget terminate sent `0x16`
+    on air; `Session::request_owner_terminate` sends `0x13` and reports `0x16`
+    to the Host, and an accepted Host disconnect keeps its own reason (§7.1.6).
+    The earlier `0x16` captures above predate this. `ch32v208-ble` uses the
+    same call; its build passes, its board behaviour is unchecked. (4)
+    T_terminate (peripheral and central) starts when `LL_TERMINATE_IND` is
+    queued, not when it is requested (Core Vol 6 Part B §5.1.6). The
+    `terminate_after_control` closes (`0x06` after a key failure) queue an
+    `LL_REJECT_IND`, not a terminate PDU, and are unchanged. Tests:
+    `failed_reset_answers_the_host_and_keeps_the_link_reportable`,
+    `a_full_host_queue_keeps_the_link_lost_event_pending_until_it_drains`,
+    `an_owner_terminate_sends_0x13_and_reports_0x16_to_the_host`,
+    `a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued`,
+    `t_terminate_starts_when_the_pdu_is_queued_not_when_it_is_requested`.
+    Open: no board run has seen `0x13` from the budget terminate yet.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed

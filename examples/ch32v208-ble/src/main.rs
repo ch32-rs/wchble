@@ -829,7 +829,7 @@ async fn controller_task(
                 // Budget: let the engine send LL_TERMINATE_IND so the peer sees
                 // the link end instead of waiting for its supervision timeout.
                 let mut host = RunnerHost::new(soft, Extras);
-                s.request_terminate(&mut host, 0x16, now);
+                s.request_owner_terminate(&mut host, now);
                 terminating = true;
                 stat(64, 1);
             }

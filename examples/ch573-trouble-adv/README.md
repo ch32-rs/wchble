@@ -102,23 +102,32 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   (board `GATTSTATS` 2/2/2, close `0x13`, no panic); one boot, one run.
 - An unconfirmed radio stop (`StopTimeout`, also from the deadline close)
   makes the controller tell the Host the link ended (Disconnection Complete,
-  reason `0x1f`) and then park with `P5STATS[31]=0xfffc`. The controller loop
-  pumps that event; `P5STATS[38]` becomes 1 after those pumps. The shared close rule
-  is unchanged: no disconnect is published by `close_session` itself, and the
-  radio and DMA buffers stay untouched. The parked controller no longer
-  advertises or serves commands, so recovery needs a reset. Not yet observed
-  on hardware.
+  reason `0x1f`) and then park with `P5STATS[31]=0xfffc`. A pending HCI_Reset
+  is first answered with Command Complete status `0x03` (the bridge would
+  otherwise swallow the disconnect event and wait for RF confirmation
+  forever). The loop keeps pumping until the Host queue has taken every event
+  (`SoftRunner::host_event_pending`); only then does `P5STATS[38]` become 1.
+  It becomes 2 if that has not happened after about 2 s, and pumping goes on.
+  The shared close rule is unchanged: no disconnect is published by
+  `close_session` itself, and the radio and DMA buffers stay untouched. The
+  parked controller no longer advertises or serves commands, so recovery
+  needs a reset. Not yet observed on hardware.
 - The per-connection budget defaults to 30 minutes. Build with
   `P5_BUDGET_SECS=<1..1800>` for a diagnostic deadline image; the value in µs
   is readable from the `CONNECTION_BUDGET_US` symbol. The budget only matters
   when the peer's supervision timeout outlasts it; macOS and CPH2411 default
   to 5 s, which closes the link with `0x08` first.
 - One supervision window (peer timeout plus four connection intervals)
-  before the budget ends, the controller requests `LL_TERMINATE_IND` with
-  reason `0x16`, as the other peripheral examples do. `close_session` alone
-  stops the radio without sending that PDU, so the peer would only see its
-  supervision timeout. If the handshake has not finished by the budget end,
-  the controller still closes locally with `0x16`. A 20 s diagnostic image
+  before the budget ends, the controller requests `LL_TERMINATE_IND` through
+  `Session::request_owner_terminate`: `0x13` goes on air and the local Host
+  sees `0x16` (Core Vol 4 Part E §7.1.6). An accepted HCI_Disconnect that is
+  still waiting for its slot keeps its own reason. T_terminate starts when
+  the PDU is queued, not when it is requested (Core Vol 6 Part B §5.1.6).
+  `close_session` alone stops the radio without sending that PDU, so the peer
+  would only see its supervision timeout. If the handshake has not finished by
+  the budget end, the controller still closes locally with `0x16`. The runs
+  below predate this change and sent `0x16` on air; the `0x13` form is
+  host-tested only. A 20 s diagnostic image
   built before this change was committed gave one run where CPH2411 saw
   status 22 and the capture showed the `LL_TERMINATE_IND`. On the committed
   20 s image (`0c5e8e90…`, 2026-12-22), three runs each ended with the phone

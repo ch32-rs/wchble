@@ -1048,6 +1048,33 @@ impl SoftRunner {
         self.reset_pending
     }
 
+    /// True while a lifecycle event (Disconnection Complete, for one) or a
+    /// command reply is still queued for the Host. An RF owner that retires a
+    /// link itself keeps pumping until this clears.
+    pub fn host_event_pending(&self) -> bool {
+        self.pending_reply.is_some()
+            || self
+                .links()
+                .into_iter()
+                .any(ConnectionBridge::has_pending_events)
+    }
+
+    /// The RF owner could not stop the radio for a pending HCI Reset: answer
+    /// it with `status` (Core Vol 4 Part E §7.3.2) and leave every link
+    /// as it was, so a following `connection_closed` still reports it. No
+    /// radio or DMA state is touched. No-op without a pending Reset.
+    pub fn reset_failed(&mut self, status: u8) {
+        if !self.reset_pending {
+            return;
+        }
+        debug_assert_ne!(status, HCI_SUCCESS);
+        self.reset_pending = false;
+        self.reset_radio_ack = true;
+        self.for_each_link_mut(ConnectionBridge::reset_failed);
+        self.log_command(0x0c03, status);
+        self.pending_reply = Some(transport::command_complete_packet(0x0c03, status, &[]));
+    }
+
     /// Increment the Test End counter after a CRC-OK RX or a finished TX.
     pub fn dtm_note_packet(&mut self) {
         if let Some(dtm) = self.test_mode.as_mut() {
@@ -5412,6 +5439,46 @@ mod tests {
         assert!(!runner.bridge.is_connected());
         open(&mut runner);
         assert!(!runner.pump_once());
+    }
+
+    #[test]
+    fn failed_reset_answers_the_host_and_keeps_the_link_reportable() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+        // No pending Reset: nothing to fail.
+        runner.reset_failed(0x03);
+        assert!(!runner.host_event_pending());
+
+        inject_cmd(0x0c03, &[]);
+        assert!(runner.pump_once());
+        assert_eq!(
+            runner.bridge.take_radio_request(),
+            Some(super::super::connection::RadioRequest::Reset)
+        );
+        assert!(runner.reset_pending());
+
+        // The RF owner could not stop the radio.
+        runner.reset_failed(0x03);
+        assert!(!runner.reset_pending());
+        assert!(runner.host_event_pending());
+        assert!(runner.pump_once());
+        expect_command_complete(0x0c03, 0x03, &[]);
+        assert!(!runner.host_event_pending());
+        assert!(runner.bridge.is_connected(), "the link was left as it was");
+
+        // The link end is still reported afterwards, not swallowed by `resetting`.
+        runner.connection_closed(0x1f);
+        assert!(runner.host_event_pending());
+        assert!(runner.pump_once());
+        assert_eq!(
+            transport::try_receive_controller_packet()
+                .unwrap()
+                .payload(),
+            &[5, 4, 0, 1, 0, 0x1f]
+        );
+        assert!(!runner.host_event_pending());
     }
 
     #[test]

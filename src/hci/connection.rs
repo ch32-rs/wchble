@@ -826,6 +826,21 @@ impl ConnectionBridge {
         self.radio_request = Some(RadioRequest::Reset);
     }
 
+    /// The RF owner could not stop the radio for Reset: leave the link as it
+    /// is, so a later disconnect can still be reported.
+    pub(crate) fn reset_failed(&mut self) {
+        self.resetting = false;
+        self.reset_done = false;
+        if self.radio_request == Some(RadioRequest::Reset) {
+            self.radio_request = None;
+        }
+    }
+
+    /// A lifecycle event is still queued for the Host.
+    pub(crate) fn has_pending_events(&self) -> bool {
+        self.events[0].is_some()
+    }
+
     pub(crate) fn is_resetting(&self) -> bool {
         self.resetting
     }

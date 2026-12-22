@@ -551,6 +551,12 @@ pub struct Session<E: AesEngine> {
     pending_acl_reply: Option<AclReply>,
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
+    /// Reason the Host sees when `terminating` ends the link, if it differs
+    /// from the one sent on air.
+    terminate_report: Option<u8>,
+    /// The queued terminate was asked for by the RF owner, not the Host; a
+    /// Host reason that arrives before the PDU is queued replaces it.
+    terminate_owner: bool,
     /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
     remote_terminate: Option<u8>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
@@ -628,6 +634,8 @@ impl<E: AesEngine> Session<E> {
             pending_acl_reply: None,
             acl_tag: None,
             terminating: None,
+            terminate_report: None,
+            terminate_owner: false,
             remote_terminate: None,
             terminate_after_control: None,
             terminate_requested: None,
@@ -759,9 +767,47 @@ impl<E: AesEngine> Session<E> {
         None
     }
 
+    /// Ask for LL_TERMINATE_IND. T_terminate starts when the PDU is queued,
+    /// not here (Core Vol 6 Part B §5.1.6); `now` is kept for the callers.
     pub fn request_terminate<H: LinkHost>(&mut self, host: &mut H, reason: u8, now: u32) {
-        let _ = host;
+        let _ = (host, now);
+        if self.terminating.is_some() {
+            return;
+        }
+        if self.terminate_owner {
+            // A Host or protocol reason outranks the owner's own request.
+            self.terminate_requested = Some(reason);
+            self.terminate_report = None;
+            self.terminate_owner = false;
+            return;
+        }
         self.terminate_requested.get_or_insert(reason);
+    }
+
+    /// End the link on the RF owner's initiative (a connection budget, say).
+    /// The peer gets 0x13 (Remote User Terminated Connection) and the Host
+    /// reports 0x16 (Core Vol 2 Part D §2.3; Vol 4 Part E §7.1.6). Ignored
+    /// when a terminate is already requested or queued.
+    pub fn request_owner_terminate<H: LinkHost>(&mut self, host: &mut H, now: u32) {
+        let _ = (host, now);
+        if self.terminating.is_some() || self.terminate_requested.is_some() {
+            return;
+        }
+        self.terminate_requested = Some(0x13);
+        self.terminate_report = Some(0x16);
+        self.terminate_owner = true;
+    }
+
+    #[cfg(test)]
+    fn termination_deadline(&self) -> Option<u32> {
+        self.control.termination_deadline_us()
+    }
+
+    /// LL_TERMINATE_IND went into the TX slot: wait for its ACK, at most
+    /// connSupervisionTimeout.
+    fn terminate_queued(&mut self, reason: u8, now: u32) {
+        self.terminating = Some(reason);
+        self.terminate_owner = false;
         self.control
             .start_termination(now, self.conn.params.timeout);
     }
@@ -1314,7 +1360,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if outcome.tx_acked {
             if let Some(reason) = s.terminating {
                 host.stat_inc(STAT_TERMINATED_ACK);
-                return EventEnd::Close(reason);
+                return EventEnd::Close(s.terminate_report.unwrap_or(reason));
             }
         }
         let sequence_us = clock.now_us().wrapping_sub(packet.end);
@@ -1489,8 +1535,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         1 => s.pending_enc_control = None,
                         _ => s.pending_enc_acl = None,
                     }
-                    if terminate.is_some() {
-                        s.terminating = terminate;
+                    if let Some(reason) = terminate {
+                        s.terminate_queued(reason, packet.end);
                     }
                     host.sec_inc(SEC_ENCRYPTED_TX);
                 }
@@ -1547,7 +1593,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 // acknowledges its terminate instead of queueing more traffic.
             } else if let Some(reason) = s.terminate_requested.take() {
                 s.link.queue(3, &[2, reason]).unwrap();
-                s.terminating = Some(reason);
+                s.terminate_queued(reason, packet.end);
             } else if s.enc_rsp_at != 0 {
                 // LL_ENC_REQ was accepted; only the empty acknowledgement may
                 // share this window until LL_ENC_RSP is queued.

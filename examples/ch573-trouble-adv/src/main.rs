@@ -30,6 +30,10 @@ use wchble::time::InstantUs;
 
 /// Disconnect reason reported when the radio did not confirm idle.
 const UNCONFIRMED_STOP_REASON: u8 = 0x1f;
+/// HCI status for a Reset the RF owner could not carry out.
+const HCI_HARDWARE_FAILURE: u8 = 0x03;
+/// 5 ms ticks (about 2 s) before a stalled Host queue is flagged.
+const FLUSH_TICKS: u16 = 400;
 
 const ADV_AA: u32 = 0x8e89_bed6;
 const ADV_CRC_INIT: u32 = 0x55_5555;
@@ -324,20 +328,25 @@ async fn controller_task(
     // sees LL_TERMINATE_IND instead of waiting out its own timeout.
     let mut terminate_at = 0u32;
     let mut terminating = false;
-    // Non-zero while an unconfirmed stop is being flushed by this loop.
-    let mut flush_left = 0u8;
+    // Some while an unconfirmed stop is being flushed to the Host: ticks left
+    // before the diagnostic flags a stalled Host queue.
+    let mut flush: Option<u16> = None;
 
     loop {
         stat_add(1);
         let _ = soft.pump_once();
-        if flush_left > 0 {
-            flush_left -= 1;
-            if flush_left == 0 {
+        if let Some(ticks) = flush {
+            // Park only once the Host has the events; a full queue keeps pumping.
+            if !soft.host_event_pending() {
                 stat(38, 1);
                 loop {
                     core::future::pending::<()>().await;
                 }
             }
+            if ticks == 0 {
+                stat(38, 2);
+            }
+            flush = Some(ticks.saturating_sub(1));
             Timer::after(Duration::from_millis(5)).await;
             continue;
         }
@@ -353,7 +362,9 @@ async fn controller_task(
             let now = clock.now_us();
             if !terminating && now.wrapping_sub(terminate_at) as i32 >= 0 {
                 let mut host = RunnerHost::new(soft, Extras);
-                s.request_terminate(&mut host, 0x16, now);
+                // 0x13 on air; the local Host sees 0x16. A Host disconnect that
+                // was accepted first keeps its own reason.
+                s.request_owner_terminate(&mut host, now);
                 terminating = true;
             }
             let control = {
@@ -387,15 +398,15 @@ async fn controller_task(
                         adv_len = 0;
                     } else {
                         stat(31, 0xfffc);
-                        flush_left = queue_unconfirmed_stop(soft);
+                        flush = Some(queue_unconfirmed_stop(soft));
                     }
                 }
                 Control::StopTimeout => {
-                    // Unconfirmed stop: the shared close did not run, so tell
-                    // the Host the link ended, then park with the radio and
-                    // buffers untouched.
+                    // Unconfirmed stop: the shared close did not run. Fail a
+                    // pending HCI Reset, tell the Host the link ended, then park
+                    // with the radio and buffers untouched.
                     stat(31, 0xfffc);
-                    flush_left = queue_unconfirmed_stop(soft);
+                    flush = Some(queue_unconfirmed_stop(soft));
                 }
                 other => {
                     let code = match other {
@@ -811,9 +822,11 @@ const fn parse_budget_secs(value: Option<&str>) -> u32 {
 }
 
 /// Queues Disconnection Complete. The controller loop pumps it out, then parks.
-fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u8 {
+fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u16 {
+    // A pending HCI_Reset cannot complete: answer it, then report the link.
+    soft.reset_failed(HCI_HARDWARE_FAILURE);
     soft.connection_closed(UNCONFIRMED_STOP_REASON);
-    20
+    FLUSH_TICKS
 }
 
 /// Built out of line: constructing `SoftRunner` on the poll frame costs more

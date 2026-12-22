@@ -1574,6 +1574,64 @@ fn a_termination_reply_uses_the_single_termination_state_machine() {
 }
 
 #[test]
+fn an_owner_terminate_sends_0x13_and_reports_0x16_to_the_host() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    assert_eq!(h.session.termination_deadline(), None, "not queued yet");
+
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13], "0x13 on air");
+    assert!(h.session.termination_deadline().is_some(), "queued now");
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+}
+
+#[test]
+fn a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.session.request_terminate(&mut h.host, 0x14, 0);
+    // A later owner request must not take the reason back.
+    h.session.request_owner_terminate(&mut h.host, 0);
+
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x14]);
+
+    // Once queued, neither request can change it.
+    h.session.request_terminate(&mut h.host, 0x15, 0);
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x14));
+}
+
+#[test]
+fn t_terminate_starts_when_the_pdu_is_queued_not_when_it_is_requested() {
+    let mut h = Harness::new();
+    h.session.request_terminate(&mut h.host, 0x13, 0);
+    assert_eq!(h.session.termination_deadline(), None);
+
+    // The request ages before the PDU gets a slot; the window must not count it.
+    const AGE_US: u32 = 5_000;
+    h.clock.advance(AGE_US);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("queued");
+    let window = u32::from(params().timeout) * 10_000;
+    assert!(
+        end >= window + AGE_US,
+        "counted from the queue, not the request"
+    );
+}
+
+#[test]
 fn the_host_payload_cap_rejects_28_bytes_and_accepts_27() {
     let mut h = Harness::new();
     h.host.payload_limit = 27;
@@ -2554,6 +2612,8 @@ fn central_window_reports_supervision_until_termination_starts() {
     assert_eq!(expiry.cause, CloseCause::EstablishmentTimeout);
     assert_eq!(expiry.reason, 0x3e);
 
+    // Keep the feature exchange from owning the TX slot the terminate needs.
+    h.host.feature_request_allowed = false;
     h.advance_to(h.prepare());
     h.radio.push(FakeRadio::frame(empty_with(true, false)));
     assert_eq!(h.step(), Control::Continue);
@@ -2561,15 +2621,18 @@ fn central_window_reports_supervision_until_termination_starts() {
     h.host
         .radio_requests
         .push_back(RadioRequest::Disconnect { reason: 0x13 });
-    let window = {
-        let _ = h.step();
-        h.link.window()
-    };
-    assert_eq!(window.deadline_cause, CloseCause::Termination);
+    // T_terminate starts once LL_TERMINATE_IND is queued, not at the request.
     assert_eq!(
-        window.deadline_reason,
-        CloseCause::Termination.default_reason()
+        h.link.window().deadline_cause,
+        CloseCause::SupervisionTimeout
     );
+    assert_eq!(h.link.termination_deadline_us(), None);
+    h.advance_to(h.prepare());
+    let queued_at = h.clock.now_us();
+    h.radio.push(FakeRadio::frame(empty_with(true, false)));
+    assert_eq!(h.step(), Control::Continue);
+    let end = h.link.termination_deadline_us().expect("queued");
+    assert!(end.wrapping_sub(queued_at) >= u32::from(params().timeout) * 10_000);
 }
 
 #[test]

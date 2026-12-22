@@ -190,10 +190,24 @@ impl<E: AesEngine> CentralLink<E> {
         None
     }
 
+    /// Ask for LL_TERMINATE_IND. T_terminate starts when the PDU is queued,
+    /// not here (Core Vol 6 Part B §5.1.6).
     fn request_terminate(&mut self, reason: u8, now: u32) {
+        let _ = now;
         self.terminate_requested.get_or_insert(reason);
+    }
+
+    /// LL_TERMINATE_IND went into the TX slot: wait for its ACK, at most
+    /// connSupervisionTimeout.
+    fn terminate_queued(&mut self, reason: u8, now: u32) {
+        self.terminating = Some(reason);
         self.control
             .start_termination(now, self.conn.params.timeout);
+    }
+
+    #[cfg(test)]
+    pub(super) fn termination_deadline_us(&self) -> Option<u32> {
+        self.control.termination_deadline_us()
     }
 
     /// Hard deadline of the next event, with the cause the table reports.
@@ -1011,7 +1025,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 .expect("prepared PDU fits");
             l.acl_tag = tx.tag;
             if let Some(reason) = tx.terminate {
-                l.terminating = Some(reason);
+                l.terminate_queued(reason, clock.now_us());
             }
         } else if l.start.owns_link() || l.enc_active() {
             // The start procedure owns the link; with encryption active only
@@ -1021,7 +1035,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             l.link.queue(3, pdu.payload()).expect("control PDU fits");
         } else if let Some(reason) = l.terminate_requested.take() {
             l.link.queue(3, &[2, reason]).expect("terminate PDU");
-            l.terminating = Some(reason);
+            l.terminate_queued(reason, clock.now_us());
         } else if let Some((bytes, len)) = stage_update(
             host,
             &mut l.conn,

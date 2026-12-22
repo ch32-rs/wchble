@@ -86,7 +86,8 @@ const LINK_LOST_FLUSH_PUMPS: usize = 64;
 pub fn notify_host_link_lost(soft: &mut SoftRunner, reason: u8) -> bool {
     soft.connection_closed(reason);
     for _ in 0..LINK_LOST_FLUSH_PUMPS {
-        if !soft.pump_once() {
+        soft.pump_once();
+        if !soft.host_event_pending() {
             return true;
         }
     }
@@ -1145,6 +1146,38 @@ mod tests {
         // A second notice finds no link and queues nothing.
         assert!(notify_host_link_lost(&mut b.soft, 0x1f));
         assert!(drain_packets().is_empty());
+    }
+
+    #[test]
+    fn a_full_host_queue_keeps_the_link_lost_event_pending_until_it_drains() {
+        let _serial = serial();
+        let mut b = Bench::new();
+        b.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
+        assert_eq!(b.event(), EventEnd::Continue);
+        while b.soft.pump_once() {}
+        let handle = b.soft.bridge.handle().expect("published handle");
+        drain_packets();
+
+        // The Host is not reading: fill the controller-to-host queue.
+        while transport::try_send_controller_packet(transport::command_complete_packet(
+            0x0c03,
+            0,
+            &[],
+        ))
+        .is_ok()
+        {}
+        assert!(!notify_host_link_lost(&mut b.soft, 0x1f), "not delivered");
+        assert!(b.soft.host_event_pending());
+
+        // The Host reads again; the same event is delivered, once.
+        assert!(!drain_packets().is_empty());
+        assert!(notify_host_link_lost(&mut b.soft, 0x1f));
+        assert!(!b.soft.host_event_pending());
+        let [lo, hi] = handle.to_le_bytes();
+        assert_eq!(
+            drain_packets(),
+            std::vec![std::vec![0x05, 4, 0, lo, hi, 0x1f]]
+        );
     }
 
     /// The CH573 controller loop's own flush: queue the notice, then pump.
