@@ -612,12 +612,14 @@ async fn controller_task(
             // `end` is already poll_stamp − CONNECT_IND_POLL_LAG_US.
             // Budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
-            finish = clock.now_us().wrapping_add(CONNECTION_BUDGET_US);
-            // The same lead the other peripheral examples use.
-            let term_us =
-                u32::from(params.timeout) * 10_000 + 4 * u32::from(params.interval) * 1_250;
-            // A budget no longer than that lead terminates at once.
-            terminate_at = finish.wrapping_sub(term_us.min(CONNECTION_BUDGET_US));
+            // A budget shorter than one T_terminate is stretched so the
+            // handshake is never cut off by the hard cap.
+            (terminate_at, finish) = link::budget_schedule(
+                clock.now_us(),
+                CONNECTION_BUDGET_US,
+                params.timeout,
+                params.interval,
+            );
             terminating = false;
             stat(50, link_done_lag_ticks());
             stat(51, s.event_start_us().wrapping_sub(end));
@@ -823,9 +825,8 @@ const fn parse_budget_secs(value: Option<&str>) -> u32 {
 
 /// Queues Disconnection Complete. The controller loop pumps it out, then parks.
 fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u16 {
-    // A pending HCI_Reset cannot complete: answer it, then report the link.
-    soft.reset_failed(HCI_HARDWARE_FAILURE);
-    soft.connection_closed(UNCONFIRMED_STOP_REASON);
+    // A pending or later HCI_Reset fails while the radio may still run.
+    soft.unconfirmed_stop(UNCONFIRMED_STOP_REASON, HCI_HARDWARE_FAILURE);
     FLUSH_TICKS
 }
 

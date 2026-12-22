@@ -554,9 +554,11 @@ pub struct Session<E: AesEngine> {
     /// Reason the Host sees when `terminating` ends the link, if it differs
     /// from the one sent on air.
     terminate_report: Option<u8>,
-    /// The queued terminate was asked for by the RF owner, not the Host; a
-    /// Host reason that arrives before the PDU is queued replaces it.
+    /// The requested terminate came from the RF owner, not the Host; a Host
+    /// or protocol reason that arrives before the PDU is fixed replaces it.
     terminate_owner: bool,
+    /// The encrypted PDU is already built, so its reason can no longer change.
+    terminate_frozen: bool,
     /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
     remote_terminate: Option<u8>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
@@ -636,6 +638,7 @@ impl<E: AesEngine> Session<E> {
             terminating: None,
             terminate_report: None,
             terminate_owner: false,
+            terminate_frozen: false,
             remote_terminate: None,
             terminate_after_control: None,
             terminate_requested: None,
@@ -767,35 +770,42 @@ impl<E: AesEngine> Session<E> {
         None
     }
 
-    /// Ask for LL_TERMINATE_IND. T_terminate starts when the PDU is queued,
-    /// not here (Core Vol 6 Part B §5.1.6); `now` is kept for the callers.
+    /// Ask for LL_TERMINATE_IND for a protocol failure: the same reason goes
+    /// on air and to the Host. T_terminate starts when the PDU is queued, not
+    /// here (Core Vol 6 Part B §5.1.6); `now` is kept for the callers.
     pub fn request_terminate<H: LinkHost>(&mut self, host: &mut H, reason: u8, now: u32) {
         let _ = (host, now);
-        if self.terminating.is_some() {
-            return;
-        }
-        if self.terminate_owner {
-            // A Host or protocol reason outranks the owner's own request.
-            self.terminate_requested = Some(reason);
-            self.terminate_report = None;
-            self.terminate_owner = false;
-            return;
-        }
-        self.terminate_requested.get_or_insert(reason);
+        self.request(reason, None, false);
+    }
+
+    /// HCI_Disconnect: `reason` goes on air, the local Host sees 0x16
+    /// (Core Vol 4 Part E §7.1.6). It replaces an owner request that is not
+    /// fixed yet; once the PDU is fixed the link ends with 0x16 anyway.
+    pub fn request_host_terminate<H: LinkHost>(&mut self, host: &mut H, reason: u8, now: u32) {
+        let _ = (host, now);
+        self.request(reason, Some(0x16), false);
     }
 
     /// End the link on the RF owner's initiative (a connection budget, say).
     /// The peer gets 0x13 (Remote User Terminated Connection) and the Host
-    /// reports 0x16 (Core Vol 2 Part D §2.3; Vol 4 Part E §7.1.6). Ignored
-    /// when a terminate is already requested or queued.
+    /// reports 0x16 (Core Vol 2 Part D §2.3; Vol 4 Part E §7.1.6). Yields to
+    /// any other request and is ignored once one is fixed.
     pub fn request_owner_terminate<H: LinkHost>(&mut self, host: &mut H, now: u32) {
         let _ = (host, now);
-        if self.terminating.is_some() || self.terminate_requested.is_some() {
+        self.request(0x13, Some(0x16), true);
+    }
+
+    fn request(&mut self, air: u8, report: Option<u8>, owner: bool) {
+        if self.terminating.is_some() || self.terminate_frozen {
             return;
         }
-        self.terminate_requested = Some(0x13);
-        self.terminate_report = Some(0x16);
-        self.terminate_owner = true;
+        // The first request stands, except that an owner request yields.
+        if self.terminate_requested.is_some() && !(self.terminate_owner && !owner) {
+            return;
+        }
+        self.terminate_requested = Some(air);
+        self.terminate_report = report;
+        self.terminate_owner = owner;
     }
 
     #[cfg(test)]
@@ -2090,6 +2100,8 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     {
         let mut out = [0u8; MAX_ENCRYPTED];
         let prepared = if let Some(reason) = s.terminate_requested.take() {
+            // The CCM counter advances now, so the reason is final.
+            s.terminate_frozen = true;
             Some((enc.encrypt(3, &[2, reason], &mut out), Some(reason)))
         } else if let Some(pdu) = s.pending_control.take() {
             Some((enc.encrypt(3, pdu.as_bytes(), &mut out), None))
@@ -2308,6 +2320,17 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
     }
 }
 
+/// Plan a budgeted close: `(terminate_at, finish)` in the clock's µs. The
+/// terminate must start a full T_terminate (`timeout` plus four intervals of
+/// slack) before the hard cap, so a budget shorter than that is stretched
+/// instead of cutting the handshake off (Core Vol 6 Part B §5.1.6).
+/// `timeout` is in 10 ms units, `interval` in 1.25 ms units.
+pub fn budget_schedule(start_us: u32, budget_us: u32, timeout: u16, interval: u16) -> (u32, u32) {
+    let window = u32::from(timeout) * 10_000 + 4 * u32::from(interval) * 1_250;
+    let finish = start_us.wrapping_add(budget_us.max(window));
+    (finish.wrapping_sub(window), finish)
+}
+
 /// Stop the RF engine, notify the Host and finish the close bookkeeping.
 ///
 /// Returns false when the engine did not confirm idle: the caller must not
@@ -2417,7 +2440,7 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
             }
             RadioRequest::Disconnect { reason } => {
                 host.on_disconnect_request(reason);
-                s.request_terminate(host, reason, clock.now_us());
+                s.request_host_terminate(host, reason, clock.now_us());
             }
         }
     }

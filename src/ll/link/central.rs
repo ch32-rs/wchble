@@ -59,6 +59,8 @@ pub struct CentralLink<E: AesEngine> {
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
     terminate_requested: Option<u8>,
+    /// Reason the Host sees when the link ends after an HCI_Disconnect.
+    terminate_report: Option<u8>,
     /// Last `(tx, tx_time, rx, rx_time)` exported as LE Data Length Change.
     dl_reported: Option<(u16, u16, u16, u16)>,
     began: u32,
@@ -118,6 +120,7 @@ impl<E: AesEngine> CentralLink<E> {
             acl_tag: None,
             terminating: None,
             terminate_requested: None,
+            terminate_report: None,
             dl_reported: None,
             began: now,
             complete_sent: false,
@@ -195,6 +198,15 @@ impl<E: AesEngine> CentralLink<E> {
     fn request_terminate(&mut self, reason: u8, now: u32) {
         let _ = now;
         self.terminate_requested.get_or_insert(reason);
+    }
+
+    /// HCI_Disconnect: `reason` goes on air, the local Host sees 0x16
+    /// (Core Vol 4 Part E §7.1.6). An earlier request stands.
+    fn request_host_terminate(&mut self, reason: u8, now: u32) {
+        if self.terminate_requested.is_none() && self.terminating.is_none() {
+            self.terminate_report = Some(0x16);
+        }
+        self.request_terminate(reason, now);
     }
 
     /// LL_TERMINATE_IND went into the TX slot: wait for its ACK, at most
@@ -902,7 +914,7 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
             RadioRequest::Disconnect { reason } => {
                 host.on_disconnect_request(reason);
                 l.abandon_unfinished_encryption();
-                l.request_terminate(reason, clock.now_us());
+                l.request_host_terminate(reason, clock.now_us());
             }
         }
     }
@@ -1221,7 +1233,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             if !radio.stop(clock) {
                 return EventEnd::Stopped;
             }
-            return EventEnd::Close(reason);
+            return EventEnd::Close(l.terminate_report.unwrap_or(reason));
         }
     }
     let mut remote_terminate = None;

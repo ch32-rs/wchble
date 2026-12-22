@@ -330,6 +330,27 @@ bounded and does not include security or multi-role work.
     the link to event 340 but has no `LL_TERMINATE_IND`, so `0x13` on air is
     inferred from the phone status, not seen in a frame. Open: one capture
     showing the PDU with error code `0x13`.
+  - 2026-12-22 (second independent review of `e329d19`, host-tested only):
+    (1) a Reset arriving while a Disconnection Complete sat in a full Host
+    queue took the idle path, dropped the event and answered success; after an
+    unconfirmed stop `SoftRunner::unconfirmed_stop` now makes every Reset fail
+    with `0x03` until `radio_stop_confirmed`, and `notify_host_link_lost`
+    uses it (`a_reset_after_an_unconfirmed_stop_fails_and_keeps_the_disconnect_event`).
+    (2) HCI_Disconnect now goes through `request_host_terminate` (peripheral
+    and central): the Host reason is on air, the local Host sees `0x16` (Vol 4
+    Part E §7.1.6), a protocol failure still reports its own reason, an
+    owner request yields to either until the PDU is queued, and the encrypted
+    path freezes the reason when the ciphertext is built. A Disconnect accepted
+    after the owner PDU is out cannot change that PDU; the link ends with
+    `0x16`. Tests: `a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued`,
+    `an_accepted_host_disconnect_after_the_owner_pdu_still_ends_the_link`,
+    `a_protocol_failure_reports_its_own_reason_to_the_host`,
+    `an_encrypted_owner_terminate_freezes_its_reason_when_the_pdu_is_built`,
+    and the central ACK test. (3) `link::budget_schedule` stretches a budget
+    shorter than one T_terminate (timeout plus four intervals) so the hard
+    cap cannot cut the handshake off; `ch573-trouble-adv` and `ch32v208-ble`
+    use it (`a_short_budget_is_stretched_to_one_full_t_terminate`). Not run on
+    a board.
     Open: no board run has seen `0x13` from the budget terminate yet.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image

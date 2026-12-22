@@ -40,6 +40,7 @@ const PERIODIC_REPORT_DATA_MAX: usize = transport::HCI_PACKET_CAPACITY - 10;
 const HCI_MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 /// Unsupported Feature or Parameter Value.
 const HCI_UNSUPPORTED_FEATURE: u8 = 0x11;
+const HCI_HARDWARE_FAILURE: u8 = 0x03;
 /// Unknown advertising identifier.
 const HCI_UNKNOWN_ADV_IDENTIFIER: u8 = 0x42;
 /// Advertising timeout (`LE Advertising Set Terminated` for duration).
@@ -314,6 +315,9 @@ pub struct SoftRunner {
     /// The RF owner confirmed the radio is physically idle for a Reset that
     /// had only advertising/scanning (no link to stop).
     reset_radio_ack: bool,
+    /// The RF owner could not confirm the radio stopped after a link end; a
+    /// Reset must not report success or drop the queued events until it does.
+    radio_stop_unconfirmed: bool,
     event_mask: u64,
     le_event_mask: u64,
     bd_addr: [u8; 6],
@@ -407,6 +411,7 @@ impl SoftRunner {
             core::ptr::addr_of_mut!((*dst).pending_input).write([None; MAX_LINKS]);
             core::ptr::addr_of_mut!((*dst).reset_pending).write(false);
             core::ptr::addr_of_mut!((*dst).reset_radio_ack).write(true);
+            core::ptr::addr_of_mut!((*dst).radio_stop_unconfirmed).write(false);
             core::ptr::addr_of_mut!((*dst).event_mask).write(u64::MAX);
             core::ptr::addr_of_mut!((*dst).le_event_mask).write(0x1f);
             core::ptr::addr_of_mut!((*dst).bd_addr).write(DEFAULT_BD_ADDR);
@@ -1073,6 +1078,22 @@ impl SoftRunner {
         self.for_each_link_mut(ConnectionBridge::reset_failed);
         self.log_command(0x0c03, status);
         self.pending_reply = Some(transport::command_complete_packet(0x0c03, status, &[]));
+    }
+
+    /// The RF owner could not confirm the radio stopped for slot 0's link:
+    /// answer a pending Reset with `status`, report the link end with
+    /// `reason`, and refuse every later Reset with `status` until
+    /// [`Self::radio_stop_confirmed`], so the queued Disconnection Complete
+    /// stays reportable while the radio may still be running.
+    pub fn unconfirmed_stop(&mut self, reason: u8, status: u8) {
+        self.reset_failed(status);
+        self.connection_closed(reason);
+        self.radio_stop_unconfirmed = true;
+    }
+
+    /// The RF owner has since confirmed the radio idle.
+    pub fn radio_stop_confirmed(&mut self) {
+        self.radio_stop_unconfirmed = false;
     }
 
     /// Increment the Test End counter after a CRC-OK RX or a finished TX.
@@ -2344,6 +2365,16 @@ impl SoftRunner {
                 let status = self.set_adv_set_random_addr(params);
                 self.log_command(opcode, status);
                 self.pending_reply = Some(transport::command_complete_packet(opcode, status, &[]));
+                return;
+            }
+            // Reset cannot succeed while the radio may still be running.
+            0x0c03 if params.is_empty() && self.radio_stop_unconfirmed => {
+                self.log_command(opcode, HCI_HARDWARE_FAILURE);
+                self.pending_reply = Some(transport::command_complete_packet(
+                    opcode,
+                    HCI_HARDWARE_FAILURE,
+                    &[],
+                ));
                 return;
             }
             0x0c03 if params.is_empty() => {
@@ -5479,6 +5510,55 @@ mod tests {
             &[5, 4, 0, 1, 0, 0x1f]
         );
         assert!(!runner.host_event_pending());
+    }
+
+    #[test]
+    fn a_reset_after_an_unconfirmed_stop_fails_and_keeps_the_disconnect_event() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        open(&mut runner);
+
+        // The radio stop is unconfirmed and the Host is not reading, so the
+        // Disconnection Complete stays queued in the bridge.
+        runner.unconfirmed_stop(0x1f, 0x03);
+        while transport::try_send_controller_packet(transport::command_complete_packet(
+            0x0000,
+            0,
+            &[],
+        ))
+        .is_ok()
+        {}
+        assert!(runner.host_event_pending());
+
+        // A new Reset must not take the idle path: that would drop the event
+        // and answer success while the radio may still run.
+        inject_cmd(0x0c03, &[]);
+        runner.pump_once();
+        assert!(!runner.reset_pending());
+        assert!(runner.host_event_pending(), "event and reply still queued");
+
+        let mut packets = std::vec::Vec::new();
+        for _ in 0..8 {
+            while let Some(p) = transport::try_receive_controller_packet() {
+                packets.push(p.payload().to_vec());
+            }
+            runner.pump_once();
+        }
+        assert!(!runner.host_event_pending());
+        let fail = std::vec![0x0e, 4, 1, 0x03, 0x0c, 0x03];
+        let disc = std::vec![5, 4, 0, 1, 0, 0x1f];
+        assert!(
+            packets.contains(&fail),
+            "Reset answered with Hardware Failure"
+        );
+        assert!(packets.contains(&disc), "Disconnection Complete was kept");
+
+        // Once the RF owner confirms the stop, Reset works again.
+        runner.radio_stop_confirmed();
+        inject_cmd(0x0c03, &[]);
+        assert!(runner.pump_once());
+        expect_command_complete(0x0c03, 0x00, &[]);
     }
 
     #[test]

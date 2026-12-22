@@ -73,6 +73,9 @@ pub trait LinkExtras {
     fn pre_iteration(&mut self);
 }
 
+/// HCI status for a Reset the RF owner could not carry out.
+const HCI_HARDWARE_FAILURE: u8 = 0x03;
+
 /// Bound on `pump_once` calls while flushing a disconnect event.
 const LINK_LOST_FLUSH_PUMPS: usize = 64;
 
@@ -84,7 +87,7 @@ const LINK_LOST_FLUSH_PUMPS: usize = 64;
 /// with `reason`. No radio or DMA state is touched. Returns false if the
 /// controller-to-Host path was still busy afterwards.
 pub fn notify_host_link_lost(soft: &mut SoftRunner, reason: u8) -> bool {
-    soft.connection_closed(reason);
+    soft.unconfirmed_stop(reason, HCI_HARDWARE_FAILURE);
     for _ in 0..LINK_LOST_FLUSH_PUMPS {
         soft.pump_once();
         if !soft.host_event_pending() {

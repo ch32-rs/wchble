@@ -1594,21 +1594,111 @@ fn an_owner_terminate_sends_0x13_and_reports_0x16_to_the_host() {
 fn a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued() {
     let mut h = Harness::new();
     h.session.request_owner_terminate(&mut h.host, 0);
-    h.session.request_terminate(&mut h.host, 0x14, 0);
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
     // A later owner request must not take the reason back.
     h.session.request_owner_terminate(&mut h.host, 0);
 
     h.radio.push(FakeRadio::frame(empty_pdu()));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
-    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x14]);
+    assert_eq!(
+        h.radio.sent[0],
+        std::vec![0x07, 2, 2, 0x14],
+        "Host reason on air"
+    );
 
-    // Once queued, neither request can change it.
+    // Once queued, no request can change it.
     h.session.request_terminate(&mut h.host, 0x15, 0);
     h.session.request_owner_terminate(&mut h.host, 0);
     h.radio.push(FakeRadio::frame(empty_with(true, true)));
     h.radio.push(FakeRadio::missed());
-    assert_eq!(h.event(FINISH), EventEnd::Close(0x14));
+    // HCI_Disconnect completes with 0x16 locally (Core Vol 4 Part E §7.1.6).
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+}
+
+#[test]
+fn an_accepted_host_disconnect_after_the_owner_pdu_still_ends_the_link() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13]);
+
+    // The PDU is out: the Host's reason cannot replace it, but its disconnect
+    // is satisfied by this very close and the Host sees 0x16.
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+    assert_eq!(h.radio.sent.len(), 1, "no second terminate PDU");
+}
+
+#[test]
+fn a_protocol_failure_reports_its_own_reason_to_the_host() {
+    let mut h = Harness::new();
+    h.session.request_terminate(&mut h.host, 0x1e, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x1e]);
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x1e));
+}
+
+#[test]
+fn an_encrypted_owner_terminate_freezes_its_reason_when_the_pdu_is_built() {
+    const LTK: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    const SKDS: [u8; 8] = [0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+    const IVS: [u8; 4] = [0x55, 0x66, 0x77, 0x88];
+
+    let mut h = Harness::new();
+    let session = SessionKey::from_parts(&LTK, &[0x12; 8], &SKDS, &[0x34; 4], &IVS);
+    let mut local = Encryption::new(
+        session.clone(),
+        EncRole::Peripheral,
+        Aes128::new(session.key()),
+    );
+    local.enable_tx();
+    local.enable_rx();
+    h.session.enc = Some(local);
+    h.session.enc_active = true;
+    h.session.rx_encrypted = true;
+
+    // Before the PDU is built a Host reason still replaces the owner's.
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    assert_eq!(h.session.terminate_requested, Some(0x14));
+    assert_eq!(h.session.terminate_report, Some(0x16));
+
+    // Building the ciphertext advances the CCM counter: the reason is final.
+    assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
+    assert_eq!(
+        h.session.pending_enc_control.as_ref().unwrap().terminate,
+        Some(0x14)
+    );
+    h.session.request_host_terminate(&mut h.host, 0x15, 0);
+    h.session.request_owner_terminate(&mut h.host, 0);
+    assert!(h.session.terminate_requested.is_none(), "no second PDU");
+    assert_eq!(h.session.terminate_report, Some(0x16));
+}
+
+#[test]
+fn a_short_budget_is_stretched_to_one_full_t_terminate() {
+    let (timeout, interval) = (500u16, 24u16); // 5 s, 30 ms
+    let window = 5_000_000 + 4 * 30_000;
+    // A 1 s diagnostic budget would cut the handshake off: stretch it.
+    let (at, finish) = super::budget_schedule(1_000, 1_000_000, timeout, interval);
+    assert_eq!(finish.wrapping_sub(at), window);
+    assert_eq!(at, 1_000, "terminate starts at once");
+    // A long budget keeps its length and leaves the full window before the cap.
+    let (at, finish) = super::budget_schedule(1_000, 60_000_000, timeout, interval);
+    assert_eq!(finish, 60_001_000);
+    assert_eq!(finish.wrapping_sub(at), window);
 }
 
 #[test]
@@ -2551,14 +2641,15 @@ fn central_termination_closes_on_the_peer_ack() {
 
     h.host
         .radio_requests
-        .push_back(RadioRequest::Disconnect { reason: 0x13 });
+        .push_back(RadioRequest::Disconnect { reason: 0x14 });
     h.complete();
     h.radio.push(FakeRadio::frame(empty_with(false, true)));
-    assert_eq!(h.step(), Control::Closed(0x13));
+    // The Host reason goes on air; the local Host sees 0x16 (Vol 4 Part E §7.1.6).
+    assert_eq!(h.step(), Control::Closed(0x16));
     let sent = h.radio.sent.last().unwrap();
     assert_eq!(sent[0] & 3, 3);
-    assert_eq!(&sent[2..], &[0x02, 0x13], "LL_TERMINATE_IND");
-    assert_eq!(h.host.closes, std::vec![0x13]);
+    assert_eq!(&sent[2..], &[0x02, 0x14], "LL_TERMINATE_IND");
+    assert_eq!(h.host.closes, std::vec![0x16]);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
     assert_eq!(h.host.after_close, 1);
 }

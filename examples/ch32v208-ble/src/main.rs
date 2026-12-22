@@ -1102,12 +1102,13 @@ async fn controller_task(
                 cp_start = Some(clock.now_us());
                 cp_sent = false;
             }
-            finish = clock.now_us().wrapping_add(BUDGET_US);
-            // Start the terminate handshake one termination window plus a few
-            // intervals early so it completes before the hard cap.
-            let term_us =
-                u32::from(params.timeout) * 10_000 + 4 * u32::from(params.interval) * 1_250;
-            terminate_at = finish.wrapping_sub(term_us);
+            // The terminate starts a full T_terminate before the hard cap.
+            (terminate_at, finish) = link::budget_schedule(
+                clock.now_us(),
+                BUDGET_US,
+                params.timeout,
+                params.interval,
+            );
             terminating = false;
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));

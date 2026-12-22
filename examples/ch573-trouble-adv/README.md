@@ -108,20 +108,28 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   forever). The loop keeps pumping until the Host queue has taken every event
   (`SoftRunner::host_event_pending`); only then does `P5STATS[38]` become 1.
   It becomes 2 if that has not happened after about 2 s, and pumping goes on.
-  The shared close rule is unchanged: no disconnect is published by
+  Until the radio is confirmed idle, any later HCI_Reset is refused with
+  `0x03` too (`SoftRunner::unconfirmed_stop`), so a Disconnection Complete
+  still waiting in a full Host queue is never dropped by a Reset that
+  reports success. The shared close rule is unchanged: no disconnect is published by
   `close_session` itself, and the radio and DMA buffers stay untouched. The
   parked controller no longer advertises or serves commands, so recovery
   needs a reset. Not yet observed on hardware.
 - The per-connection budget defaults to 30 minutes. Build with
   `P5_BUDGET_SECS=<1..1800>` for a diagnostic deadline image; the value in µs
-  is readable from the `CONNECTION_BUDGET_US` symbol. The budget only matters
+  is readable from the `CONNECTION_BUDGET_US` symbol. A budget shorter than
+  one T_terminate (supervision timeout plus four intervals) is stretched to
+  it (`link::budget_schedule`), so the hard cap never cuts the handshake off.
+  The budget only matters
   when the peer's supervision timeout outlasts it; macOS and CPH2411 default
   to 5 s, which closes the link with `0x08` first.
 - One supervision window (peer timeout plus four connection intervals)
   before the budget ends, the controller requests `LL_TERMINATE_IND` through
   `Session::request_owner_terminate`: `0x13` goes on air and the local Host
   sees `0x16` (Core Vol 4 Part E §7.1.6). An accepted HCI_Disconnect that is
-  still waiting for its slot keeps its own reason. T_terminate starts when
+  still waiting for its slot replaces the owner reason on air (the Host still
+  sees `0x16`); once the PDU is queued, or built on an encrypted link, its
+  reason is final and a later Disconnect ends with that PDU. T_terminate starts when
   the PDU is queued, not when it is requested (Core Vol 6 Part B §5.1.6).
   `close_session` alone stops the radio without sending that PDU, so the peer
   would only see its supervision timeout. If the handshake has not finished by
