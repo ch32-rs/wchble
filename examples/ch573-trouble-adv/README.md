@@ -126,7 +126,8 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   the peripheral's `LL_TERMINATE_IND` `0x16`, the other two stop just before
   the link ends. Of two later repeats, one capture again shows the
   `LL_TERMINATE_IND` `0x16`; the other ended with board close `0x08` and a
-  capture that lost the connection, cause unknown.
+  capture that lost the connection, cause unknown. Two further runs with a
+  19 s hold closed with `0x16`, but their captures contain no terminate.
 
 ## Board-side diagnostics
 
@@ -150,8 +151,10 @@ spawn failures), 46/47 (session loop / continue), 48 (events served), 52–56
   served two Android connections in one boot. The deadline close has run on
   the board; on the committed terminate-before-close image, two captures
   show the `LL_TERMINATE_IND` `0x16` (2026-12-22). A later repeat ended with
-  board close `0x08` and no usable capture, cause unknown. The `c74c3a1`
-  image also served one macOS pass and two macOS passes in one boot.
+  board close `0x08` and no usable capture, cause unknown; two later runs
+  closed with `0x16`. The `c74c3a1` image also served one macOS pass and two
+  macOS passes in one boot. The `StopTimeout` notice cannot be triggered on
+  the board: nothing makes the radio stop fail on purpose.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server. The cause is still
   unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution

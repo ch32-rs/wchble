@@ -247,6 +247,17 @@ bounded and does not include security or multi-role work.
     and reconnect without a panic. This does not reproduce the 2026-12-05
     panics, which ran an older Trouble revision and example; their cause
     stays unconfirmed.
+  - 2026-12-22 14:12 evidence and what closing needs. Disconnect panics:
+    the 2026-12-05 runs predate the current Trouble pin and example, and no
+    2026-12-22 board run panicked after a disconnect (Android and macOS, local
+    `0x13`, budget `0x16`). Closing needs either a board reproduction with the
+    panic address and the older source, or a statement that the old
+    combination is no longer supported. Intermittent connection failures:
+    every 2026-12-22 Android and macOS pass connected on the first try, so the
+    failure rate is unmeasured. One repeat (`budget20-repeat1`) closed with
+    `0x08` about 1.2 s later than the other budget runs, after a slow GATT
+    pass; its capture lost the link early, so the cause is unknown. Closing
+    needs a counted series of connect attempts with captures of any failure.
   - 2026-12-17 (branch `ch573-p5-rebase`): Host HCI-init panic on current
     `main` was a CH573 stack overflow inside `trouble` `Runner::run`
     (`select3` of rx/control/tx). LTO mis-attributed it to
@@ -282,6 +293,12 @@ bounded and does not include security or multi-role work.
     one Android GATT pass and two Android passes in one boot each closed
     with `0x13` from the phone, `P5STATS[31]=0x13`, no panic. The `0x1f`
     notice path did not trigger and is still unobserved on hardware.
+  - 2026-12-22 14:12: not board-testable with the current code. `StopTimeout`
+    is returned only when the CH573 `stop()` does not see the LLE go idle
+    within 100 µs. Neither the example nor `SoftRunner` has a hook to make
+    that stop fail, so the host tests `a_queued_unconfirmed_stop_notice_reaches_the_host_once_the_loop_pumps`
+    and `an_unconfirmed_stop_keeps_the_shared_rule_and_the_owner_can_still_notify`
+    stay the evidence.
 - [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
   `ch573-p5-next`, base `23fd1c5`):** image
   `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed
@@ -322,6 +339,15 @@ bounded and does not include security or multi-role work.
   Repeat 1 completed GATT but ended with phone status 22 and board close
   `0x08`, and its capture lost the connection early; the phone's 16 s hold
   ended near the disconnect, so that run does not show who ended the link.
+  **2026-12-22 14:09–14:11, two more runs with a 19 s hold:** both completed
+  GATT, phone status 22 about 14.6 s after connecting, board close `0x16`,
+  no panic; both captures followed the link to its last events but contain no
+  `LL_TERMINATE_IND`. Across all budget runs on `0c5e8e90…`, seven of eight
+  closed with `0x16` about 14.5–14.7 s after connecting; repeat 1 closed with
+  `0x08` at 15.8 s. Offline reading of repeat 2's phone log: the app logged one
+  start but two scan matches, two connect calls and duplicate callbacks, while
+  the capture has one CONNECT_IND and the board counted one connection. The
+  duplicate callbacks came from the phone app, not the board.
   **2026-12-22 14:05, macOS on `883e0dfb…` (the image the user named; not the
   `b47f6a6` head build):** one pass and two passes in one boot each completed
   discover/read/write/notify on the Mac; board `GATTSTATS` 1/1/1 and 2/2/2,
