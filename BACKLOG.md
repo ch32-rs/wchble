@@ -250,8 +250,23 @@ bounded and does not include security or multi-role work.
     30 and 0 both held ~8 s — lag defaults to 0. Evidence:
     `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection and
     deadline expiry remain open.
-- [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
-  session without reporting a disconnect to the Host.
+- [ ] Handle `StopTimeout` in the CH573 example. This item's earlier wording
+  was stale: since `91387c3` (2026-12-06) the example parks on an unconfirmed
+  stop (`[31]=0xfffc`, radio and DMA buffers untouched) instead of dropping
+  the session, which is the shared stop-confirm rule for `unsafe` link
+  callers. The remaining gap is that the parked controller no longer pumps
+  the soft controller, so a Host that is connected (or connects later) is
+  never told the link ended. This path has not been observed on hardware.
+- [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
+  `ch573-p5-next`, base `23fd1c5`):** image
+  `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed
+  one macOS CoreBluetooth and one Android CPH2411 `0xFFF0`/`0xFFF1`
+  discover/read/write/notify pass, each with an nRF capture; board
+  `GATTSTATS` 2/2/2 (macOS) and 1/1/1 (Android), close `0x13`, no panic,
+  re-advertising afterwards. Evidence:
+  `local-docs/results/ch573-p5-next-20261222/` (local). Reconnection in one
+  boot, deadline expiry, the disconnect panic and intermittent connection
+  failures remain unverified.
 - [x] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ).
     **2026-12-18 (branch `ch573-p5-rebase`):** root cause was firmware

@@ -95,6 +95,13 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   completed discover / read / write / notify (`GATTSTATS` 1/1/1, last
   `0x44332211`, close 0x13).
 - Re-advertise after disconnect is coded but not yet a formal acceptance gate.
+  On the 2026-12-22 `23fd1c5` image (`06eb5a5b…`), one macOS and one Android
+  pass each completed discover / read / write / notify and the board returned
+  to advertising (`P5STATS[16]=2`); a second connection in the same boot was
+  not exercised.
+- An unconfirmed radio stop (`StopTimeout`) parks the controller task with
+  `P5STATS[31]=0xfffc`; the radio and DMA buffers are left untouched and the
+  Host is not told about the link. Recovery needs a reset.
 
 ## Board-side diagnostics
 
@@ -113,7 +120,9 @@ spawn failures), 46/47 (session loop / continue), 48 (events served), 52–56
 
 - No SMP/bonding, no 2M, no DLE, no multiple connections.
 - Android advertisement visibility and the minimal unencrypted GATT path above
-  are board-verified on CPH2411; reconnection and deadline expiry remain open.
+  are board-verified on CPH2411, and the PR #62 review-fix image was re-run
+  once on macOS and once on CPH2411 (2026-12-22); reconnection and deadline
+  expiry remain open.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server. The cause is still
   unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution
