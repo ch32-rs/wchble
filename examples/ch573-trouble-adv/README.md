@@ -101,8 +101,8 @@ probe-rs reset --chip CH573 --probe 1a86:8010:5CED8F06E1D2
   not exercised.
 - An unconfirmed radio stop (`StopTimeout`, also from the deadline close)
   makes the controller tell the Host the link ended (Disconnection Complete,
-  reason `0x1f`) and then park with `P5STATS[31]=0xfffc`. `P5STATS[38]` is 1
-  when that notice reached the controller-to-Host path. The shared close rule
+  reason `0x1f`) and then park with `P5STATS[31]=0xfffc`. The controller loop
+  pumps that event; `P5STATS[38]` becomes 1 after those pumps. The shared close rule
   is unchanged: no disconnect is published by `close_session` itself, and the
   radio and DMA buffers stay untouched. The parked controller no longer
   advertises or serves commands, so recovery needs a reset. Not yet observed

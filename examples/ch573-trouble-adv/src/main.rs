@@ -19,7 +19,7 @@ use static_cell::StaticCell;
 use trouble_host::advertise::{Advertisement, AdvertisementParameters};
 use trouble_host::prelude::*;
 use wchble::crypto::Aes128;
-use wchble::hci::link::{notify_host_link_lost, LinkExtras, RunnerHost};
+use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
 use wchble::ll::link::{self, Control, Session, X1Snapshot};
@@ -320,10 +320,23 @@ async fn controller_task(
     let mut session: Option<Session<Aes128>> = None;
     // Per-connection budget; `P5_BUDGET_SECS` shortens it for deadline runs.
     let mut finish = 0u32;
+    // Non-zero while an unconfirmed stop is being flushed by this loop.
+    let mut flush_left = 0u8;
 
     loop {
         stat_add(1);
         let _ = soft.pump_once();
+        if flush_left > 0 {
+            flush_left -= 1;
+            if flush_left == 0 {
+                stat(38, 1);
+                loop {
+                    core::future::pending::<()>().await;
+                }
+            }
+            Timer::after(Duration::from_millis(5)).await;
+            continue;
+        }
         stat(7, soft.last_command_failure().unwrap_or(0));
         for (i, cmd) in soft.command_log().iter().enumerate() {
             stat(8 + i, *cmd);
@@ -365,7 +378,7 @@ async fn controller_task(
                         adv_len = 0;
                     } else {
                         stat(31, 0xfffc);
-                        park_after_unconfirmed_stop(soft).await
+                        flush_left = queue_unconfirmed_stop(soft);
                     }
                 }
                 Control::StopTimeout => {
@@ -373,7 +386,7 @@ async fn controller_task(
                     // the Host the link ended, then park with the radio and
                     // buffers untouched.
                     stat(31, 0xfffc);
-                    park_after_unconfirmed_stop(soft).await
+                    flush_left = queue_unconfirmed_stop(soft);
                 }
                 other => {
                     let code = match other {
@@ -782,19 +795,10 @@ const fn parse_budget_secs(value: Option<&str>) -> u32 {
     secs
 }
 
-/// Reports the lost link to the Host, then parks for good.
-///
-/// Yields between flushes so the Host tasks can drain the two-slot ring.
-async fn park_after_unconfirmed_stop(soft: &mut SoftRunner) -> ! {
-    let flushed = notify_host_link_lost(soft, UNCONFIRMED_STOP_REASON);
-    stat(38, u32::from(flushed));
-    for _ in 0..20 {
-        Timer::after(Duration::from_millis(5)).await;
-        let _ = soft.pump_once();
-    }
-    loop {
-        core::future::pending::<()>().await
-    }
+/// Queues Disconnection Complete. The controller loop pumps it out, then parks.
+fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u8 {
+    soft.connection_closed(UNCONFIRMED_STOP_REASON);
+    20
 }
 
 /// Built out of line: constructing `SoftRunner` on the poll frame costs more
