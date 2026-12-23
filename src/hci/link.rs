@@ -73,6 +73,30 @@ pub trait LinkExtras {
     fn pre_iteration(&mut self);
 }
 
+/// HCI status for a Reset the RF owner could not carry out.
+const HCI_HARDWARE_FAILURE: u8 = 0x03;
+
+/// Bound on `pump_once` calls while flushing a disconnect event.
+const LINK_LOST_FLUSH_PUMPS: usize = 64;
+
+/// Retires the current link toward the Host after an unconfirmed radio stop.
+///
+/// `close_session` publishes no disconnect when the stop is not confirmed,
+/// which would leave the Host connected forever. An RF owner that parks on
+/// `Control::StopTimeout` calls this so the Host sees Disconnection Complete
+/// with `reason`. No radio or DMA state is touched. Returns false if the
+/// controller-to-Host path was still busy afterwards.
+pub fn notify_host_link_lost(soft: &mut SoftRunner, reason: u8) -> bool {
+    soft.unconfirmed_stop(reason, HCI_HARDWARE_FAILURE);
+    for _ in 0..LINK_LOST_FLUSH_PUMPS {
+        soft.pump_once();
+        if !soft.host_event_pending() {
+            return true;
+        }
+    }
+    false
+}
+
 /// [`LinkHost`] over the real `SoftRunner` plus example extras.
 pub struct RunnerHost<'a, X: LinkExtras> {
     soft: &'a mut SoftRunner,
@@ -449,6 +473,18 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     }
     fn on_disconnect_request(&mut self, reason: u8) {
         self.extras.on_disconnect_request(reason);
+    }
+    fn terminate_committed(&mut self) {
+        if self.live() {
+            self.bridge_mut().terminate_committed();
+        }
+    }
+    fn take_disconnect_request(&mut self) -> Option<u8> {
+        if self.live() {
+            self.bridge_mut().take_disconnect_request()
+        } else {
+            None
+        }
     }
     fn pre_iteration(&mut self) {
         self.extras.pre_iteration();
@@ -1065,5 +1101,155 @@ mod tests {
             b.soft.bridge.take_tx_acl().is_some(),
             "the new link keeps it"
         );
+    }
+
+    /// Drains every controller packet the Host would read.
+    fn drain_packets() -> std::vec::Vec<std::vec::Vec<u8>> {
+        let mut out = std::vec::Vec::new();
+        while let Some(packet) = transport::try_receive_controller_packet() {
+            out.push(packet.payload().to_vec());
+        }
+        out
+    }
+
+    #[test]
+    fn an_unconfirmed_stop_keeps_the_shared_rule_and_the_owner_can_still_notify() {
+        let _serial = serial();
+        let mut b = Bench::new();
+        b.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
+        assert_eq!(b.event(), EventEnd::Continue);
+        assert!(b.soft.bridge.is_connected());
+        while b.soft.pump_once() {}
+        let handle = b.soft.bridge.handle().expect("published handle");
+        drain_packets();
+
+        // Supervision expires and the radio does not confirm the stop.
+        b.clock.advance(60_000_000);
+        b.radio.set_stop_ok(false);
+        let extras = b.extras();
+        let mut host = RunnerHost::new(&mut b.soft, extras);
+        let control = unsafe {
+            // SAFETY: FakeRadio never touches memory; buffers outlive the call.
+            link::step(
+                &mut b.session,
+                &mut host,
+                &mut b.radio,
+                &b.clock,
+                &mut b.rx,
+                &mut b.tx,
+                FINISH,
+            )
+        };
+        drop(host);
+        assert_eq!(control, Control::StopTimeout);
+        assert!(b.soft.bridge.is_connected(), "shared close must not run");
+        while b.soft.pump_once() {}
+        assert!(
+            drain_packets().iter().all(|p| p[0] != 0x05),
+            "no disconnect from the shared engine"
+        );
+
+        // The example's park path retires the link for the Host only.
+        assert!(notify_host_link_lost(&mut b.soft, 0x1f));
+        assert!(!b.soft.bridge.is_connected());
+        let [lo, hi] = handle.to_le_bytes();
+        assert_eq!(
+            drain_packets(),
+            std::vec![std::vec![0x05, 4, 0, lo, hi, 0x1f]]
+        );
+
+        // A second notice finds no link and queues nothing.
+        assert!(notify_host_link_lost(&mut b.soft, 0x1f));
+        assert!(drain_packets().is_empty());
+    }
+
+    #[test]
+    fn a_full_host_queue_keeps_the_link_lost_event_pending_until_it_drains() {
+        let _serial = serial();
+        let mut b = Bench::new();
+        b.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
+        assert_eq!(b.event(), EventEnd::Continue);
+        while b.soft.pump_once() {}
+        let handle = b.soft.bridge.handle().expect("published handle");
+        drain_packets();
+
+        // The Host is not reading: fill the controller-to-host queue.
+        while transport::try_send_controller_packet(transport::command_complete_packet(
+            0x0c03,
+            0,
+            &[],
+        ))
+        .is_ok()
+        {}
+        assert!(!notify_host_link_lost(&mut b.soft, 0x1f), "not delivered");
+        assert!(b.soft.host_event_pending());
+
+        // The Host reads again; the same event is delivered, once.
+        assert!(!drain_packets().is_empty());
+        assert!(notify_host_link_lost(&mut b.soft, 0x1f));
+        assert!(!b.soft.host_event_pending());
+        let [lo, hi] = handle.to_le_bytes();
+        assert_eq!(
+            drain_packets(),
+            std::vec![std::vec![0x05, 4, 0, lo, hi, 0x1f]]
+        );
+    }
+
+    /// The CH573 controller loop's own flush: queue the notice, then pump.
+    fn queue_and_pump(soft: &mut SoftRunner, reason: u8) -> usize {
+        soft.connection_closed(reason);
+        let mut pumps = 0;
+        while soft.pump_once() {
+            pumps += 1;
+            assert!(pumps < 64, "flush did not settle");
+        }
+        pumps
+    }
+
+    #[test]
+    fn a_queued_unconfirmed_stop_notice_reaches_the_host_once_the_loop_pumps() {
+        let _serial = serial();
+        let mut b = Bench::new();
+        b.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
+        assert_eq!(b.event(), EventEnd::Continue);
+        while b.soft.pump_once() {}
+        let handle = b.soft.bridge.handle().expect("published handle");
+        drain_packets();
+
+        b.clock.advance(60_000_000);
+        b.radio.set_stop_ok(false);
+        let extras = b.extras();
+        let mut host = RunnerHost::new(&mut b.soft, extras);
+        let control = unsafe {
+            // SAFETY: FakeRadio never touches memory; buffers outlive the call.
+            link::step(
+                &mut b.session,
+                &mut host,
+                &mut b.radio,
+                &b.clock,
+                &mut b.rx,
+                &mut b.tx,
+                FINISH,
+            )
+        };
+        drop(host);
+        assert_eq!(control, Control::StopTimeout);
+        assert!(b.soft.bridge.is_connected(), "shared close must not run");
+
+        // Queued but not pumped: the Host has not seen the disconnect yet.
+        b.soft.connection_closed(0x1f);
+        assert!(drain_packets().is_empty());
+        while b.soft.pump_once() {}
+        assert!(!b.soft.bridge.is_connected());
+        let [lo, hi] = handle.to_le_bytes();
+        assert_eq!(
+            drain_packets(),
+            std::vec![std::vec![0x05, 4, 0, lo, hi, 0x1f]]
+        );
+
+        // Pumping on, or queueing again, produces no second event.
+        assert_eq!(queue_and_pump(&mut b.soft, 0x1f), 0);
+        while b.soft.pump_once() {}
+        assert!(drain_packets().is_empty());
     }
 }

@@ -517,7 +517,13 @@ impl ConnectionBridge {
         self.radio_request = None;
         self.update_request = None;
         self.disconnecting = false;
-        if !self.resetting && self.event_enabled(0x05) {
+        if self.resetting {
+            // A Reset accepted as the link ended on its own is satisfied by
+            // this close; keeping it pending would leave the Host unanswered.
+            self.reset_finished();
+            return;
+        }
+        if self.event_enabled(0x05) {
             let [lo, hi] = info.handle.to_le_bytes();
             self.push_link_event(event_packet(0x05, &[0, lo, hi, reason]), info.handle);
         }
@@ -821,9 +827,44 @@ impl ConnectionBridge {
         0
     }
 
+    /// The LL fixed its LL_TERMINATE_IND reason: a later HCI_Disconnect could
+    /// not change it, so refuse it with Command Disallowed.
+    pub(crate) fn terminate_committed(&mut self) {
+        if self.info.is_some() {
+            self.disconnecting = true;
+        }
+    }
+
+    /// Hand the LL an accepted but not yet collected HCI_Disconnect, so it
+    /// can still rank it before fixing a PDU. Any other request stays queued.
+    pub(crate) fn take_disconnect_request(&mut self) -> Option<u8> {
+        match self.radio_request {
+            Some(RadioRequest::Disconnect { reason }) => {
+                self.radio_request = None;
+                Some(reason)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn request_reset(&mut self) {
         self.resetting = true;
         self.radio_request = Some(RadioRequest::Reset);
+    }
+
+    /// The RF owner could not stop the radio for Reset: leave the link as it
+    /// is, so a later disconnect can still be reported.
+    pub(crate) fn reset_failed(&mut self) {
+        self.resetting = false;
+        self.reset_done = false;
+        if self.radio_request == Some(RadioRequest::Reset) {
+            self.radio_request = None;
+        }
+    }
+
+    /// A lifecycle event is still queued for the Host.
+    pub(crate) fn has_pending_events(&self) -> bool {
+        self.events[0].is_some()
     }
 
     pub(crate) fn is_resetting(&self) -> bool {

@@ -59,6 +59,13 @@ pub struct CentralLink<E: AesEngine> {
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
     terminate_requested: Option<u8>,
+    /// Reason the Host sees when the link ends after an HCI_Disconnect.
+    terminate_report: Option<u8>,
+    /// The encrypted terminate PDU is already built, so its reason is final.
+    terminate_frozen: bool,
+    /// `finish` is the session budget, so a running T_terminate outlasts it;
+    /// otherwise it is an RF slot boundary that nothing may cross.
+    finish_is_budget: bool,
     /// Last `(tx, tx_time, rx, rx_time)` exported as LE Data Length Change.
     dl_reported: Option<(u16, u16, u16, u16)>,
     began: u32,
@@ -118,6 +125,9 @@ impl<E: AesEngine> CentralLink<E> {
             acl_tag: None,
             terminating: None,
             terminate_requested: None,
+            terminate_report: None,
+            terminate_frozen: false,
+            finish_is_budget: false,
             dl_reported: None,
             began: now,
             complete_sent: false,
@@ -174,9 +184,12 @@ impl<E: AesEngine> CentralLink<E> {
     }
 
     fn expiration<H: LinkHost>(&mut self, host: &mut H, now: u32) -> Option<u8> {
-        if self.control.termination_expired(now) {
+        let supervision = self.conn.supervision_deadline_us();
+        let terminate = self.control.terminate_first_deadline_us(supervision);
+        if terminate.is_some_and(|at| time_reached(now, at)) {
             host.stat_inc(STAT_TERMINATION_EXPIRED);
-            return Some(0x08);
+            // No ACK for LL_TERMINATE_IND: the peer's receipt is unconfirmed.
+            return Some(0x22);
         }
         if self.conn.supervision_expired(now) {
             let established = self.conn.established();
@@ -190,21 +203,85 @@ impl<E: AesEngine> CentralLink<E> {
         None
     }
 
-    fn request_terminate(&mut self, reason: u8, now: u32) {
+    /// Ask for LL_TERMINATE_IND. T_terminate starts when the PDU is queued,
+    /// not here (Core Vol 6 Part B §5.1.6).
+    pub(super) fn request_terminate(&mut self, reason: u8, now: u32) {
+        let _ = now;
+        if self.terminate_frozen {
+            return;
+        }
         self.terminate_requested.get_or_insert(reason);
+    }
+
+    /// HCI_Disconnect: `reason` goes on air, the local Host sees 0x16
+    /// (Core Vol 4 Part E §7.1.6). It outranks a protocol request whose PDU is
+    /// not fixed yet; once fixed the report keeps matching what went on air.
+    pub(super) fn request_host_terminate(&mut self, reason: u8, now: u32) {
+        let _ = now;
+        if self.terminating.is_some() || self.terminate_frozen {
+            return;
+        }
+        self.terminate_requested = Some(reason);
+        self.terminate_report = Some(0x16);
+    }
+
+    /// A session budget, pushed out to the end of a T_terminate that is
+    /// already running (Core Vol 6 Part B §5.1.6). An RF slot boundary stays.
+    fn effective_finish(&self, finish: u32) -> u32 {
+        match self.control.termination_deadline_us() {
+            Some(end)
+                if self.finish_is_budget
+                    && self.terminating.is_some()
+                    && time_reached(end, finish) =>
+            {
+                end
+            }
+            _ => finish,
+        }
+    }
+
+    /// Rank an accepted but uncollected HCI_Disconnect before a terminate
+    /// PDU is fixed, so its reason does not depend on which side ran first.
+    fn absorb_host_disconnect<H: LinkHost>(&mut self, host: &mut H) {
+        if self.terminate_requested.is_some() {
+            if let Some(reason) = host.take_disconnect_request() {
+                host.on_disconnect_request(reason);
+                self.request_host_terminate(reason, 0);
+            }
+        }
+    }
+
+    /// LL_TERMINATE_IND went into the TX slot: wait for its ACK, at most
+    /// connSupervisionTimeout.
+    fn terminate_queued(&mut self, reason: u8, now: u32) {
+        self.terminating = Some(reason);
         self.control
             .start_termination(now, self.conn.params.timeout);
+    }
+
+    /// `(requested, report, built)`: the reason still to send, the one the Host
+    /// will see, and the reason of an already built encrypted PDU.
+    #[cfg(test)]
+    pub(super) fn terminate_state(&self) -> (Option<u8>, Option<u8>, Option<u8>) {
+        (
+            self.terminate_requested,
+            self.terminate_report,
+            self.pending_enc_tx.as_ref().and_then(|tx| tx.terminate),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn termination_deadline_us(&self) -> Option<u32> {
+        self.control.termination_deadline_us()
     }
 
     /// Hard deadline of the next event, with the cause the table reports.
     fn event_deadline(&self) -> (u32, CloseCause) {
         let supervision = self.conn.supervision_deadline_us();
-        match self.control.termination_deadline_us() {
-            Some(termination) if !time_reached(supervision, termination) => {
-                (termination, CloseCause::Termination)
-            }
-            _ if self.conn.established() => (supervision, CloseCause::SupervisionTimeout),
-            _ => (supervision, CloseCause::EstablishmentTimeout),
+        match self.control.terminate_first_deadline_us(supervision) {
+            Some(at) => (at, CloseCause::Termination),
+            None if self.conn.established() => (supervision, CloseCause::SupervisionTimeout),
+            None => (supervision, CloseCause::EstablishmentTimeout),
         }
     }
 
@@ -395,6 +472,10 @@ fn report_connection<E: AesEngine, H: LinkHost>(
         host.stat_inc(STAT_BRIDGE_FAIL);
         return Some(0x1f);
     }
+    // A PDU fixed before the bridge had a handle was not seen as committed.
+    if l.terminating.is_some() || l.terminate_frozen {
+        host.terminate_committed();
+    }
     None
 }
 
@@ -407,18 +488,22 @@ fn report_connection<E: AesEngine, H: LinkHost>(
     ),
     link_section = ".highcode"
 )]
-fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
+pub(super) fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     l: &mut CentralLink<E>,
 ) -> Option<u8> {
     if !l.enc_active() || l.pending_enc_tx.is_some() || l.link.has_outstanding() {
         return None;
     }
+    l.absorb_host_disconnect(host);
     let Some(enc) = l.enc.as_mut() else {
         return None;
     };
     let mut out = [0u8; MAX_ENCRYPTED];
     let staged = if let Some(reason) = l.terminate_requested.take() {
+        // The CCM counter advances now, so the reason is final.
+        l.terminate_frozen = true;
+        host.terminate_committed();
         enc.encrypt(3, &[2, reason], &mut out)
             .map(|len| (3, len, None, Some(reason)))
     } else if let Some(pdu) = l.pending_control.take() {
@@ -871,9 +956,50 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
     tx: &mut DmaBuf<MAX_PDU>,
     finish: u32,
 ) -> Control {
+    l.finish_is_budget = false;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(l, host, radio, clock, rx, tx, finish) }
+}
+
+/// [`step`] with `budget` as the link's own end. A T_terminate already
+/// running outlasts it until its ACK or expiry (Core Vol 6 Part B §5.1.6); an
+/// expiry closes with 0x22, not `Finish`.
+///
+/// # Safety
+///
+/// Same as [`step`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn step_budget<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    l: &mut CentralLink<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    budget: u32,
+) -> Control {
+    l.finish_is_budget = true;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(l, host, radio, clock, rx, tx, budget) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    l: &mut CentralLink<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    finish: u32,
+) -> Control {
     host.pre_iteration();
     l.event_served = false;
-    if reached(clock.now_us(), finish) {
+    let finish = l.effective_finish(finish);
+    // An expired T_terminate falls through to `expiration` for its 0x22.
+    if reached(clock.now_us(), finish)
+        && !(l.finish_is_budget && l.control.termination_expired(clock.now_us()))
+    {
         return Control::Finish;
     }
     if let Some(request) = host.take_radio_request() {
@@ -888,7 +1014,7 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
             RadioRequest::Disconnect { reason } => {
                 host.on_disconnect_request(reason);
                 l.abandon_unfinished_encryption();
-                l.request_terminate(reason, clock.now_us());
+                l.request_host_terminate(reason, clock.now_us());
             }
         }
     }
@@ -1004,6 +1130,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
 
     let retry = l.link.has_outstanding();
     if !retry {
+        l.absorb_host_disconnect(host);
         if let Some(tx) = l.pending_enc_tx.take() {
             // Prepared outside the event: an encrypted response or PDU.
             l.link
@@ -1011,7 +1138,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 .expect("prepared PDU fits");
             l.acl_tag = tx.tag;
             if let Some(reason) = tx.terminate {
-                l.terminating = Some(reason);
+                l.terminate_queued(reason, clock.now_us());
             }
         } else if l.start.owns_link() || l.enc_active() {
             // The start procedure owns the link; with encryption active only
@@ -1021,7 +1148,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             l.link.queue(3, pdu.payload()).expect("control PDU fits");
         } else if let Some(reason) = l.terminate_requested.take() {
             l.link.queue(3, &[2, reason]).expect("terminate PDU");
-            l.terminating = Some(reason);
+            host.terminate_committed();
+            l.terminate_queued(reason, clock.now_us());
         } else if let Some((bytes, len)) = stage_update(
             host,
             &mut l.conn,
@@ -1207,7 +1335,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             if !radio.stop(clock) {
                 return EventEnd::Stopped;
             }
-            return EventEnd::Close(reason);
+            return EventEnd::Close(l.terminate_report.unwrap_or(reason));
         }
     }
     let mut remote_terminate = None;

@@ -729,8 +729,9 @@ impl ControlState {
         self.local_features[0] & (1 << FEATURE_LE_DATA_LENGTH_EXTENSION) != 0
     }
 
-    /// Start when local termination is requested, even if an older PDU is still
-    /// outstanding. Later received packets must not restart this deadline.
+    /// Start T_terminate when LL_TERMINATE_IND is queued for transmission
+    /// (Core Vol 6 Part B §5.1.6), not when the Host asks for it: an older PDU
+    /// may still be outstanding. Later received packets must not restart it.
     pub fn start_termination(&mut self, now_us: u32, timeout_slots: u16) {
         self.termination_deadline_us
             .get_or_insert(now_us.wrapping_add(u32::from(timeout_slots) * 10_000));
@@ -743,6 +744,13 @@ impl ControlState {
     pub fn termination_expired(&self, now_us: u32) -> bool {
         self.termination_deadline_us
             .is_some_and(|end| super::conn::time_reached(now_us, end))
+    }
+
+    /// T_terminate's end, only while it is not later than supervision: the
+    /// timer that runs out first names the close, a tie goes to T_terminate.
+    pub fn terminate_first_deadline_us(&self, supervision_us: u32) -> Option<u32> {
+        self.termination_deadline_us
+            .filter(|&end| super::conn::time_reached(supervision_us, end))
     }
 
     /// Invoke once for each newly accepted LLID=3 packet, never for retries.

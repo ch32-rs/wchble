@@ -117,6 +117,10 @@ impl FakeRadio {
             phys: Vec::new(),
         }
     }
+    /// Makes the next `stop` calls report an unconfirmed idle.
+    pub(crate) fn set_stop_ok(&mut self, ok: bool) {
+        self.stop_ok = ok;
+    }
     pub(crate) fn push(&mut self, window: Window) {
         self.windows.push_back(window);
     }
@@ -275,6 +279,10 @@ struct RecHost {
     idle_gaps: u32,
     after_close: u32,
     resets: u32,
+    /// Times the LL reported a terminate reason as fixed.
+    commits: u32,
+    /// Of those, the ones that came after the connection was published.
+    live_commits: u32,
     radio_requests: VecDeque<RadioRequest>,
     x1: Option<X1Snapshot>,
     published: Vec<ConnectionInfo>,
@@ -328,6 +336,8 @@ impl RecHost {
             idle_gaps: 0,
             after_close: 0,
             resets: 0,
+            commits: 0,
+            live_commits: 0,
             radio_requests: VecDeque::new(),
             x1: None,
             published: Vec::new(),
@@ -554,6 +564,22 @@ impl LinkHost for RecHost {
         self.log.push("reset");
     }
     fn on_disconnect_request(&mut self, _reason: u8) {}
+    fn terminate_committed(&mut self) {
+        self.commits += 1;
+        if self.connected {
+            self.live_commits += 1;
+        }
+    }
+    fn take_disconnect_request(&mut self) -> Option<u8> {
+        match self.radio_requests.front() {
+            Some(RadioRequest::Disconnect { reason }) => {
+                let reason = *reason;
+                self.radio_requests.pop_front();
+                Some(reason)
+            }
+            _ => None,
+        }
+    }
     fn pre_iteration(&mut self) {}
     fn take_radio_request(&mut self) -> Option<RadioRequest> {
         self.radio_requests.pop_front()
@@ -659,6 +685,21 @@ impl Harness {
                 &mut self.rx,
                 &mut self.tx,
                 finish,
+            )
+        }
+    }
+
+    fn step_budget(&mut self, budget: u32) -> Control {
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            super::step_budget(
+                &mut self.session,
+                &mut self.host,
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                budget,
             )
         }
     }
@@ -1570,6 +1611,340 @@ fn a_termination_reply_uses_the_single_termination_state_machine() {
 }
 
 #[test]
+fn an_owner_terminate_sends_0x13_and_reports_0x16_to_the_host() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    assert_eq!(h.session.termination_deadline(), None, "not queued yet");
+
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13], "0x13 on air");
+    assert!(h.session.termination_deadline().is_some(), "queued now");
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+}
+
+#[test]
+fn a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    // A later owner request must not take the reason back.
+    h.session.request_owner_terminate(&mut h.host, 0);
+
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(
+        h.radio.sent[0],
+        std::vec![0x07, 2, 2, 0x14],
+        "Host reason on air"
+    );
+
+    // Once queued, no request can change it.
+    h.session.request_terminate(&mut h.host, 0x15, 0);
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    // HCI_Disconnect completes with 0x16 locally (Core Vol 4 Part E §7.1.6).
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+}
+
+#[test]
+fn an_accepted_host_disconnect_after_the_owner_pdu_still_ends_the_link() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13]);
+
+    // The PDU is out: the Host's reason cannot replace it, but its disconnect
+    // is satisfied by this very close and the Host sees 0x16.
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+    assert_eq!(h.radio.sent.len(), 1, "no second terminate PDU");
+}
+
+#[test]
+fn an_accepted_host_disconnect_is_ranked_before_the_pdu_is_fixed() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    // Accepted by the HCI layer but not collected by the LL yet.
+    h.host
+        .radio_requests
+        .push_back(RadioRequest::Disconnect { reason: 0x14 });
+
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(
+        h.radio.sent[0],
+        std::vec![0x07, 2, 2, 0x14],
+        "the accepted Host reason is not dropped"
+    );
+    assert_eq!(
+        h.host.live_commits, 1,
+        "the HCI layer was told the PDU is fixed"
+    );
+    assert!(h.host.radio_requests.is_empty());
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x16));
+}
+
+#[test]
+fn a_reset_request_is_not_taken_by_the_terminate_ranking() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.host.radio_requests.push_back(RadioRequest::Reset);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13]);
+    assert_eq!(h.host.radio_requests.len(), 1, "Reset still waits for step");
+}
+
+#[test]
+fn a_running_t_terminate_outlasts_the_budget_cap() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.termination_deadline().is_some());
+
+    // The cap is already reached, the T_terminate is not: keep going.
+    let cap = h.clock.now();
+    assert_ne!(h.step_budget(cap), Control::Finish);
+
+    // The peer's ACK ends the link with the Host's reason, not the cap.
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step_budget(cap), Control::Closed(0x16));
+    assert_eq!(h.host.closes, std::vec![0x16]);
+}
+
+#[test]
+fn an_unacknowledged_terminate_closes_with_0x22_not_the_budget_finish() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+    let cap = h.clock.now();
+
+    // The peer never ACKs: once T_terminate has run out the Host learns that
+    // the reason was not confirmed (Core Vol 4 Part E §7.1.6).
+    let late = end.wrapping_sub(h.clock.now()).wrapping_add(1);
+    h.clock.advance(late);
+    assert_eq!(h.step_budget(cap), Control::Closed(0x22));
+    assert_eq!(h.host.closes, std::vec![0x22]);
+}
+
+#[test]
+fn an_rf_slot_boundary_is_not_stretched_by_a_running_t_terminate() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.termination_deadline().is_some());
+
+    // `step` is the scheduler entry: its `finish` is this slot's end, and a
+    // T_terminate must not carry the event past it into the next RF user.
+    let slot_end = h.clock.now();
+    assert_eq!(h.step(slot_end), Control::Finish);
+    assert!(h.host.closes.is_empty(), "the session budget did not apply");
+}
+
+#[test]
+fn a_cap_that_is_reached_before_the_terminate_is_queued_still_closes() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    assert_eq!(h.session.termination_deadline(), None);
+    let cap = h.clock.now();
+    assert_eq!(h.step_budget(cap), Control::Finish);
+}
+
+#[test]
+fn the_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+
+    // A valid packet without an ACK refreshes supervision past T_terminate.
+    h.clock.advance(50_000);
+    assert!(h.session.conn.on_rx_anchor(h.clock.now(), 0));
+    assert!(crate::ll::conn::time_reached(
+        h.session.conn.supervision_deadline_us(),
+        end
+    ));
+    assert_eq!(h.session.event_deadline(), (end, CloseCause::Termination));
+
+    h.clock.advance(end.wrapping_sub(h.clock.now()));
+    let now = h.clock.now();
+    assert_eq!(h.session.expiration(&mut h.host, now), Some(0x22));
+}
+
+#[test]
+fn equal_supervision_and_terminate_deadlines_report_the_terminate() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+
+    // Put the supervision base exactly one timeout before T_terminate ends.
+    let timeout_us = u32::from(h.session.conn.params.timeout) * 10_000;
+    assert!(h.session.conn.on_rx_anchor(end.wrapping_sub(timeout_us), 0));
+    assert_eq!(h.session.conn.supervision_deadline_us(), end);
+    assert_eq!(h.session.event_deadline(), (end, CloseCause::Termination));
+    h.clock.advance(end.wrapping_sub(h.clock.now()));
+    let now = h.clock.now();
+    assert_eq!(h.session.expiration(&mut h.host, now), Some(0x22));
+}
+
+#[test]
+fn a_supervision_timeout_that_runs_out_first_keeps_0x08() {
+    let mut h = Harness::new();
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("T_terminate runs");
+
+    // Supervision runs out one microsecond before T_terminate does.
+    let timeout_us = u32::from(h.session.conn.params.timeout) * 10_000;
+    let base = end.wrapping_sub(timeout_us).wrapping_sub(1);
+    assert!(h.session.conn.on_rx_anchor(base, 0));
+    let supervision = end.wrapping_sub(1);
+    assert_eq!(h.session.conn.supervision_deadline_us(), supervision);
+    assert_eq!(
+        h.session.event_deadline(),
+        (supervision, CloseCause::SupervisionTimeout)
+    );
+
+    // Polled late, with both timers gone, the earlier one still names the close.
+    h.clock
+        .advance(end.wrapping_sub(h.clock.now()).wrapping_add(10));
+    let now = h.clock.now();
+    assert_eq!(h.session.expiration(&mut h.host, now), Some(0x08));
+}
+
+#[test]
+fn a_terminate_fixed_in_the_first_event_is_committed_after_the_connection_is_published() {
+    let mut h = Harness::new();
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.connections, 1, "first event publishes the link");
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x13]);
+    // The bridge had no handle when the PDU was fixed; it must hear of it
+    // once it has one, or it would still accept a Disconnect.
+    assert_eq!(h.host.live_commits, 1);
+}
+
+#[test]
+fn a_protocol_failure_reports_its_own_reason_to_the_host() {
+    let mut h = Harness::new();
+    h.session.request_terminate(&mut h.host, 0x1e, 0);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent[0], std::vec![0x07, 2, 2, 0x1e]);
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x1e));
+}
+
+#[test]
+fn an_encrypted_owner_terminate_freezes_its_reason_when_the_pdu_is_built() {
+    const LTK: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    const SKDS: [u8; 8] = [0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+    const IVS: [u8; 4] = [0x55, 0x66, 0x77, 0x88];
+
+    let mut h = Harness::new();
+    let session = SessionKey::from_parts(&LTK, &[0x12; 8], &SKDS, &[0x34; 4], &IVS);
+    let mut local = Encryption::new(
+        session.clone(),
+        EncRole::Peripheral,
+        Aes128::new(session.key()),
+    );
+    local.enable_tx();
+    local.enable_rx();
+    h.session.enc = Some(local);
+    h.session.enc_active = true;
+    h.session.rx_encrypted = true;
+
+    // Before the PDU is built a Host reason still replaces the owner's.
+    h.session.request_owner_terminate(&mut h.host, 0);
+    h.session.request_host_terminate(&mut h.host, 0x14, 0);
+    assert_eq!(h.session.terminate_requested, Some(0x14));
+    assert_eq!(h.session.terminate_report, Some(0x16));
+
+    // Building the ciphertext advances the CCM counter: the reason is final.
+    assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
+    assert_eq!(
+        h.session.pending_enc_control.as_ref().unwrap().terminate,
+        Some(0x14)
+    );
+    h.session.request_host_terminate(&mut h.host, 0x15, 0);
+    h.session.request_owner_terminate(&mut h.host, 0);
+    assert!(h.session.terminate_requested.is_none(), "no second PDU");
+    assert_eq!(h.session.terminate_report, Some(0x16));
+}
+
+#[test]
+fn a_short_budget_is_stretched_to_one_full_t_terminate() {
+    let (timeout, interval) = (500u16, 24u16); // 5 s, 30 ms
+    let window = 5_000_000 + 4 * 30_000;
+    // A 1 s diagnostic budget would cut the handshake off: stretch it.
+    let (at, finish) = super::budget_schedule(1_000, 1_000_000, timeout, interval);
+    assert_eq!(finish.wrapping_sub(at), window);
+    assert_eq!(at, 1_000, "terminate starts at once");
+    // A long budget keeps its length and leaves the full window before the cap.
+    let (at, finish) = super::budget_schedule(1_000, 60_000_000, timeout, interval);
+    assert_eq!(finish, 60_001_000);
+    assert_eq!(finish.wrapping_sub(at), window);
+}
+
+#[test]
+fn t_terminate_starts_when_the_pdu_is_queued_not_when_it_is_requested() {
+    let mut h = Harness::new();
+    h.session.request_terminate(&mut h.host, 0x13, 0);
+    assert_eq!(h.session.termination_deadline(), None);
+
+    // The request ages before the PDU gets a slot; the window must not count it.
+    const AGE_US: u32 = 5_000;
+    h.clock.advance(AGE_US);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let end = h.session.termination_deadline().expect("queued");
+    let window = u32::from(params().timeout) * 10_000;
+    assert!(
+        end >= window + AGE_US,
+        "counted from the queue, not the request"
+    );
+}
+
+#[test]
 fn the_host_payload_cap_rejects_28_bytes_and_accepts_27() {
     let mut h = Harness::new();
     h.host.payload_limit = 27;
@@ -2419,6 +2794,21 @@ impl CentralHarness {
         }
     }
 
+    fn step_budget(&mut self, budget: u32) -> Control {
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        unsafe {
+            central::step_budget(
+                &mut self.link,
+                &mut self.host,
+                &mut self.radio,
+                &self.clock,
+                &mut self.rx,
+                &mut self.tx,
+                budget,
+            )
+        }
+    }
+
     /// The table advances the counter before the next dispatch.
     fn complete(&mut self) {
         self.link.advance_one().unwrap();
@@ -2489,14 +2879,15 @@ fn central_termination_closes_on_the_peer_ack() {
 
     h.host
         .radio_requests
-        .push_back(RadioRequest::Disconnect { reason: 0x13 });
+        .push_back(RadioRequest::Disconnect { reason: 0x14 });
     h.complete();
     h.radio.push(FakeRadio::frame(empty_with(false, true)));
-    assert_eq!(h.step(), Control::Closed(0x13));
+    // The Host reason goes on air; the local Host sees 0x16 (Vol 4 Part E §7.1.6).
+    assert_eq!(h.step(), Control::Closed(0x16));
     let sent = h.radio.sent.last().unwrap();
     assert_eq!(sent[0] & 3, 3);
-    assert_eq!(&sent[2..], &[0x02, 0x13], "LL_TERMINATE_IND");
-    assert_eq!(h.host.closes, std::vec![0x13]);
+    assert_eq!(&sent[2..], &[0x02, 0x14], "LL_TERMINATE_IND");
+    assert_eq!(h.host.closes, std::vec![0x16]);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
     assert_eq!(h.host.after_close, 1);
 }
@@ -2550,6 +2941,8 @@ fn central_window_reports_supervision_until_termination_starts() {
     assert_eq!(expiry.cause, CloseCause::EstablishmentTimeout);
     assert_eq!(expiry.reason, 0x3e);
 
+    // Keep the feature exchange from owning the TX slot the terminate needs.
+    h.host.feature_request_allowed = false;
     h.advance_to(h.prepare());
     h.radio.push(FakeRadio::frame(empty_with(true, false)));
     assert_eq!(h.step(), Control::Continue);
@@ -2557,15 +2950,18 @@ fn central_window_reports_supervision_until_termination_starts() {
     h.host
         .radio_requests
         .push_back(RadioRequest::Disconnect { reason: 0x13 });
-    let window = {
-        let _ = h.step();
-        h.link.window()
-    };
-    assert_eq!(window.deadline_cause, CloseCause::Termination);
+    // T_terminate starts once LL_TERMINATE_IND is queued, not at the request.
     assert_eq!(
-        window.deadline_reason,
-        CloseCause::Termination.default_reason()
+        h.link.window().deadline_cause,
+        CloseCause::SupervisionTimeout
     );
+    assert_eq!(h.link.termination_deadline_us(), None);
+    h.advance_to(h.prepare());
+    let queued_at = h.clock.now_us();
+    h.radio.push(FakeRadio::frame(empty_with(true, false)));
+    assert_eq!(h.step(), Control::Continue);
+    let end = h.link.termination_deadline_us().expect("queued");
+    assert!(end.wrapping_sub(queued_at) >= u32::from(params().timeout) * 10_000);
 }
 
 #[test]
@@ -3266,6 +3662,153 @@ fn central_encrypted_terminate_closes_on_the_next_ack() {
     assert_eq!(h.step(), Control::Closed(0x13));
     assert_eq!(h.host.closes, std::vec![0x13]);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[test]
+fn central_host_disconnect_outranks_a_protocol_failure_until_the_pdu_is_built() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let _peer = establish_encryption(&mut h);
+    h.link.request_terminate(0x1e, 0);
+    h.host
+        .radio_requests
+        .push_back(RadioRequest::Disconnect { reason: 0x14 });
+
+    // The accepted Disconnect is ranked first: its reason is the one built.
+    assert!(central::prefetch_encrypted(&mut h.host, &mut h.link).is_none());
+    assert_eq!(
+        h.link.terminate_state(),
+        (None, Some(0x16), Some(0x14)),
+        "Host reason on air, 0x16 to the Host"
+    );
+    assert_eq!(h.host.commits, 1);
+}
+
+#[test]
+fn central_encrypted_protocol_failure_keeps_its_own_report_once_built() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let _peer = establish_encryption(&mut h);
+    h.link.request_terminate(0x1e, 0);
+    assert!(central::prefetch_encrypted(&mut h.host, &mut h.link).is_none());
+    assert_eq!(h.link.terminate_state(), (None, None, Some(0x1e)));
+    assert_eq!(h.host.commits, 1, "the HCI layer was told it is fixed");
+
+    // A Disconnect that slipped past the HCI check cannot relabel the link:
+    // the air reason stays 0x1e, so the local report must stay 0x1e too.
+    h.link.request_host_terminate(0x14, 0);
+    assert_eq!(h.link.terminate_state(), (None, None, Some(0x1e)));
+}
+
+#[test]
+fn central_terminate_fixed_in_the_first_event_is_committed_after_publish() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    assert_eq!(h.host.connections, 1);
+    assert_eq!(&h.radio.sent[0][2..], &[0x02, 0x14], "Host reason on air");
+    // The terminate was queued before the first reply published the link.
+    assert_eq!(h.host.live_commits, 1);
+}
+
+#[test]
+fn central_unacknowledged_terminate_closes_with_0x22_after_the_budget() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let end = h.link.termination_deadline_us().expect("T_terminate runs");
+    let cap = h.clock.now();
+
+    let late = end.wrapping_sub(h.clock.now()).wrapping_add(1);
+    h.clock.advance(late);
+    assert_eq!(h.step_budget(cap), Control::Closed(0x22));
+    assert_eq!(h.host.closes, std::vec![0x22]);
+}
+
+#[test]
+fn central_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet() {
+    use crate::ll::sched::ScheduledLink;
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let end = h.link.termination_deadline_us().expect("T_terminate runs");
+
+    // A later valid packet without an ACK pushes supervision past T_terminate.
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let window = h.link.window();
+    assert_eq!(window.deadline_cause, CloseCause::Termination);
+    assert_eq!(window.deadline_us, end);
+    assert_eq!(window.deadline_reason, 0x22);
+
+    h.clock.advance(end.wrapping_sub(h.clock.now()));
+    let expiry = h
+        .link
+        .expiry(h.clock.now())
+        .expect("expires at the deadline");
+    assert_eq!(
+        (expiry.cause, expiry.reason),
+        (CloseCause::Termination, 0x22)
+    );
+}
+
+#[test]
+fn central_supervision_timeout_that_runs_out_first_keeps_0x08() {
+    use crate::ll::sched::ScheduledLink;
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    let end = h.link.termination_deadline_us().expect("T_terminate runs");
+
+    // The terminate was queued after the last valid packet and the peer went
+    // silent: supervision runs out one microsecond before T_terminate does.
+    let timeout_us = u32::from(h.link.conn.params.timeout) * 10_000;
+    let base = end.wrapping_sub(timeout_us).wrapping_sub(1);
+    assert!(h.link.conn.on_rx(base, 0, true));
+    let supervision = end.wrapping_sub(1);
+    assert_eq!(h.link.conn.supervision_deadline_us(), supervision);
+    let window = h.link.window();
+    assert_eq!(window.deadline_cause, CloseCause::SupervisionTimeout);
+    assert_eq!(window.deadline_us, supervision);
+    assert_eq!(window.deadline_reason, 0x08);
+
+    h.clock
+        .advance(end.wrapping_sub(h.clock.now()).wrapping_add(10));
+    assert_eq!(h.step_budget(h.clock.now()), Control::Closed(0x08));
+    assert_eq!(h.host.closes, std::vec![0x08]);
+}
+
+#[test]
+fn central_slot_boundary_is_not_stretched_by_a_running_t_terminate() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.request_host_terminate(0x14, 0);
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    assert_eq!(h.event(), EventEnd::Continue);
+    assert!(h.link.termination_deadline_us().is_some());
+
+    let slot_end = h.clock.now();
+    // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+    let control = unsafe {
+        central::step(
+            &mut h.link,
+            &mut h.host,
+            &mut h.radio,
+            &h.clock,
+            &mut h.rx,
+            &mut h.tx,
+            slot_end,
+        )
+    };
+    assert_eq!(control, Control::Finish);
+    assert!(h.host.closes.is_empty());
 }
 
 #[test]

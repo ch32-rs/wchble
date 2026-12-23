@@ -242,6 +242,16 @@ pub trait LinkHost {
     fn after_close(&mut self);
     fn on_reset(&mut self);
     fn on_disconnect_request(&mut self, reason: u8);
+    /// The LL fixed the LL_TERMINATE_IND reason. A Host that accepts
+    /// HCI_Disconnect from now on would be dropped silently, so it should
+    /// refuse it instead.
+    fn terminate_committed(&mut self) {}
+    /// An accepted HCI_Disconnect the LL has not collected yet. Asked just
+    /// before a terminate PDU is fixed, so the Host's reason is not lost to
+    /// the order of the two.
+    fn take_disconnect_request(&mut self) -> Option<u8> {
+        None
+    }
     /// Per-iteration hook before anything else (example time-driver advance).
     fn pre_iteration(&mut self);
     fn take_radio_request(&mut self) -> Option<RadioRequest>;
@@ -540,6 +550,14 @@ impl<E: AesEngine> ScheduledLink for SessionLink<E> {
     }
 }
 
+/// Who asked for the terminate; sets which request wins before its PDU is fixed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Host,
+    Protocol,
+    Owner,
+}
+
 pub struct Session<E: AesEngine> {
     conn: PeripheralConnection,
     link: LinkSequence,
@@ -551,6 +569,17 @@ pub struct Session<E: AesEngine> {
     pending_acl_reply: Option<AclReply>,
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
+    /// Reason the Host sees when `terminating` ends the link, if it differs
+    /// from the one sent on air.
+    terminate_report: Option<u8>,
+    /// The requested terminate came from the RF owner, not the Host; a Host
+    /// or protocol reason that arrives before the PDU is fixed replaces it.
+    terminate_owner: bool,
+    /// The encrypted PDU is already built, so its reason can no longer change.
+    terminate_frozen: bool,
+    /// `finish` is the session budget, so a running T_terminate outlasts it;
+    /// otherwise it is an RF slot boundary that nothing may cross.
+    finish_is_budget: bool,
     /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
     remote_terminate: Option<u8>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
@@ -628,6 +657,10 @@ impl<E: AesEngine> Session<E> {
             pending_acl_reply: None,
             acl_tag: None,
             terminating: None,
+            terminate_report: None,
+            terminate_owner: false,
+            terminate_frozen: false,
+            finish_is_budget: false,
             remote_terminate: None,
             terminate_after_control: None,
             terminate_requested: None,
@@ -700,12 +733,10 @@ impl<E: AesEngine> Session<E> {
     /// Hard deadline of the next event, with the cause the table reports.
     fn event_deadline(&self) -> (u32, CloseCause) {
         let supervision = self.conn.supervision_deadline_us();
-        match self.control.termination_deadline_us() {
-            Some(termination) if !super::conn::time_reached(supervision, termination) => {
-                (termination, CloseCause::Termination)
-            }
-            _ if self.conn.established() => (supervision, CloseCause::SupervisionTimeout),
-            _ => (supervision, CloseCause::EstablishmentTimeout),
+        match self.control.terminate_first_deadline_us(supervision) {
+            Some(at) => (at, CloseCause::Termination),
+            None if self.conn.established() => (supervision, CloseCause::SupervisionTimeout),
+            None => (supervision, CloseCause::EstablishmentTimeout),
         }
     }
 
@@ -743,9 +774,12 @@ impl<E: AesEngine> Session<E> {
     }
 
     fn expiration<H: LinkHost>(&mut self, host: &mut H, now: u32) -> Option<u8> {
-        if self.control.termination_expired(now) {
+        let supervision = self.conn.supervision_deadline_us();
+        let terminate = self.control.terminate_first_deadline_us(supervision);
+        if terminate.is_some_and(|at| super::conn::time_reached(now, at)) {
             host.stat_inc(STAT_TERMINATION_EXPIRED);
-            return Some(0x08);
+            // No ACK for LL_TERMINATE_IND: the peer's receipt is unconfirmed.
+            return Some(0x22);
         }
         if self.conn.supervision_expired(now) {
             let established = self.conn.established();
@@ -759,9 +793,87 @@ impl<E: AesEngine> Session<E> {
         None
     }
 
+    /// Ask for LL_TERMINATE_IND for a protocol failure: the same reason goes
+    /// on air and to the Host. T_terminate starts when the PDU is queued, not
+    /// here (Core Vol 6 Part B §5.1.6); `now` is kept for the callers.
     pub fn request_terminate<H: LinkHost>(&mut self, host: &mut H, reason: u8, now: u32) {
-        let _ = host;
-        self.terminate_requested.get_or_insert(reason);
+        let _ = (host, now);
+        self.request(reason, None, Origin::Protocol);
+    }
+
+    /// HCI_Disconnect: `reason` goes on air, the local Host sees 0x16
+    /// (Core Vol 4 Part E §7.1.6). It outranks any request whose PDU is not
+    /// fixed yet; the HCI layer refuses it once the PDU is fixed.
+    pub fn request_host_terminate<H: LinkHost>(&mut self, host: &mut H, reason: u8, now: u32) {
+        let _ = (host, now);
+        self.request(reason, Some(0x16), Origin::Host);
+    }
+
+    /// End the link on the RF owner's initiative (a connection budget, say).
+    /// The peer gets 0x13 (Remote User Terminated Connection) and the Host
+    /// reports 0x16 (Core Vol 2 Part D §2.3; Vol 4 Part E §7.1.6). Yields to
+    /// any other request and is ignored once one is fixed.
+    pub fn request_owner_terminate<H: LinkHost>(&mut self, host: &mut H, now: u32) {
+        let _ = (host, now);
+        self.request(0x13, Some(0x16), Origin::Owner);
+    }
+
+    fn request(&mut self, air: u8, report: Option<u8>, origin: Origin) {
+        if self.terminating.is_some() || self.terminate_frozen {
+            return;
+        }
+        // Host outranks protocol outranks owner; the first of equals stands.
+        let held = match (self.terminate_requested, self.terminate_owner) {
+            (None, _) => None,
+            (Some(_), true) => Some(Origin::Owner),
+            (Some(_), false) => Some(Origin::Protocol),
+        };
+        let replaces = matches!(
+            (origin, held),
+            (_, None) | (Origin::Host, _) | (Origin::Protocol, Some(Origin::Owner))
+        );
+        if !replaces {
+            return;
+        }
+        self.terminate_requested = Some(air);
+        self.terminate_report = report;
+        self.terminate_owner = origin == Origin::Owner;
+    }
+
+    /// A session budget, pushed out to the end of a T_terminate that is
+    /// already running (Core Vol 6 Part B §5.1.6). An RF slot boundary stays.
+    fn effective_finish(&self, finish: u32) -> u32 {
+        match self.control.termination_deadline_us() {
+            Some(end)
+                if self.finish_is_budget && self.terminating.is_some() && reached(end, finish) =>
+            {
+                end
+            }
+            _ => finish,
+        }
+    }
+
+    /// Rank an accepted but uncollected HCI_Disconnect before a terminate
+    /// PDU is fixed, so its reason does not depend on which side ran first.
+    fn absorb_host_disconnect<H: LinkHost>(&mut self, host: &mut H, now: u32) {
+        if self.terminate_requested.is_some() {
+            if let Some(reason) = host.take_disconnect_request() {
+                host.on_disconnect_request(reason);
+                self.request_host_terminate(host, reason, now);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn termination_deadline(&self) -> Option<u32> {
+        self.control.termination_deadline_us()
+    }
+
+    /// LL_TERMINATE_IND went into the TX slot: wait for its ACK, at most
+    /// connSupervisionTimeout.
+    fn terminate_queued(&mut self, reason: u8, now: u32) {
+        self.terminating = Some(reason);
+        self.terminate_owner = false;
         self.control
             .start_termination(now, self.conn.params.timeout);
     }
@@ -1054,6 +1166,11 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
         host.stat_inc(STAT_BRIDGE_FAIL);
         return Some(0x1f);
     }
+    // A PDU fixed in the first event predates the bridge handle, so its
+    // commit was not seen: repeat it, or the Host could still disconnect.
+    if s.terminating.is_some() || s.terminate_frozen {
+        host.terminate_committed();
+    }
     None
 }
 
@@ -1314,7 +1431,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if outcome.tx_acked {
             if let Some(reason) = s.terminating {
                 host.stat_inc(STAT_TERMINATED_ACK);
-                return EventEnd::Close(reason);
+                return EventEnd::Close(s.terminate_report.unwrap_or(reason));
             }
         }
         let sequence_us = clock.now_us().wrapping_sub(packet.end);
@@ -1457,7 +1574,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         }
         expires = earlier(
             event_limit,
-            earlier(finish, s.conn.supervision_deadline_us()),
+            earlier(s.effective_finish(finish), s.conn.supervision_deadline_us()),
         );
         if let Some(end) = s.control.termination_deadline_us() {
             expires = earlier(expires, end);
@@ -1465,6 +1582,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         let handled_us = clock.now_us().wrapping_sub(packet.end);
         let retry = s.link.has_outstanding();
         if !retry {
+            s.absorb_host_disconnect(host, packet.end);
             if s.enc_active {
                 // The IFS budget only covers copying the prepared PDU into the
                 // link layer, so borrow its slot in place instead of moving it.
@@ -1489,8 +1607,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         1 => s.pending_enc_control = None,
                         _ => s.pending_enc_acl = None,
                     }
-                    if terminate.is_some() {
-                        s.terminating = terminate;
+                    if let Some(reason) = terminate {
+                        s.terminate_queued(reason, packet.end);
                     }
                     host.sec_inc(SEC_ENCRYPTED_TX);
                 }
@@ -1523,6 +1641,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 s.enc_rsp_sent = true;
                 if let Some(reason) = s.terminate_after_control.take() {
                     s.terminating = Some(reason);
+                    host.terminate_committed();
                 }
             } else if s.enc_rsp_sent && s.start.stage() == StartStage::Prepared {
                 // Core 5.4 Vol 6 Part B §5.1.3.1: the Peripheral sends the
@@ -1547,7 +1666,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 // acknowledges its terminate instead of queueing more traffic.
             } else if let Some(reason) = s.terminate_requested.take() {
                 s.link.queue(3, &[2, reason]).unwrap();
-                s.terminating = Some(reason);
+                host.terminate_committed();
+                s.terminate_queued(reason, packet.end);
             } else if s.enc_rsp_at != 0 {
                 // LL_ENC_REQ was accepted; only the empty acknowledgement may
                 // share this window until LL_ENC_RSP is queued.
@@ -1557,6 +1677,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 s.link.queue(3, pdu.as_bytes()).unwrap();
                 if let Some(reason) = s.terminate_after_control.take() {
                     s.terminating = Some(reason);
+                    host.terminate_committed();
                 }
             } else if let Some(reply) = s.pending_acl_reply.take() {
                 // No higher-priority control or retransmission this event.
@@ -2040,10 +2161,14 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     {
         return None;
     }
+    s.absorb_host_disconnect(host, 0);
     let enc = s.enc.as_mut()?;
     {
         let mut out = [0u8; MAX_ENCRYPTED];
         let prepared = if let Some(reason) = s.terminate_requested.take() {
+            // The CCM counter advances now, so the reason is final.
+            s.terminate_frozen = true;
+            host.terminate_committed();
             Some((enc.encrypt(3, &[2, reason], &mut out), Some(reason)))
         } else if let Some(pdu) = s.pending_control.take() {
             Some((enc.encrypt(3, pdu.as_bytes(), &mut out), None))
@@ -2262,6 +2387,18 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
     }
 }
 
+/// Plan a budgeted close: `(terminate_at, finish)` in the clock's µs. It
+/// reserves one T_terminate (`timeout` plus four intervals) before the cap so
+/// the usual case needs no extension; `step_budget` still holds the cap off a
+/// running T_terminate when the reservation is too short (Core Vol 6 Part B
+/// §5.1.6).
+/// `timeout` is in 10 ms units, `interval` in 1.25 ms units.
+pub fn budget_schedule(start_us: u32, budget_us: u32, timeout: u16, interval: u16) -> (u32, u32) {
+    let window = u32::from(timeout) * 10_000 + 4 * u32::from(interval) * 1_250;
+    let finish = start_us.wrapping_add(budget_us.max(window));
+    (finish.wrapping_sub(window), finish)
+}
+
 /// Stop the RF engine, notify the Host and finish the close bookkeeping.
 ///
 /// Returns false when the engine did not confirm idle: the caller must not
@@ -2340,6 +2477,9 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 /// drops the session, resets its re-advertise timer and must let the Host
 /// re-enable advertising through its own disconnect path.
 ///
+/// `finish` is a hard RF boundary (a scheduler slot end): no event, idle gap
+/// or close runs past it. For a session budget use [`step_budget`].
+///
 /// # Safety
 ///
 /// `rx` and `tx` must stay valid and unmodified at the same address until
@@ -2355,9 +2495,50 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
     tx: &mut DmaBuf<MAX_PDU>,
     finish: u32,
 ) -> Control {
+    s.finish_is_budget = false;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(s, host, radio, clock, rx, tx, finish) }
+}
+
+/// [`step`] with `budget` as the session's own end. A T_terminate already
+/// running outlasts it until its ACK or expiry (Core Vol 6 Part B §5.1.6); an
+/// expiry closes with 0x22, not `Finish`.
+///
+/// # Safety
+///
+/// Same as [`step`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn step_budget<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    s: &mut Session<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    budget: u32,
+) -> Control {
+    s.finish_is_budget = true;
+    // SAFETY: forwarded from this unsafe entry point's caller.
+    unsafe { step_inner(s, host, radio, clock, rx, tx, budget) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
+    s: &mut Session<E>,
+    host: &mut H,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    finish: u32,
+) -> Control {
     host.pre_iteration();
     s.event_served = false;
-    if reached(clock.now_us(), finish) {
+    let finish = s.effective_finish(finish);
+    // An expired T_terminate falls through to `expiration` for its 0x22.
+    if reached(clock.now_us(), finish)
+        && !(s.finish_is_budget && s.control.termination_expired(clock.now_us()))
+    {
         return Control::Finish;
     }
     if let Some(request) = host.take_radio_request() {
@@ -2371,7 +2552,7 @@ pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantU
             }
             RadioRequest::Disconnect { reason } => {
                 host.on_disconnect_request(reason);
-                s.request_terminate(host, reason, clock.now_us());
+                s.request_host_terminate(host, reason, clock.now_us());
             }
         }
     }

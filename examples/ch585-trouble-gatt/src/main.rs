@@ -2912,8 +2912,9 @@ fn main() -> ! {
     let mut ext_round: u32 = 0;
     #[cfg(feature = "x2-ext-adv")]
     let mut ext_seen_enabled = false;
+    // A live link outlasts the cap: `step_budget` ends it after any T_terminate.
     #[cfg(not(any(feature = "pp", feature = "cp")))]
-    while !reached(clock.now_us(), finish) {
+    while session.is_some() || !reached(clock.now_us(), finish) {
         if let Some(s) = session.as_mut() {
             let mut host = wchble::hci::link::RunnerHost::new(
                 &mut soft,
@@ -2929,7 +2930,7 @@ fn main() -> ! {
             );
             // SAFETY: rx/data are static cells; StopTimeout parks without reuse.
             match unsafe {
-                wchble::ll::link::step(s, &mut host, &mut radio, &clock, rx, data, finish)
+                wchble::ll::link::step_budget(s, &mut host, &mut radio, &clock, rx, data, finish)
             } {
                 wchble::ll::link::Control::Continue => continue,
                 wchble::ll::link::Control::Closed(_) => {

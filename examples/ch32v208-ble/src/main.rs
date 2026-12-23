@@ -829,14 +829,14 @@ async fn controller_task(
                 // Budget: let the engine send LL_TERMINATE_IND so the peer sees
                 // the link end instead of waiting for its supervision timeout.
                 let mut host = RunnerHost::new(soft, Extras);
-                s.request_terminate(&mut host, 0x16, now);
+                s.request_owner_terminate(&mut host, now);
                 terminating = true;
                 stat(64, 1);
             }
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
                 // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
-                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
+                unsafe { link::step_budget(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -1102,12 +1102,13 @@ async fn controller_task(
                 cp_start = Some(clock.now_us());
                 cp_sent = false;
             }
-            finish = clock.now_us().wrapping_add(BUDGET_US);
-            // Start the terminate handshake one termination window plus a few
-            // intervals early so it completes before the hard cap.
-            let term_us =
-                u32::from(params.timeout) * 10_000 + 4 * u32::from(params.interval) * 1_250;
-            terminate_at = finish.wrapping_sub(term_us);
+            // The terminate starts a full T_terminate before the hard cap.
+            (terminate_at, finish) = link::budget_schedule(
+                clock.now_us(),
+                BUDGET_US,
+                params.timeout,
+                params.interval,
+            );
             terminating = false;
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));

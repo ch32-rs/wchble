@@ -1071,7 +1071,7 @@ fn run_connection(
     put(STAGE, STAGE_CONNECTED);
     loop {
         // SAFETY: rx/tx are static cells; StopTimeout parks without reuse.
-        match unsafe { link::step(&mut session, &mut host, radio, clock, rx, tx, finish) } {
+        match unsafe { link::step_budget(&mut session, &mut host, radio, clock, rx, tx, finish) } {
             Control::Continue => {}
             Control::Closed(reason) => {
                 put(RECONNECTS, u32::from(reason));

@@ -6,6 +6,8 @@
 #[path = "../../../examples/ch585-trouble-gatt/src/beacon.rs"]
 mod beacon;
 #[cfg(test)]
+mod disconnect;
+#[cfg(test)]
 mod dual;
 #[cfg(test)]
 #[path = "../../../examples/ch585-trouble-gatt/src/host.rs"]

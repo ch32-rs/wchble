@@ -28,6 +28,13 @@ use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::{LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
 
+/// Disconnect reason reported when the radio did not confirm idle.
+const UNCONFIRMED_STOP_REASON: u8 = 0x1f;
+/// HCI status for a Reset the RF owner could not carry out.
+const HCI_HARDWARE_FAILURE: u8 = 0x03;
+/// 5 ms ticks (about 2 s) before a stalled Host queue is flagged.
+const FLUSH_TICKS: u16 = 400;
+
 const ADV_AA: u32 = 0x8e89_bed6;
 const ADV_CRC_INIT: u32 = 0x55_5555;
 
@@ -110,6 +117,7 @@ static GAP_APPEARANCE: [u8; 2] = [0, 0];
 // 62 executor wake lateness (us, signed), 63 miss time offset from anchor.
 // 64..66 host control/rx/tx spawn failures, 67..69 host task state
 // (1=entered, 2=run returned), 70 SCAN_REQ validate fail, 71 SCAN_RSP build miss.
+// 38 unconfirmed-stop Host notice flushed (1) or still queued (0).
 // CONNECT_IND_POLL_LAG is a separate symbol (µs subtracted from poll end).
 #[no_mangle]
 #[used]
@@ -314,12 +322,34 @@ async fn controller_task(
     let mut was_enabled = false;
     let mut adv_len = 0usize;
     let mut session: Option<Session<Aes128>> = None;
-    // The single-link milestone runs for at most 30 minutes per connection.
+    // Per-connection budget; `P5_BUDGET_SECS` shortens it for deadline runs.
     let mut finish = 0u32;
+    // Terminate starts one supervision window before `finish`, so the peer
+    // sees LL_TERMINATE_IND instead of waiting out its own timeout.
+    let mut terminate_at = 0u32;
+    let mut terminating = false;
+    // Some while an unconfirmed stop is being flushed to the Host: ticks left
+    // before the diagnostic flags a stalled Host queue.
+    let mut flush: Option<u16> = None;
 
     loop {
         stat_add(1);
         let _ = soft.pump_once();
+        if let Some(ticks) = flush {
+            // Park only once the Host has the events; a full queue keeps pumping.
+            if !soft.host_event_pending() {
+                stat(38, 1);
+                loop {
+                    core::future::pending::<()>().await;
+                }
+            }
+            if ticks == 0 {
+                stat(38, 2);
+            }
+            flush = Some(ticks.saturating_sub(1));
+            Timer::after(Duration::from_millis(5)).await;
+            continue;
+        }
         stat(7, soft.last_command_failure().unwrap_or(0));
         for (i, cmd) in soft.command_log().iter().enumerate() {
             stat(8 + i, *cmd);
@@ -329,10 +359,18 @@ async fn controller_task(
             stat(30, 1);
             stat_add(46);
             STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
+            let now = clock.now_us();
+            if !terminating && now.wrapping_sub(terminate_at) as i32 >= 0 {
+                let mut host = RunnerHost::new(soft, Extras);
+                // 0x13 on air; the local Host sees 0x16. A Host disconnect that
+                // was accepted first keeps its own reason.
+                s.request_owner_terminate(&mut host, now);
+                terminating = true;
+            }
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
                 // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
-                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
+                unsafe { link::step_budget(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -347,9 +385,8 @@ async fn controller_task(
                     adv_len = 0;
                 }
                 Control::Finish => {
-                    // The per-connection budget expired: run the shared close so
-                    // the Host publishes Disconnection Complete (local host,
-                    // 0x16) and can advertise again.
+                    // Cap reached before any terminate PDU was queued: close
+                    // locally (0x16). A running T_terminate ends via Closed.
                     let closed = {
                         let mut host = RunnerHost::new(soft, Extras);
                         link::close_session(&mut host, radio, clock, s, 0x16)
@@ -359,12 +396,17 @@ async fn controller_task(
                         session = None;
                         was_enabled = false;
                         adv_len = 0;
+                    } else {
+                        stat(31, 0xfffc);
+                        flush = Some(queue_unconfirmed_stop(soft));
                     }
                 }
                 Control::StopTimeout => {
-                    // Unconfirmed stop: park with the radio and buffers untouched.
+                    // Unconfirmed stop: the shared close did not run. Fail a
+                    // pending HCI Reset, tell the Host the link ended, then park
+                    // with the radio and buffers untouched.
                     stat(31, 0xfffc);
-                    core::future::pending::<()>().await
+                    flush = Some(queue_unconfirmed_stop(soft));
                 }
                 other => {
                     let code = match other {
@@ -570,7 +612,15 @@ async fn controller_task(
             // `end` is already poll_stamp − CONNECT_IND_POLL_LAG_US.
             // Budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
-            finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
+            // A budget shorter than one T_terminate is stretched so the
+            // handshake is never cut off by the hard cap.
+            (terminate_at, finish) = link::budget_schedule(
+                clock.now_us(),
+                CONNECTION_BUDGET_US,
+                params.timeout,
+                params.interval,
+            );
+            terminating = false;
             stat(50, link_done_lag_ticks());
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));
@@ -749,6 +799,35 @@ async fn advertise_task(
         }
         Timer::after(Duration::from_millis(100)).await;
     }
+}
+
+/// Per-connection budget in µs; readable from a halted dump.
+#[no_mangle]
+#[used]
+pub static CONNECTION_BUDGET_US: u32 = parse_budget_secs(option_env!("P5_BUDGET_SECS")) * 1_000_000;
+
+/// `P5_BUDGET_SECS` at build time, else the 30-minute milestone budget.
+const fn parse_budget_secs(value: Option<&str>) -> u32 {
+    let Some(text) = value else {
+        return 30 * 60;
+    };
+    let bytes = text.as_bytes();
+    let mut secs = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i] >= b'0' && bytes[i] <= b'9', "P5_BUDGET_SECS");
+        secs = secs * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+    }
+    assert!(secs > 0 && secs <= 30 * 60, "P5_BUDGET_SECS range");
+    secs
+}
+
+/// Queues Disconnection Complete. The controller loop pumps it out, then parks.
+fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u16 {
+    // A pending or later HCI_Reset fails while the radio may still run.
+    soft.unconfirmed_stop(UNCONFIRMED_STOP_REASON, HCI_HARDWARE_FAILURE);
+    FLUSH_TICKS
 }
 
 /// Built out of line: constructing `SoftRunner` on the poll frame costs more

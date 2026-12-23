@@ -251,6 +251,27 @@ bounded and does not include security or multi-role work.
     `local-docs/results/ch573-p5-android-gatt-20261218/` (local).
 - [ ] Investigate intermittent connection failures and disconnect panics;
   their causes are unknown. Reconnection and deadline expiry remain unverified.
+  - 2026-12-22 (branch `ch573-p5-next`): on Trouble `3aa6fd2`,
+    `Connection::next()` and `GattConnection::next()` take the connection
+    table borrow only inside one `poll_fn` call and drop it before
+    returning `Pending`, so neither holds a `RefCell` borrow across the
+    disconnect. Host tests in `tests/trouble-host` (`disconnect.rs`) keep
+    each `next()` pending, alone and beside another future, across a
+    controller disconnect with reason `0x08`; both deliver `Disconnected`
+    and reconnect without a panic. This does not reproduce the 2026-12-05
+    panics, which ran an older Trouble revision and example; their cause
+    stays unconfirmed.
+  - 2026-12-22 14:12 evidence and what closing needs. Disconnect panics:
+    the 2026-12-05 runs predate the current Trouble pin and example, and no
+    2026-12-22 board run panicked after a disconnect (Android and macOS, local
+    `0x13`, budget `0x16`). Closing needs either a board reproduction with the
+    panic address and the older source, or a statement that the old
+    combination is no longer supported. Intermittent connection failures:
+    every 2026-12-22 Android and macOS pass connected on the first try, so the
+    failure rate is unmeasured. One repeat (`budget20-repeat1`) closed with
+    `0x08` about 1.2 s later than the other budget runs, after a slow GATT
+    pass; its capture lost the link early, so the cause is unknown. Closing
+    needs a counted series of connect attempts with captures of any failure.
   - 2026-12-17 (branch `ch573-p5-rebase`): Host HCI-init panic on current
     `main` was a CH573 stack overflow inside `trouble` `Runner::run`
     (`select3` of rx/control/tx). LTO mis-attributed it to
@@ -264,8 +285,223 @@ bounded and does not include security or multi-role work.
     30 and 0 both held ~8 s — lag defaults to 0. Evidence:
     `local-docs/results/ch573-p5-clue1-20261217/` (local). Reconnection and
     deadline expiry remain open.
-- [ ] Handle `StopTimeout` in the CH573 example: it currently drops the
-  session without reporting a disconnect to the Host.
+- [ ] Handle `StopTimeout` in the CH573 example. This item's earlier wording
+  was stale: since `91387c3` (2026-12-06) the example parks on an unconfirmed
+  stop (`[31]=0xfffc`, radio and DMA buffers untouched) instead of dropping
+  the session, which is the shared stop-confirm rule for `unsafe` link
+  callers. The remaining gap is that the parked controller no longer pumps
+  the soft controller, so a Host that is connected (or connects later) is
+  never told the link ended. This path has not been observed on hardware.
+  - 2026-12-22 (branch `ch573-p5-next`, not yet run on the board): on an
+    unconfirmed stop, including a failed deadline close, the example now
+    retires the link toward the Host with Disconnection Complete `0x1f`
+    (`SoftRunner::connection_closed`) and then parks as before; the radio
+    and DMA buffers stay untouched and the shared close rule is unchanged.
+    The controller loop stays the only `pump_once` caller and pumps the
+    notice out; `P5STATS[38]` is set after those pumps. Host test
+    `an_unconfirmed_stop_keeps_the_shared_rule_and_the_owner_can_still_notify`
+    covers the engine rule and the notice. `P5_BUDGET_SECS` builds a
+    short-budget diagnostic image for the deadline run; the default 30-minute
+    budget cannot trigger with a 5 s peer supervision timeout.
+  - 2026-12-22 board re-run of the default image `883e0dfb…` (`c74c3a1`):
+    one Android GATT pass and two Android passes in one boot each closed
+    with `0x13` from the phone, `P5STATS[31]=0x13`, no panic. The `0x1f`
+    notice path did not trigger and is still unobserved on hardware.
+  - 2026-12-22 14:12: not board-testable with the current code. `StopTimeout`
+    is returned only when the CH573 `stop()` does not see the LLE go idle
+    within 100 µs. Neither the example nor `SoftRunner` has a hook to make
+    that stop fail, so the host tests `a_queued_unconfirmed_stop_notice_reaches_the_host_once_the_loop_pumps`
+    and `an_unconfirmed_stop_keeps_the_shared_rule_and_the_owner_can_still_notify`
+    stay the evidence.
+  - 2026-12-22 (independent review of PR #64, fixes host-tested only, not
+    re-run on the board): (1) the park path pumped a fixed 20 times and then
+    set `P5STATS[38]=1` even if the Host queue never took the event; it now
+    waits for `SoftRunner::host_event_pending()` to clear and sets `[38]=2`
+    after about 2 s while it keeps pumping (`notify_host_link_lost` follows
+    the same rule). (2) A `StopTimeout` during HCI_Reset left the Host with
+    neither a Command Complete nor a Disconnection Complete; the park path now
+    calls `SoftRunner::reset_failed(0x03)` first (Core Vol 4 Part E §7.3.2) and
+    the link end is reported afterwards. (3) The budget terminate sent `0x16`
+    on air; `Session::request_owner_terminate` sends `0x13` and reports `0x16`
+    to the Host, and an accepted Host disconnect keeps its own reason (§7.1.6).
+    The earlier `0x16` captures above predate this. `ch32v208-ble` uses the
+    same call; its build passes, its board behaviour is unchecked. (4)
+    T_terminate (peripheral and central) starts when `LL_TERMINATE_IND` is
+    queued, not when it is requested (Core Vol 6 Part B §5.1.6). The
+    `terminate_after_control` closes (`0x06` after a key failure) queue an
+    `LL_REJECT_IND`, not a terminate PDU, and are unchanged. Tests:
+    `failed_reset_answers_the_host_and_keeps_the_link_reportable`,
+    `a_full_host_queue_keeps_the_link_lost_event_pending_until_it_drains`,
+    `an_owner_terminate_sends_0x13_and_reports_0x16_to_the_host`,
+    `a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued`,
+    `t_terminate_starts_when_the_pdu_is_queued_not_when_it_is_requested`.
+  - 2026-12-22 18:09–18:25 board run of the review fixes (`e329d19`, CH573
+    probe `5CED8F06E1D2`, ChipID `0x73000000`): default image `319a310d…`, one
+    CPH2411 GATT pass connected in 635 ms and read/wrote/notified correctly,
+    `GATTSTATS` 1/1/1, no panic. 20 s image `7c0259e7…`: same GATT steps, then
+    the phone reported status 19 (`0x13`, peer terminated) where the `0c5e8e90…`
+    runs gave 22; board `[31]=0x16`, `[16]=2`, `[38]=0`. The capture followed
+    the link to event 340 but has no `LL_TERMINATE_IND`, so `0x13` on air is
+    inferred from the phone status, not seen in a frame. Open: one capture
+    showing the PDU with error code `0x13`.
+  - 2026-12-22 (second independent review of `e329d19`, host-tested only):
+    (1) a Reset arriving while a Disconnection Complete sat in a full Host
+    queue took the idle path, dropped the event and answered success; after an
+    unconfirmed stop `SoftRunner::unconfirmed_stop` now makes every Reset fail
+    with `0x03` until `radio_stop_confirmed`, and `notify_host_link_lost`
+    uses it (`a_reset_after_an_unconfirmed_stop_fails_and_keeps_the_disconnect_event`).
+    (2) HCI_Disconnect now goes through `request_host_terminate` (peripheral
+    and central): the Host reason is on air, the local Host sees `0x16` (Vol 4
+    Part E §7.1.6), a protocol failure still reports its own reason, an
+    owner request yields to either until the PDU is queued, and the encrypted
+    path freezes the reason when the ciphertext is built. A Disconnect accepted
+    after the owner PDU is out cannot change that PDU; the link ends with
+    `0x16`. Tests: `a_host_disconnect_outranks_an_owner_terminate_until_the_pdu_is_queued`,
+    `an_accepted_host_disconnect_after_the_owner_pdu_still_ends_the_link`,
+    `a_protocol_failure_reports_its_own_reason_to_the_host`,
+    `an_encrypted_owner_terminate_freezes_its_reason_when_the_pdu_is_built`,
+    and the central ACK test. (3) `link::budget_schedule` stretches a budget
+    shorter than one T_terminate (timeout plus four intervals) so the hard
+    cap cannot cut the handshake off; `ch573-trouble-adv` and `ch32v208-ble`
+    use it (`a_short_budget_is_stretched_to_one_full_t_terminate`). Not run on
+    a board.
+  - 2026-12-22 (third independent review of `d19bd97`, host-tested only):
+    (1) a Reset accepted as the budget cap closed the link was cleared with
+    the link and never answered; `ConnectionBridge::disconnected` now treats a
+    pending Reset as satisfied by the close (Command Complete `0x00`;
+    `a_reset_accepted_as_the_link_closes_is_still_answered`). (2) The bridge
+    could still accept an HCI_Disconnect after the LL fixed its PDU and lose
+    the reason. The LL now collects an accepted, uncollected Disconnect
+    (`LinkHost::take_disconnect_request`) and ranks it Host > protocol > owner
+    just before the PDU is fixed, and calls `LinkHost::terminate_committed`
+    when it is fixed; from then on the bridge refuses HCI_Disconnect with
+    `0x0c` (Core Vol 4 Part E §7.1.6). Tests:
+    `an_accepted_host_disconnect_is_ranked_before_the_pdu_is_fixed`,
+    `a_host_disconnect_is_refused_once_the_terminate_reason_is_fixed`.
+    (3) `link::step` (peripheral and central) holds the hard cap off a
+    T_terminate that is already running, so it ends on the ACK or its own
+    expiry and no longer depends on the reservation in `budget_schedule`
+    (`a_running_t_terminate_outlasts_the_budget_cap`,
+    `the_budget_cap_closes_once_the_t_terminate_has_run_out`,
+    `a_cap_that_is_reached_before_the_terminate_is_queued_still_closes`).
+    (4) Central encrypted: a protocol-failure PDU built early and a later Host
+    Disconnect left air `0x1e` but report `0x16`. This was introduced by the
+    earlier `request_host_terminate` in this PR, so it is fixed: the central
+    now has the same freeze and ranking
+    (`central_host_disconnect_outranks_a_protocol_failure_until_the_pdu_is_built`,
+    `central_encrypted_protocol_failure_keeps_its_own_report_once_built`).
+    Not run on a board.
+    Open: no board run has seen `0x13` from the budget terminate yet.
+  - 2026-12-22 (fourth review of `e741a23`, host-tested only): (1) a PDU
+    fixed in the first event predates the bridge handle, so `terminate_committed`
+    was ignored; `report_connection` now repeats it once the link is published
+    (`a_terminate_fixed_in_the_first_event_is_committed_after_the_connection_is_published`,
+    `central_terminate_fixed_in_the_first_event_is_committed_after_publish`).
+    A third path, the `terminate_after_control` PDUs, now commits too.
+    (2) T_terminate expiry without an ACK closes with `0x22`, not `0x08`/`0x16`
+    (Core Vol 4 Part E §7.1.6), also for the scheduler's `Termination` cause
+    (`an_unacknowledged_terminate_closes_with_0x22_not_the_budget_finish`,
+    `central_unacknowledged_terminate_closes_with_0x22_after_the_budget`).
+    (3) The session budget and the RF slot boundary are separate again:
+    `link::step` treats `finish` as a hard slot end, and only the new
+    `link::step_budget` (peripheral and central) holds it off a running
+    T_terminate. Budget examples use `step_budget`; schedulers such as
+    `ch32v208-cp-gatt` and the `ch585-trouble-gatt` table keep `step` with
+    `ticket.hard_end_us()`
+    (`an_rf_slot_boundary_is_not_stretched_by_a_running_t_terminate`,
+    `central_slot_boundary_is_not_stretched_by_a_running_t_terminate`).
+    Cross-built: `ch32v208-cp-gatt` (default, secure, privacy, acceptance,
+    hogp, multi-link) and the other `step` users. Not run on a board.
+    Open: a budget cap reached while an accepted Host Disconnect has not been
+    queued yet still closes with `0x16` through `Finish`, so that reason is
+    unconfirmed too.
+  - 2026-12-22 (fifth review of `db7e1fb`, host-tested only): (1) the
+    table's `event_deadline()` (peripheral and central) now returns the earlier
+    of T_terminate and supervision while an LL_TERMINATE_IND is unacknowledged,
+    with cause `Termination`, so a tie or a valid packet that refreshes
+    supervision cannot turn the close into `0x08` or push it later
+    (`equal_supervision_and_terminate_deadlines_report_the_terminate`,
+    `the_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet`,
+    `central_table_deadline_stays_on_an_unacknowledged_terminate_after_a_valid_packet`).
+    (2) The outer `while` of `ch32v208-hid-keyboard`, `ch32v208-trouble-gatt`,
+    `ch585-hid-keyboard` and `ch585-trouble-gatt` (non-table path) stopped at the
+    raw `finish`, so `step_budget` never ran during a T_terminate; the loops now
+    continue while a session is live and leave through its `Control` result.
+    Cross-built: those four plus `ch573-trouble-adv` (default and
+    `P5_BUDGET_SECS=1`), `ch573-peripheral`, `ch585-peripheral`, `ch32v208-ble`
+    and `ch32v208-cp-gatt` in six feature combinations. Not run on a board.
+    Item (1) over-reached and is refined in the next entry: it reported
+    termination even when supervision ran out first.
+  - 2026-12-22 (sixth review of `427bf38`, host-tested only): the close is
+    named by the timer that runs out first, and a tie goes to T_terminate
+    (Core Vol 1 Part F §2.8). `ControlState::terminate_first_deadline_us`
+    returns T_terminate only when it is not later than supervision, in
+    `event_deadline()` and `expiration()` of both roles, so a Central that
+    queued the terminate after its last valid packet and then lost the peer
+    keeps `0x08` (`a_supervision_timeout_that_runs_out_first_keeps_0x08`,
+    `central_supervision_timeout_that_runs_out_first_keeps_0x08`; both fail
+    with the previous selection). Cross-built `ch573-trouble-adv`,
+    `ch585-trouble-gatt`, `ch32v208-ble` and `ch32v208-cp-gatt` in six feature
+    combinations. Not run on a board.
+- [ ] Re-run the PR #62 review-fix image on the board. **2026-12-22 (branch
+  `ch573-p5-next`, base `23fd1c5`):** image
+  `06eb5a5bfeec551b514d68eca3ce63a9bbe0d350ac01efc4589b298dd3002db9` passed
+  one macOS CoreBluetooth and one Android CPH2411 `0xFFF0`/`0xFFF1`
+  discover/read/write/notify pass, each with an nRF capture; board
+  `GATTSTATS` 2/2/2 (macOS) and 1/1/1 (Android), close `0x13`, no panic,
+  re-advertising afterwards. Evidence:
+  `local-docs/results/ch573-p5-next-20261222/` (local).
+  **2026-12-22, default image `883e0dfbd68b…` of `c74c3a1`:** one Android
+  pass (`GATTSTATS` 1/1/1) and two Android passes in one boot (`GATTSTATS`
+  2/2/2, two CONNECT_IND to the board in one capture, pass 2 read back the
+  value written in pass 1) completed discover/read/write/notify; close
+  `0x13`, no panic, `[16]=2` afterwards. Same evidence directory.
+  Deadline runs used `P5_BUDGET_SECS=20` images. A local close alone
+  (`f3230e17…`) ended the link with `0x16` on the board, but the phone saw
+  status 8 (supervision timeout): the engine does not transmit a queued
+  `LL_TERMINATE_IND` before the forced close. Requesting the terminate one
+  supervision window before the budget ends (`6291eb90…`) gave one run where
+  the phone saw status 22 and the capture shows `LL_TERMINATE_IND` `0x16`.
+  **2026-12-22 13:47–13:54, committed 20 s image `0c5e8e90…` (`b47f6a6`,
+  read back with only padding bytes differing):** three boots, one Android
+  pass each. Every pass completed read/write/notify (`GATTSTATS` 1/1/1), the
+  phone reported status 22 about 15.2 s after connecting, the board closed
+  with `P5STATS[31]=0x16`, `[16]=2`, no panic, and the board advertised again
+  about 5 s after the link ended. Run 1 (`budget20-commit-0c5e8e90`): the
+  capture shows CONNECT_IND at 13:49:58.640 (access address `0xd37c12d3`),
+  the ATT discovery/read/write, and the peripheral's `LL_TERMINATE_IND`
+  `0x16` at 13:50:13.585 (event 349, CRC ok). Runs 2 and 3 also ended with
+  phone status 22 and board close `0x16`, but their captures stop on central
+  empty PDUs without the terminate: run 2 followed the whole connection, run
+  3 stopped capturing when the runner was interrupted. One captured
+  terminate on the committed image. The default 30-minute budget is
+  unchanged; the terminate now starts one supervision window before it.
+  **2026-12-22 13:59–14:01, two repeats on `0c5e8e90…`:** repeat 2's capture
+  shows the peripheral `LL_TERMINATE_IND` `0x16` (event 348, CRC ok), with
+  phone status 22 and board close `0x16`; that run's GATT pass stopped after
+  the reads because the phone app logged duplicate callbacks, cause unknown.
+  Repeat 1 completed GATT but ended with phone status 22 and board close
+  `0x08`, and its capture lost the connection early; the phone's 16 s hold
+  ended near the disconnect, so that run does not show who ended the link.
+  **2026-12-22 14:09–14:11, two more runs with a 19 s hold:** both completed
+  GATT, phone status 22 about 14.6 s after connecting, board close `0x16`,
+  no panic; both captures followed the link to its last events but contain no
+  `LL_TERMINATE_IND`. Across all budget runs on `0c5e8e90…`, seven of eight
+  closed with `0x16` about 14.5–14.7 s after connecting; repeat 1 closed with
+  `0x08` at 15.8 s. Offline reading of repeat 2's phone log: the app logged one
+  start but two scan matches, two connect calls and duplicate callbacks, while
+  the capture has one CONNECT_IND and the board counted one connection. The
+  duplicate callbacks came from the phone app, not the board.
+  **2026-12-22 14:05, macOS on `883e0dfb…` (the image the user named; not the
+  `b47f6a6` head build):** one pass and two passes in one boot each completed
+  discover/read/write/notify on the Mac; board `GATTSTATS` 1/1/1 and 2/2/2,
+  CONNECT_IND count 1 and 2, close `0x13`, no panic; pass 2 read back the
+  value written in pass 1. Captures show each CONNECT_IND but not every ATT
+  packet. The first flash of this image read back wrong at the tail of each
+  4 KiB page; a reflash read back correctly before the runs. The head default
+  image `95b9649f…` has not been run with macOS.
+  The disconnect panic and intermittent connection failures remain
+  unverified.
 - [x] Resolve why the Android probe app does not receive the CH573
     advertisement although the ADV is on air (other scanners send SCAN_REQ).
     **2026-12-18 (branch `ch573-p5-rebase`):** root cause was firmware
