@@ -412,8 +412,125 @@ fn run_connection(
     }
 }
 
-#[entry]
+/// Advertising stays in RAM: a flash-resident loop missed the CONNECT_IND.
+#[inline(never)]
 #[link_section = ".highcode"]
+fn advertise(
+    radio: &mut Ch592Radio,
+    clock: &Clock,
+    adv: &AdvState,
+    adv_buf: &DmaBuf<64>,
+    adv_len: usize,
+    rsp_buf: &DmaBuf<64>,
+    rsp_len: usize,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    data_buf: &mut DmaBuf<MAX_PDU>,
+    finish: u32,
+) {
+    let mut rng = clock.now_us() | 1;
+    while !reached(clock.now_us(), finish) {
+        let event_start = clock.now_us();
+        radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+        for channel in [37u8, 38, 39] {
+            if reached(clock.now_us(), finish) {
+                break;
+            }
+            radio.set_channel(channel).unwrap();
+            inc(3);
+            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
+            // the engine on error; the frame only has to live for the call.
+            if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, None) }.is_err() {
+                inc(5);
+                stop(radio, clock);
+                continue;
+            }
+            inc(4);
+            // The LLE answers an RX here by itself at T_IFS from the TX DMA pointer.
+            // SAFETY: `rsp_buf` is static and not written after setup.
+            unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
+            let Some(packet) = receive_adv(
+                radio,
+                clock,
+                rx,
+                clock.now_us().wrapping_add(600),
+                finish,
+            ) else {
+                continue;
+            };
+            let pdu = &rx.0[..packet.len];
+            if adv.validate_scan_req(pdu, packet.crc_ok) {
+                inc(10);
+                // The LLE is already sending the primed SCAN_RSP; wait for it to
+                // finish before the stop.
+                // SAFETY: `rsp_buf` is static and unchanged.
+                match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], packet.end) } {
+                    Ok(()) => inc(11),
+                    Err(_) => inc(12),
+                }
+                stop(radio, clock);
+            } else if pdu[0] & 0x0f == 5 {
+                stop(radio, clock);
+                inc(13);
+                match ConnectParams::parse(pdu, packet.crc_ok, adv.own_addr, adv.random_addr) {
+                    Ok(params) => {
+                        inc(14);
+                        put(45, u32::from(params.interval));
+                        put(46, u32::from(params.hop));
+                        put(
+                            47,
+                            u32::from_le_bytes(params.channel_map[..4].try_into().unwrap()),
+                        );
+                        put(48, u32::from(params.channel_map[4]));
+                        let conn = PeripheralConnection::new(params, packet.end, false);
+                        put(49, conn.event_start_us());
+                        put(50, u32::from(params.win_size) * 1250);
+                        put(53, u32::from(conn.channel()));
+                        trace(
+                            clock,
+                            1,
+                            0,
+                            channel,
+                            pdu[0],
+                            pdu[1],
+                            params.access_addr,
+                            packet.end,
+                        );
+                        run_connection(radio, clock, rx, data_buf, params, packet.end, finish);
+                        stop(radio, clock);
+                        radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+                        break;
+                    }
+                    Err(error) => {
+                        inc(9);
+                        stop(radio, clock);
+                        trace(
+                            clock,
+                            2,
+                            0,
+                            channel,
+                            pdu[0],
+                            pdu[1],
+                            error as u32,
+                            packet.end,
+                        );
+                    }
+                }
+            } else {
+                inc(9);
+                stop(radio, clock);
+            }
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let next = event_start.wrapping_add(ADV_INTERVAL_US + rng % (ADV_DELAY_MAX_US + 1));
+        while !reached(clock.now_us(), next) && !reached(clock.now_us(), finish) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+#[entry]
 fn main() -> ! {
     let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
     // HSE/PLL nominal is more accurate than the RC-referenced delay estimate.
@@ -463,109 +580,9 @@ fn main() -> ! {
     put(2, 2);
     // advDelay (Core 5.4 Vol 6 Part B 4.4.2.2.1): 0-10 ms per event, from a
     // xorshift seeded by the clock; the interval counts from the event start.
-    let mut rng = clock.now_us() | 1;
-    while !reached(clock.now_us(), finish) {
-        let event_start = clock.now_us();
-        radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-        for channel in [37u8, 38, 39] {
-            if reached(clock.now_us(), finish) {
-                break;
-            }
-            radio.set_channel(channel).unwrap();
-            inc(3);
-            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
-            // the engine on error; the frame only has to live for the call.
-            if unsafe { radio.tx_basic(&clock, &adv_buf.0[..adv_len], 0, None) }.is_err() {
-                inc(5);
-                stop(&mut radio, &clock);
-                continue;
-            }
-            inc(4);
-            // The LLE answers an RX here by itself at T_IFS from the TX DMA pointer.
-            // SAFETY: `rsp_buf` is static and not written after setup.
-            unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
-            let Some(packet) = receive_adv(
-                &mut radio,
-                &clock,
-                rx,
-                clock.now_us().wrapping_add(600),
-                finish,
-            ) else {
-                continue;
-            };
-            let pdu = &rx.0[..packet.len];
-            if adv.validate_scan_req(pdu, packet.crc_ok) {
-                inc(10);
-                // The LLE is already sending the primed SCAN_RSP; wait for it to
-                // finish before the stop.
-                // SAFETY: `rsp_buf` is static and unchanged.
-                match unsafe { radio.respond(&clock, &rsp_buf.0[..rsp_len], packet.end) } {
-                    Ok(()) => inc(11),
-                    Err(_) => inc(12),
-                }
-                stop(&mut radio, &clock);
-            } else if pdu[0] & 0x0f == 5 {
-                stop(&mut radio, &clock);
-                inc(13);
-                match ConnectParams::parse(pdu, packet.crc_ok, adv.own_addr, adv.random_addr) {
-                    Ok(params) => {
-                        inc(14);
-                        put(45, u32::from(params.interval));
-                        put(46, u32::from(params.hop));
-                        put(
-                            47,
-                            u32::from_le_bytes(params.channel_map[..4].try_into().unwrap()),
-                        );
-                        put(48, u32::from(params.channel_map[4]));
-                        let conn = PeripheralConnection::new(params, packet.end, false);
-                        put(49, conn.event_start_us());
-                        put(50, u32::from(params.win_size) * 1250);
-                        put(53, u32::from(conn.channel()));
-                        trace(
-                            &clock,
-                            1,
-                            0,
-                            channel,
-                            pdu[0],
-                            pdu[1],
-                            params.access_addr,
-                            packet.end,
-                        );
-                        run_connection(
-                            &mut radio, &clock, rx, data_buf, params, packet.end, finish,
-                        );
-                        stop(&mut radio, &clock);
-                        radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-                        break;
-                    }
-                    Err(error) => {
-                        inc(9);
-                        stop(&mut radio, &clock);
-                        trace(
-                            &clock,
-                            2,
-                            0,
-                            channel,
-                            pdu[0],
-                            pdu[1],
-                            error as u32,
-                            packet.end,
-                        );
-                    }
-                }
-            } else {
-                inc(9);
-                stop(&mut radio, &clock);
-            }
-        }
-        rng ^= rng << 13;
-        rng ^= rng >> 17;
-        rng ^= rng << 5;
-        let next = event_start.wrapping_add(ADV_INTERVAL_US + rng % (ADV_DELAY_MAX_US + 1));
-        while !reached(clock.now_us(), next) && !reached(clock.now_us(), finish) {
-            core::hint::spin_loop();
-        }
-    }
+    advertise(
+        &mut radio, &clock, &adv, adv_buf, adv_len, rsp_buf, rsp_len, rx, data_buf, finish,
+    );
     stop(&mut radio, &clock);
     put(32, clock.now_us().wrapping_sub(started));
     put(33, reg(LLE_BASE, lle::CMD));

@@ -1127,7 +1127,7 @@ pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     // The command deadline is platform-specific and must be calibrated on air.
     // SAFETY: `tx_basic` completes the DMA or starts none on `Late`; on any
     // other error the caller keeps `frame` alive past `stop`, see above.
-    let result = unsafe { radio.tx_basic(clock, frame, 0, Some(end.wrapping_add(120))) };
+    let result = unsafe { radio.respond(clock, frame, end.wrapping_add(120)) };
     host.stat_put(STAT_TX_POST_LATENCY, clock.now_us().wrapping_sub(end));
     match result {
         Ok(()) => host.stat_inc(STAT_TX_OK),
@@ -1269,6 +1269,12 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             .unwrap_or_else(|| s.conn.rx_complete_allowance_us() + 64);
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_begin_snapshot(event == 0 && first_exchange);
+        // The CH592 LLE answers an RX by itself from TXBUFPTR; the real PDU
+        // replaces this placeholder before T_IFS.
+        tx.0[0] = 0x01;
+        tx.0[1] = 0;
+        // SAFETY: `tx` outlives the exchange, see the entry-point contract.
+        unsafe { radio.prime_response(&tx.0[..2]) };
         // SAFETY: forwarded from this unsafe entry point's caller.
         let rx_result = unsafe {
             receive(
@@ -1341,6 +1347,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // §4.5.6: a second consecutive CRC error closes the event without
             // another response.
             if consecutive_crc >= 2 {
+                radio.stop(clock);
                 break;
             }
             // §4.5.1: answer the first CRC-error packet with a retransmission
@@ -1390,6 +1397,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if payload.len() > host.rx_payload_limit().min(MAX_ENCRYPTED) {
             host.note_bad_pdu(header, payload.len());
             host.stat_inc(STAT_INVALID_PDU);
+            radio.stop(clock);
             break;
         }
         note_rx_pdu(s, payload.len());
@@ -1422,6 +1430,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if outcome.status == RxStatus::Invalid {
             host.note_bad_pdu(header, payload.len());
             host.stat_inc(STAT_INVALID_PDU);
+            radio.stop(clock);
             break;
         }
         let acknowledged_acl = if outcome.tx_acked {
