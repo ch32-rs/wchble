@@ -234,6 +234,7 @@ async fn main(_spawner: Spawner) -> ! {
             hspll: None,
         },
         dma_interrupt_priority: interrupt::Priority::P0,
+        release_swd_pins: false,
     });
     unsafe { hal::embassy::init() };
 
