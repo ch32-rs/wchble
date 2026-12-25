@@ -182,12 +182,13 @@ pub trait LinkRadio: Radio {
     /// `finish_rx` and `respond` default to `stop` and `tx_basic`.
     unsafe fn prime_response(&mut self, _frame: &[u8]) {}
 
-    /// Write an Empty PDU placeholder and arm it for a connection RX.
+    /// Prime an automatic connection response before the RX window.
     /// Default leaves `tx` alone.
     ///
     /// # Safety
-    /// `tx` must be a DMA buffer that stays valid, at the same address, until
-    /// `respond` or `stop` returns. The LLE may read it after this call.
+    /// `tx` must be a DMA buffer. The radio and `tx` must stay at the same
+    /// addresses until the exchange stops or the device resets. The LLE may
+    /// read either the caller's TX buffer or a radio-owned fallback.
     unsafe fn prime_link_response(&mut self, _tx: &mut [u8]) {}
 
     /// Microseconds added to the RX end before a software response start.
@@ -214,11 +215,9 @@ pub trait LinkRadio: Radio {
 
     /// Send the response to the RX that just finished, starting at `start`.
     ///
-    /// A primed backend only waits for its own TX; the frame must live at
-    /// the primed address, patched in place before the LLE reads it. `Ok`
-    /// from that wait is not proof the patched frame went on air: a late
-    /// patch can leave the placeholder Empty PDU on air. See
-    /// [`Self::response_unconfirmed`].
+    /// A primed backend can use the preloaded PDU or repoint the DMA during
+    /// the hardware turnaround. See [`Self::response_unconfirmed`] for the
+    /// backend's completion status.
     ///
     /// # Safety
     /// Same contract as [`Radio::tx_basic`].
