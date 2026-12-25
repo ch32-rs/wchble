@@ -14,6 +14,7 @@ use portable_atomic::{AtomicU32, Ordering};
 use ch5xx_hal as hal;
 use ch5xx_hal::rcc;
 use embassy_executor::Spawner;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Instant, Timer};
 use portable_atomic as _;
 use qingke_rt as _;
@@ -48,6 +49,32 @@ static RADIO: StaticCell<Backend> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 static STACK: StaticCell<BleStack> = StaticCell::new();
+/// Built from `main` into BSS. The CH585 client looks for this service.
+type GattServer = AttributeServer<'static, NoopRawMutex, DefaultPacketPool, 12, 1>;
+static GATT_STORAGE: StaticCell<[u8; 4]> = StaticCell::new();
+static GATT_SERVER: StaticCell<GattServer> = StaticCell::new();
+static GATT_VALUE: StaticCell<Characteristic<u32>> = StaticCell::new();
+static GAP_NAME: [u8; 10] = *b"ch592-host";
+static GAP_APPEARANCE: [u8; 2] = [0, 0];
+/// 128-bit service the local CH585 central discovers.
+const SERVICE_UUID: Uuid = Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+const VALUE_UUID: Uuid = Uuid::new_long(0x00001001_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+/// GATT counters: 0 reads, 1 writes, 2 notifies, 3 other ATT, 4 last write.
+#[no_mangle]
+#[used]
+pub static GATTSTATS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+fn gatt_add(slot: usize) {
+    if let Some(s) = GATTSTATS.get(slot) {
+        s.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn gatt_stat(slot: usize, value: u32) {
+    if let Some(s) = GATTSTATS.get(slot) {
+        s.store(value, Ordering::Relaxed);
+    }
+}
 
 // RAM-readable diagnostics: probe-rs read the symbol after halting.
 // 0 stage, 1 poll iters, 2 adv_enabled, 3 pdu len, 4 tx ok, 5 tx err,
@@ -56,9 +83,11 @@ static STACK: StaticCell<BleStack> = StaticCell::new();
 // 37..39 task spawn failures, 50..58 CONNECT_IND facts, 59 map[4],
 // 60/61 event-0 arm and post-arm offset from the anchor (us, signed),
 // 62 executor wake lateness (us, signed), 63 miss time offset from anchor.
+// Slot 16 is rewritten when advertising restarts. Slot 22 is the panic _ebss.
+// Slot 64 counts Host accepts and survives a later return to advertising.
 #[no_mangle]
 #[used]
-pub static P5STATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+pub static P5STATS: [AtomicU32; 65] = [const { AtomicU32::new(0) }; 65];
 
 /// Anchor of the event the engine is about to serve, for trace offsets.
 static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
@@ -86,7 +115,7 @@ fn stat_add(slot: usize) {
 /// Shared-link engine counters, separate from the example's own stage slots.
 /// Slots above the array are dropped by `Extras`; no engine logic depends on
 /// a high slot, only diagnostics.
-static LINKSTATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+static LINKSTATS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
 /// Example-side extras for the shared Peripheral engine. No security, no
 /// persistence, no app future: the Host runs as a separate embassy task.
@@ -188,8 +217,8 @@ struct ClockState {
 unsafe impl Sync for EmbassyClock {}
 
 fn raw_ticks() -> u32 {
-    // SysTick counts down; flip it so differences stay positive.
-    u32::MAX - hal::pac::SYSTICK.cntl().read().cntl()
+    // CH592 SysTick counts up. The CH573 clock this was copied from counts down.
+    hal::pac::SYSTICK.cntl().read().cntl()
 }
 
 impl EmbassyClock {
@@ -387,6 +416,9 @@ async fn controller_task(
             radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
             stat(40, 3);
             stat(41, clock.now_us());
+            // Build before TX so the window can open within T_IFS. Prime after
+            // TX, because TX points the DMA at the advertisement.
+            let rsp_len = soft.ll.adv.build_scan_rsp(&mut rsp_buf.0).unwrap_or(0);
             // CH592 has no chained TX-then-listen helper. Send the
             // advertisement, prime the scan response, then open the RX window.
             // SAFETY: `adv_buf` stays alive for the call.
@@ -401,7 +433,6 @@ async fn controller_task(
                 continue;
             }
             stat_add(4);
-            let rsp_len = soft.ll.adv.build_scan_rsp(&mut rsp_buf.0).unwrap_or(0);
             if rsp_len >= 2 {
                 // SAFETY: `rsp_buf` stays the DMA source until `respond` or `stop`.
                 unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
@@ -411,19 +442,31 @@ async fn controller_task(
 
             let mut hit = None;
             let mut timed_out = false;
+            let mut capture_at = None;
             radio.clear_rx_status();
             let window_half_us = 600 * 2;
             // SAFETY: `rx` stays the DMA target until `stop`.
             if unsafe { radio.rx_basic(clock, &mut rx.0, window_half_us) }.is_ok() {
+                // Keep the no-capture window at the length that previously saw CONNECT_IND.
                 let deadline = clock.now_us().wrapping_add(700);
                 loop {
                     let state = radio.rx_state();
+                    let now = clock.now_us();
                     if state.done {
                         let len = (usize::from(rx.0[1]) + 2).min(rx.0.len());
-                        hit = Some((len, state.crc_ok, clock.now_us()));
+                        hit = Some((len, state.crc_ok, now));
                         break;
                     }
-                    if (clock.now_us().wrapping_sub(deadline) as i32) >= 0 {
+                    // Reload the window on address capture, same as link::receive.
+                    if capture_at.is_none() && state.captured {
+                        radio.note_capture(now);
+                        capture_at = Some(now);
+                    }
+                    let expired = match capture_at {
+                        Some(at) => now.wrapping_sub(at) >= 700,
+                        None => (now.wrapping_sub(deadline) as i32) >= 0,
+                    };
+                    if expired {
                         timed_out = true;
                         break;
                     }
@@ -545,7 +588,11 @@ async fn host_task(stack: &'static BleStack) -> ! {
 }
 
 #[embassy_executor::task]
-async fn advertise_task(stack: &'static BleStack) -> ! {
+async fn advertise_task(
+    stack: &'static BleStack,
+    server: &'static GattServer,
+    value: &'static Characteristic<u32>,
+) -> ! {
     let mut peripheral = stack.peripheral();
     let adv_data = [
         0x02, 0x01, 0x06, // Flags: LE General Discoverable + BR/EDR Not Supported
@@ -572,13 +619,59 @@ async fn advertise_task(stack: &'static BleStack) -> ! {
                 stat(16, 2);
                 match advertiser.accept().await {
                     Ok(connection) => {
+                        P5STATS[64].fetch_add(1, Ordering::Relaxed);
                         stat(16, 3);
-                        // Keep the Host's client state alive until the link
-                        // ends, then release the slot and advertise again.
-                        while connection.is_connected() {
-                            Timer::after(Duration::from_millis(200)).await;
+                        let Ok(gatt) = connection.with_attribute_server(server) else {
+                            stat(16, 5);
+                            Timer::after(Duration::from_millis(100)).await;
+                            continue;
+                        };
+                        loop {
+                            match gatt.next().await {
+                                GattConnectionEvent::Disconnected { .. } => {
+                                    gatt_add(5);
+                                    break;
+                                }
+                                GattConnectionEvent::Gatt { event } => {
+                                    let mut pending_read = false;
+                                    let mut pending_write = None;
+                                    match &event {
+                                        GattEvent::Read(read) if read.handle() == value.handle => {
+                                            pending_read = true;
+                                        }
+                                        GattEvent::Write(write) if write.handle() == value.handle => {
+                                            pending_write = Some((
+                                                write.validate(0, 4).is_ok(),
+                                                write.value(value).ok(),
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                    match event.accept() {
+                                        Ok(reply) => {
+                                            let _ = reply.send().await;
+                                            if pending_read {
+                                                gatt_add(0);
+                                            } else if let Some((true, Some(v))) = pending_write {
+                                                gatt_add(1);
+                                                gatt_stat(4, v);
+                                            } else {
+                                                gatt_add(3);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            gatt_add(3);
+                                            gatt_add(5);
+                                            break;
+                                        }
+                                    }
+                                }
+                                GattConnectionEvent::RequestConnectionParams(request) => {
+                                    let _ = request.reject(&stack).await;
+                                }
+                                _ => {}
+                            }
                         }
-                        drop(connection);
                     }
                     Err(_) => stat(16, 4),
                 }
@@ -610,9 +703,44 @@ fn init_resources() -> &'static mut HostResources<DefaultPacketPool, 1, 1> {
     RESOURCES.init_with(HostResources::new)
 }
 
+#[inline(never)]
+fn init_gatt() -> (&'static GattServer, &'static Characteristic<u32>) {
+    // The CH585 client reads 0x2a before it writes 0x2b.
+    let storage = GATT_STORAGE.init(0x2au32.to_le_bytes());
+    let mut table: AttributeTable<'static, NoopRawMutex, 12> = AttributeTable::new();
+    let mut gap = table.add_service(Service::new(0x1800u16));
+    let _ = gap.add_characteristic_ro(0x2a00u16, &GAP_NAME);
+    let _ = gap.add_characteristic_ro(0x2a01u16, &GAP_APPEARANCE);
+    gap.build();
+    table.add_service(Service::new(0x1801u16)).build();
+    let mut vendor = table.add_service(Service::new(SERVICE_UUID));
+    let value = vendor
+        .add_characteristic(
+            VALUE_UUID,
+            &[
+                CharacteristicProp::Read,
+                CharacteristicProp::Write,
+                CharacteristicProp::Notify,
+            ],
+            0x2au32,
+            storage,
+        )
+        .build();
+    vendor.build();
+    let server = GATT_SERVER.init(AttributeServer::new(table));
+    let value = GATT_VALUE.init(value);
+    (server, value)
+}
+
 #[embassy_executor::main(entry = "ch5xx_hal::entry")]
 async fn main(spawner: Spawner) -> ! {
     stat(23, sp());
+    // CH592 is QingKe V4C. The HAL selects the V3C runtime, which writes
+    // CORECFGR 0x25; with that value a CSR 0x800 mask leaves mstatus.MIE set.
+    // Vendor startup writes 0x1f, and then the same mask clears MIE.
+    unsafe {
+        core::arch::asm!("csrw 0xbc0, {0}", in(reg) 0x1fu32);
+    }
     // The time driver owns TMR0; this slice uses no other singleton.
     drop(hal::init(
         rcc::Config::hse_nearest(ch5xx_hal::time::Hertz(60_000_000)).into(),
@@ -664,6 +792,8 @@ async fn main(spawner: Spawner) -> ! {
     let stack: &'static BleStack = stack;
     stat(0, 6);
     stat(28, sp());
+    let (gatt_server, gatt_value) = init_gatt();
+    stat(0, 8);
 
     let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
     let rsp_buf = RSP_BUF.init(DmaBuf::zeroed());
@@ -676,7 +806,7 @@ async fn main(spawner: Spawner) -> ! {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(38, 2),
     }
-    match advertise_task(stack) {
+    match advertise_task(stack, gatt_server, gatt_value) {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(39, 2),
     }

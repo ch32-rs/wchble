@@ -1,14 +1,17 @@
 # ch592-trouble-adv
 
 CH592 Host bring-up image. A `SoftRunner` controller plus Trouble Host drives
-legacy advertising. This is the `small-ram` path used by `ch573-trouble-adv`,
-on the 26 KiB CH592. There is no GATT service yet.
+legacy advertising and a small GATT server. This is the `small-ram` path used
+by `ch573-trouble-adv`, on the 26 KiB CH592.
 
 The advertising loop sends `ADV_IND`, primes the scan response, and receives
-with the shared `link::receive` path. A software `tx_basic` after `RX_DONE`
-did not put a `SCAN_RSP` on air in the CH592 peripheral runs, so this image
-uses the primed response. That choice is carried over from the peripheral
-example. It has not been re-measured on this Host image.
+with a capture reload. A software `tx_basic` after `RX_DONE` did not put a
+`SCAN_RSP` on air in the CH592 peripheral runs, so this image uses the primed
+response.
+
+CH592 is QingKe V4C. The current HAL selects the V3C runtime, which writes
+`CORECFGR` `0x25`. On this board that leaves `mstatus.MIE` set after a CSR
+`0x800` mask. The example writes the vendor value `0x1f` before `hal::init`.
 
 ## Build
 
@@ -17,14 +20,27 @@ cd examples/ch592-trouble-adv
 cargo build --release
 ```
 
-The 2026-12-25 release build linked. ELF sha256
-`975063ef6aa9cd714e1ca922cd7c833bafbb67754f8b8f9ba338abdb17f7618a`.
-`_ebss` `0x200038d0`, `_stack_start` `0x20006800`, gap 12080 bytes. That gap
-is not a measured stack peak. The image is not board-verified. No flash,
-connection, or GATT result is claimed here.
+The target is `riscv32imac-unknown-none-elf`. The 2026-12-25 release ELF
+sha256 is `15ca3ba99032b0459e9a5a1f49e1cbb1d322a65edcae7e8e9485bab23be169a7`.
+`_ebss` `0x20004270`, `_stack_start` `0x20006800`, gap 9616 bytes. That gap
+is not a measured stack peak.
+
+## Board result
+
+Firmware counters only, on probe `1a86:8010:2FC58F06B4A9`. There is no
+sniffer capture, so advertising on air is not confirmed.
+
+Five 25-second boots stayed in advertising with no panic. A `wlink reset`
+after flash also reached advertising.
+
+Against the local CH585 central, one run accepted `CONNECT_IND` and the Host
+accepted the connection. The link then closed with supervision timeout
+`0x08`: 133 events, 25 received packets, 108 empty events. GATT reads and
+writes stayed 0. The central's last GATT error was client setup.
 
 ## Limits
 
-- Link-only milestone. Not flashed in the change that added the example.
-- No GATT, no 2M, no DLE.
-- Connection and GATT come after this image links.
+- Connection does not stay up, and GATT read/write is not reached.
+- No 2M, no DLE.
+- The HAL still selects the V3C core for CH592. The `CORECFGR` write is local
+  to this example.
