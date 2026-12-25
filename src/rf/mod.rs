@@ -184,7 +184,11 @@ pub trait LinkRadio: Radio {
 
     /// Write an Empty PDU placeholder and arm it for a connection RX.
     /// Default leaves `tx` alone.
-    fn prime_link_response(&mut self, _tx: &mut [u8]) {}
+    ///
+    /// # Safety
+    /// `tx` must be a DMA buffer that stays valid, at the same address, until
+    /// `respond` or `stop` returns. The LLE may read it after this call.
+    unsafe fn prime_link_response(&mut self, _tx: &mut [u8]) {}
 
     /// Microseconds added to the RX end before a software response start.
     /// A backend whose LLE sends at T_IFS returns 0.

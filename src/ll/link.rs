@@ -119,8 +119,6 @@ const STAT_TX_PRE_LATENCY: usize = 56;
 const STAT_TX_POST_LATENCY: usize = 57;
 /// Primed response waits that returned without a TX completion.
 const STAT_TX_UNCONFIRMED: usize = 62;
-/// Those waits whose patch started more than 150 us after the RX end.
-const STAT_TX_PATCH_LATE: usize = 63;
 const STAT_SEQUENCE_US: usize = 58;
 const STAT_HANDLED_US: usize = 59;
 const STAT_TERMINATION_EXPIRED: usize = 60;
@@ -155,6 +153,9 @@ pub trait LinkHost {
     fn stat_inc(&mut self, slot: usize);
     fn stat_put(&mut self, slot: usize, value: u32);
     fn stat_get(&self, slot: usize) -> u32;
+    /// Connection `transmit` entry was more than 150 us after the RX end.
+    /// Default ignores it. This is not the DMA patch instant.
+    fn note_tx_entry_late(&mut self) {}
     fn sec_inc(&mut self, slot: usize);
     fn sec_put(&mut self, slot: usize, value: u32);
     fn sec_error(&mut self, reason: u8) {
@@ -972,16 +973,17 @@ impl<E: AesEngine> Session<E> {
 ///
 /// # Safety
 ///
-/// `rx` must stay valid, unmodified and exclusively owned until `stop`
-/// confirms idle or the device resets: the CPU must not read or write it
-/// while the window may be active. The radio must not be moved, reused or
-/// dropped in the meantime, and its `stop` must be truthful.
+/// `rx` must stay valid and exclusively owned until `stop` confirms idle or
+/// the device resets. After `RX_DONE` the CPU may read `rx`. A primed backend
+/// may still be sending, so the caller must not reuse `rx` as a DMA target
+/// until `stop`. The radio must not be moved, reused or dropped in the
+/// meantime, and its `stop` must be truthful.
 ///
-/// On a miss, `finish_rx` is not used: `stop` runs and `true` means idle.
-/// After a packet, `finish_rx` runs. Its default stops the engine, and `true`
-/// means idle. A backend that primed a response returns `true` while the
-/// engine is still running; the caller must then `respond` or `stop` before
-/// reusing `rx`.
+/// If the deadline has already passed, `receive` returns `Missed` without
+/// arming and without stopping. On a later miss, `stop` runs and `true` means
+/// idle. After a packet, `finish_rx` runs. Its default stops the engine.
+/// A backend that primed a response returns `true` while the engine is still
+/// running; the caller must then `respond` or `stop`.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1146,7 +1148,7 @@ pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
             if radio.response_unconfirmed() {
                 host.stat_inc(STAT_TX_UNCONFIRMED);
                 if host.stat_get(STAT_TX_PRE_LATENCY) > 150 {
-                    host.stat_inc(STAT_TX_PATCH_LATE);
+                    host.note_tx_entry_late();
                 }
             }
         }
@@ -1198,13 +1200,15 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 ///
 /// # Safety
 ///
-/// `rx` and `tx` must stay valid and unmodified at the same address until
-/// `stop` confirms idle or the device resets; the radio must not be moved,
-/// reused or dropped in the meantime, and its `stop` must be truthful.
+/// `rx` and `tx` must stay valid at the same address until `stop` confirms
+/// idle or the device resets. A primed backend lets the CPU write `tx` after
+/// `RX_DONE`, before T_IFS. The radio must not be moved, reused or dropped in
+/// the meantime, and its `stop` must be truthful.
 ///
 /// After `receive` returns a packet, a primed backend may still be running.
-/// `respond` then waits out the hardware send; `Ok` is not a TX completion.
-/// The event stops the engine before it returns, except `EventEnd::Stopped`.
+/// `respond` then waits out the hardware send; `Ok` is not a TX completion,
+/// and the link still advances SN/NESN. `EventEnd::Close` leaves the stop to
+/// `close_session`. `EventEnd::Stopped` means a stop did not confirm idle.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1293,7 +1297,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_begin_snapshot(event == 0 && first_exchange);
         // A primed backend writes the placeholder; the real PDU replaces it.
-        radio.prime_link_response(&mut tx.0);
+        // SAFETY: `tx` is the connection DMA buffer and stays put until stop.
+        unsafe { radio.prime_link_response(&mut tx.0) };
         // SAFETY: forwarded from this unsafe entry point's caller.
         let rx_result = unsafe {
             receive(

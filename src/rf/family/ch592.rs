@@ -714,9 +714,10 @@ ch58x_common! {
         }
     }
 
-    fn prime_link_response(&mut self, tx: &mut [u8]) {
+    unsafe fn prime_link_response(&mut self, tx: &mut [u8]) {
         if tx.len() < 2 {
             self.isr.response_primed = false;
+            self.isr.response_unconfirmed = false;
             return;
         }
         // Placeholder Empty PDU. The real response replaces it before T_IFS.

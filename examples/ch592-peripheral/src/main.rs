@@ -33,11 +33,14 @@ static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 #[used]
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 60 };
 #[no_mangle]
-static mut STATS: [u32; 64] = [0; 64];
+static mut STATS: [u32; 65] = [0; 65];
 #[no_mangle]
 static mut TRACE: [u32; 64 * 8] = [0; 64 * 8];
 
 fn put(i: usize, v: u32) {
+    if i >= 65 {
+        return;
+    }
     unsafe {
         core::ptr::addr_of_mut!(STATS)
             .cast::<u32>()
@@ -46,6 +49,9 @@ fn put(i: usize, v: u32) {
     }
 }
 fn get(i: usize) -> u32 {
+    if i >= 65 {
+        return 0;
+    }
     unsafe {
         core::ptr::addr_of!(STATS)
             .cast::<u32>()
@@ -146,8 +152,9 @@ fn receive_adv(
     expires: u32,
 ) -> Option<link::Received> {
     let mut arm_times = [0; 2];
-    // SAFETY: `rx` is a static DMA buffer; every path that returns `None`
-    // stopped the engine, and the caller stops it after a packet.
+    // SAFETY: `rx` is a static DMA buffer. A miss after arm stops the engine.
+    // An early miss, before the window is armed, does not. A packet leaves a
+    // primed engine running; the caller stops it.
     match unsafe {
         link::receive(
             radio,
@@ -223,6 +230,9 @@ impl LinkHost for P3Host<'_> {
     }
     fn stat_get(&self, slot: usize) -> u32 {
         get(slot)
+    }
+    fn note_tx_entry_late(&mut self) {
+        inc(64);
     }
     fn sec_inc(&mut self, _slot: usize) {}
     fn sec_put(&mut self, _slot: usize, _value: u32) {}
@@ -361,6 +371,16 @@ fn run_connection(
     radio.set_aa_crc(params.access_addr, params.crc_init);
     put(2, 3);
     put(37, 0);
+    // A late entry must not wrap the budget into a near-2^32 us window.
+    if reached(began, finish) {
+        if !link::close_session(&mut host, radio, clock, &session, 0x16) {
+            inc(22);
+            put(2, 0xee);
+            park();
+        }
+        put(2, 2);
+        return;
+    }
     // Reserve one T_terminate before the run limit. The peer sees 0x13 and
     // the local close reports 0x16.
     let budget = finish.wrapping_sub(began);
@@ -451,7 +471,12 @@ fn advertise(
                 // finish before the stop.
                 // SAFETY: `rsp_buf` is static and unchanged.
                 match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], packet.end) } {
-                    Ok(()) => inc(11),
+                    Ok(()) => {
+                        inc(11);
+                        if radio.response_unconfirmed() {
+                            inc(62);
+                        }
+                    }
                     Err(_) => inc(12),
                 }
                 stop(radio, clock);

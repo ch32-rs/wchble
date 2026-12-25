@@ -1,7 +1,8 @@
 # BLE capability parity: WCH EVT examples vs wchble
 
-Status: 2026-12-22. Baseline: `main` @ `23fd1c5`. CH592 rows updated after
-the 2026-12-22 RF smoke re-run on probe `1a86:8010:2FC58F06B4A9`.
+Status: 2026-12-25. CH592 rows updated on branch `ch592-p3-peripheral`,
+rebased onto `main` @ `f18131a`. Previous status: 2026-12-22, `main` @
+`23fd1c5`, after the RF smoke re-run on probe `1a86:8010:2FC58F06B4A9`.
 
 Previous status: 2026-12-20, `main` @ `196ba68` plus the `ch32v208-parity`
 branch commits. V208 CP dual-role now lives in `examples/ch32v208-cp-gatt`

@@ -16,7 +16,10 @@ RAM. A flash-resident advertising loop missed `CONNECT_IND`. `memcpy` and
 
 `opt-level = "s"` is required to link; `opt-level = 3` overflowed SRAM by
 6536 bytes of `.bss` in the 2026-12-22 build. The link fails if
-`_stack_start - _ebss` is under 4 KiB.
+`_stack_start - _ebss` is under 6 KiB. The measured connection frames sum to
+4288 bytes, so a 4 KiB floor was below that sum. `build.rs` passes
+`ram-mem.x` before `link.x`. The previous link succeeded with this ASSERT,
+so LLD resolved `_ebss` and `_stack_start` before evaluating it.
 
 ## Build and run
 
@@ -36,14 +39,18 @@ probe-rs download --probe 1a86:8010:2FC58F06B4A9 --chip CH592 --verify $ELF
 probe-rs reset --probe 1a86:8010:2FC58F06B4A9 --chip CH592
 ```
 
-`STATS` is a 64-word counter block. Slot meanings match the CH585 peripheral
-runner, except slots 10/11 count accepted `SCAN_REQ` and finished waits, slot
-62 counts primed responses that returned without a TX completion, and slot 63
-counts those waits whose patch started more than 150 us after the RX end.
+`STATS` is a 65-word counter block. Slots 0-63 match the CH585 peripheral
+runner, except slots 10/11 count accepted `SCAN_REQ` and finished waits.
+Slot 61 counts run-limit terminate requests. Slot 62 counts primed
+`respond` waits that returned without a TX completion, on both the
+advertising path and the connection path. Slot 64 counts connection waits
+whose `transmit` entry, after `write_tx_pdu`, was more than 150 us after the
+RX end. That entry is not the instant the buffer was patched. Slot 47 is the
+channel map, and slot 63 is `STAT_BRIDGE_FAIL`.
 There is no automatic runner; read the block after the image parks. Reads on
 a running board can freeze advertising, and `reset` clears the block. The
 address is build-specific. The 2026-12-25 image below has `STATS` at
-`0x20004b18`.
+`0x20004b5c`.
 
 For a peripheral T_IFS capture use a wide sniffer capture (no `--follow`) and
 filter on the advertiser address in tshark.
@@ -99,19 +106,22 @@ follow captures decoded 0 connection data packets. Most connection events
 were empty on the board counters. The cause is not located.
 
 Review image, 60 s ELF sha256
-`abd2b303514223d1ba413f9b02b6fd5c434858d5d18749a623fa3b8f827f8bfe`, rebuilt
-and flash-verified on 2026-12-25. `_ebss` `0x20004f48`, `_stack_start`
-`0x20006800`, gap 6328 bytes. Measured frames: `main` 752, `advertise` 336,
-`run_connection` 2896, `connection_event` 208, `receive` 64, `transmit` 32.
-Those frames leave 2040 bytes before radio frames. This is not a measured
-peak.
+`b33cf35591916014016c590271504a0bda3f470a55ec4dedade8db88faa722a4`, rebuilt
+and flash-verified on 2026-12-25. Build log, identity, and flash verify are
+in the local result directory. `_ebss` `0x20004f90`, `_stack_start`
+`0x20006800`, gap 6256 bytes. The 6 KiB link assert passed. This is not a
+measured stack peak.
 
-run263 on that image: CH592 counted 2 connections, 264 events, 53 received
-PDUs, 53 transmits, 0 late, 53 unconfirmed primed waits, 0 late patches,
-close reason 8, duration 4016268 us, stage 9. The CH585 counted 2
-connections and 2 disconnects. Slot 61 stayed 0, so the run-limit terminate
-did not run: the central disconnected first. These are firmware counters,
-not an air capture.
+run265 on that image: CH592 counted 1 connection, 128 events, 15 received
+PDUs, 15 transmits, 0 late, 8 accepted scan requests, 8 finished scan
+responses, slot 62 = 23, slot 64 = 0, slot 61 = 0, close reason 8, duration
+3836271 us, stage 9. Slot 62 equals the 15 connection transmits plus the 8
+scan responses. The CH585 counted 1 connection and 1 disconnect. Close
+reason 8 is the supervision timeout. The run-limit terminate did not run.
+These are firmware counters, not an air capture.
+
+The earlier review image `abd2b303` is run263. Its slot 62 counted only
+connection waits.
 
 ## Limits
 
@@ -122,4 +132,9 @@ not an air capture.
 - advDelay was not measured as a distribution.
 - The automatic response can fire for a frame that is not a request to this
   device. Untested.
+- After an accepted advertising request, the primed wait is about T_IFS plus
+  airtime plus 300 us, and the advertising loop also allows a 600 us receive
+  window. That wait blocks the next advertising event.
+- A primed `respond` that returns `Ok` still advances SN/NESN. Slot 62 is
+  the only counter that says the send was not confirmed.
 - The package and LED pins of this board are still unrecorded.

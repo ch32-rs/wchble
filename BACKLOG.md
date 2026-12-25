@@ -43,8 +43,8 @@ that probe now maps to CH585.
   `2433b12b…`) printed init/TX/RX markers on SDI, and the nRF sniffer saw
   CRC-valid `ADV_IND` frames with AdvA bytes `c1:ff:ee:00:00:01` named
   `wch592`, mostly on ch37 with only a few on ch38/ch39 (raw records
-  local-only: `local-docs/results/ch592-p1-s0-20261222/`). No CH592
-  connection, Host, GATT, 2M or DLE run exists yet.
+  local-only: `local-docs/results/ch592-p1-s0-20261222/`). That sentence was
+  the 2026-12-22 state. Later connection evidence is in the 2026-12-25 item.
 
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
