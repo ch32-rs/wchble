@@ -20,6 +20,8 @@ pub struct IsrState {
     pub last_rx_len: u8,
     /// TX DMA was pointed at a response before the RX window (`stop` clears).
     pub response_primed: bool,
+    /// Last primed `respond` waited without seeing TX complete.
+    pub response_unconfirmed: bool,
 }
 
 impl IsrState {

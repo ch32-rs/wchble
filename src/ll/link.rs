@@ -117,6 +117,10 @@ const STAT_RX_COMPLETE_LATENCY: usize = 54;
 const STAT_RX_HANDLE_LATENCY: usize = 55;
 const STAT_TX_PRE_LATENCY: usize = 56;
 const STAT_TX_POST_LATENCY: usize = 57;
+/// Primed response waits that returned without a TX completion.
+const STAT_TX_UNCONFIRMED: usize = 62;
+/// Those waits whose patch started more than 150 us after the RX end.
+const STAT_TX_PATCH_LATE: usize = 63;
 const STAT_SEQUENCE_US: usize = 58;
 const STAT_HANDLED_US: usize = 59;
 const STAT_TERMINATION_EXPIRED: usize = 60;
@@ -972,6 +976,12 @@ impl<E: AesEngine> Session<E> {
 /// confirms idle or the device resets: the CPU must not read or write it
 /// while the window may be active. The radio must not be moved, reused or
 /// dropped in the meantime, and its `stop` must be truthful.
+///
+/// On a miss, `finish_rx` is not used: `stop` runs and `true` means idle.
+/// After a packet, `finish_rx` runs. Its default stops the engine, and `true`
+/// means idle. A backend that primed a response returns `true` while the
+/// engine is still running; the caller must then `respond` or `stop` before
+/// reusing `rx`.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1127,10 +1137,19 @@ pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     // The command deadline is platform-specific and must be calibrated on air.
     // SAFETY: `tx_basic` completes the DMA or starts none on `Late`; on any
     // other error the caller keeps `frame` alive past `stop`, see above.
-    let result = unsafe { radio.respond(clock, frame, end.wrapping_add(120)) };
+    let result = unsafe { radio.respond(clock, frame, end.wrapping_add(radio.response_lead_us())) };
     host.stat_put(STAT_TX_POST_LATENCY, clock.now_us().wrapping_sub(end));
     match result {
-        Ok(()) => host.stat_inc(STAT_TX_OK),
+        Ok(()) => {
+            host.stat_inc(STAT_TX_OK);
+            // Primed CH592 send: Ok means the wait ended, not that TX was seen.
+            if radio.response_unconfirmed() {
+                host.stat_inc(STAT_TX_UNCONFIRMED);
+                if host.stat_get(STAT_TX_PRE_LATENCY) > 150 {
+                    host.stat_inc(STAT_TX_PATCH_LATE);
+                }
+            }
+        }
         Err(crate::Error::Late) => host.stat_inc(STAT_TX_LATE),
         Err(_) => host.stat_inc(STAT_TX_ERR),
     }
@@ -1182,6 +1201,10 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 /// `rx` and `tx` must stay valid and unmodified at the same address until
 /// `stop` confirms idle or the device resets; the radio must not be moved,
 /// reused or dropped in the meantime, and its `stop` must be truthful.
+///
+/// After `receive` returns a packet, a primed backend may still be running.
+/// `respond` then waits out the hardware send; `Ok` is not a TX completion.
+/// The event stops the engine before it returns, except `EventEnd::Stopped`.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1269,12 +1292,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             .unwrap_or_else(|| s.conn.rx_complete_allowance_us() + 64);
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_begin_snapshot(event == 0 && first_exchange);
-        // The CH592 LLE answers an RX by itself from TXBUFPTR; the real PDU
-        // replaces this placeholder before T_IFS.
-        tx.0[0] = 0x01;
-        tx.0[1] = 0;
-        // SAFETY: `tx` outlives the exchange, see the entry-point contract.
-        unsafe { radio.prime_response(&tx.0[..2]) };
+        // A primed backend writes the placeholder; the real PDU replaces it.
+        radio.prime_link_response(&mut tx.0);
         // SAFETY: forwarded from this unsafe entry point's caller.
         let rx_result = unsafe {
             receive(
@@ -1347,7 +1366,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // §4.5.6: a second consecutive CRC error closes the event without
             // another response.
             if consecutive_crc >= 2 {
-                radio.stop(clock);
+                if !radio.stop(clock) {
+                    return EventEnd::Stopped;
+                }
                 break;
             }
             // §4.5.1: answer the first CRC-error packet with a retransmission
@@ -1397,7 +1418,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if payload.len() > host.rx_payload_limit().min(MAX_ENCRYPTED) {
             host.note_bad_pdu(header, payload.len());
             host.stat_inc(STAT_INVALID_PDU);
-            radio.stop(clock);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
             break;
         }
         note_rx_pdu(s, payload.len());
@@ -1430,7 +1453,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if outcome.status == RxStatus::Invalid {
             host.note_bad_pdu(header, payload.len());
             host.stat_inc(STAT_INVALID_PDU);
-            radio.stop(clock);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
             break;
         }
         let acknowledged_acl = if outcome.tx_acked {

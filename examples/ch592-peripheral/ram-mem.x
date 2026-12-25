@@ -11,3 +11,6 @@ SECTIONS
     } >RAM AT>FLASH
 }
 INSERT AFTER .highcode;
+
+/* opt-level=s image: keep a gap under the stack. See the example README. */
+ASSERT(_stack_start - _ebss >= 4096, "CH592 peripheral SRAM gap below 4 KiB");

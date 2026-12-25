@@ -9,12 +9,14 @@ Supported. The advertised name is `wch592-p3` and the address is
 `c1:ff:ee:00:00:92` (random).
 
 The default image runs for 60 seconds, then stops the radio and parks.
-`--features long-run` runs for 360 seconds. Hot paths and `memcpy`/`memset`
-are placed in RAM by `ram-mem.x`, the same layout rule as the CH585 example.
-The CH585 trace of 128 rows does not fit in 26 KiB with this RAM code, so
-this example keeps 64 trace rows. `opt-level = "s"` is required to link;
-`opt-level = 3` overflowed SRAM by 6536 bytes of `.bss` in the 2026-12-22
-build.
+`--features long-run` runs for 360 seconds. `main` stays in flash. The
+advertising loop, `run_connection`, and the shared link hot paths stay in
+RAM. A flash-resident advertising loop missed `CONNECT_IND`. `memcpy` and
+`memset` are placed in RAM by `ram-mem.x`.
+
+`opt-level = "s"` is required to link; `opt-level = 3` overflowed SRAM by
+6536 bytes of `.bss` in the 2026-12-22 build. The link fails if
+`_stack_start - _ebss` is under 4 KiB.
 
 ## Build and run
 
@@ -24,99 +26,100 @@ cargo build --release
 swiftc -O tools/central.swift -o /tmp/ch592-p3-central
 ```
 
-Confirm the probe and chip before flashing. On 2026-12-22 the CH592 was
+Confirm the probe and chip before flashing. The CH592 probe is
 `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`.
 
 ```sh
 ELF=target/riscv32imc-unknown-none-elf/release/ch592-peripheral
 probe-rs info --probe 1a86:8010:2FC58F06B4A9
-probe-rs download --probe 1a86:8010:2FC58F06B4A9 --chip CH592 $ELF
-probe-rs verify --probe 1a86:8010:2FC58F06B4A9 --chip CH592 $ELF
+probe-rs download --probe 1a86:8010:2FC58F06B4A9 --chip CH592 --verify $ELF
 probe-rs reset --probe 1a86:8010:2FC58F06B4A9 --chip CH592
 ```
 
 `STATS` is a 64-word counter block. Slot meanings match the CH585 peripheral
-runner, except slots 10/11 count accepted `SCAN_REQ` and finished waits. There
-is no automatic runner; read the block after the 60 s image parks. Reads on a
-running board can freeze advertising, and `reset` clears the block. Its
-address is build-specific: the image below has it at `0x20005aa0`.
+runner, except slots 10/11 count accepted `SCAN_REQ` and finished waits, slot
+62 counts primed responses that returned without a TX completion, and slot 63
+counts those waits whose patch started more than 150 us after the RX end.
+There is no automatic runner; read the block after the image parks. Reads on
+a running board can freeze advertising, and `reset` clears the block. The
+address is build-specific. The 2026-12-25 image below has `STATS` at
+`0x20004b18`.
 
 For a peripheral T_IFS capture use a wide sniffer capture (no `--follow`) and
-filter on the advertiser address in tshark. A `--follow` capture of this
-board never showed a `SCAN_RSP`.
+filter on the advertiser address in tshark.
 
-## How the SCAN_RSP is sent
+## How the response is sent
 
-Before every advertising-window RX the example calls `LinkRadio::prime_response`,
-which points the TX DMA pointer (`LLE+0x78`) at the `SCAN_RSP` frame, and the
-shared `link::receive` leaves the engine running after `RX_DONE`
-(`finish_rx`). The LLE then transmits that frame by itself about 150 us after
-the request. `respond` waits out T_IFS plus airtime (the hardware-sent frame
-does not raise `TX_DONE`) and the example stops the engine. RX polling and
-stop use the backend `LinkRadio` code, not a local copy. Software `tx_basic` after `RX_DONE`, scheduled or not,
-never put a `SCAN_RSP` on air in earlier runs. That the hardware sends the
-frame itself is the working explanation, not a proven mechanism.
+Before an advertising-window RX, and before each connection RX, the backend
+points the TX DMA pointer (`LLE+0x78`) at the response buffer. After any RX
+in that window the LLE may send whatever that buffer holds, about 150 us
+later. That includes a `SCAN_REQ` for another device, a neighbour `ADV_IND`,
+and a `CONNECT_IND`. Software cannot veto the send. The connection path
+primes an Empty PDU placeholder; the real PDU is written over it before
+T_IFS. `respond` waits T_IFS plus airtime plus 300 us from the RX end. The
+hardware-sent frame does not raise `TX_DONE`, so that wait returning `Ok` is
+not proof the patched frame went on air. A patch later than T_IFS can leave
+the placeholder on air. Slot 62 counts these unconfirmed waits.
+
+That the hardware sends the frame itself is the working explanation, not a
+proven mechanism. `TXBUFPTR` reads back only its low 16 bits.
+
+A software `tx_basic` after `RX_DONE` never put a `SCAN_RSP` on air in the
+2026-12-22 runs. The shared `link::transmit` still adds 120 us before a
+software response. On this chip the primed path does not use that 120 us.
 
 ## Board result, 2026-12-22
 
-Probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`. Branch
-`ch592-p3-peripheral`, base `23fd1c5`. Peer: Mac scan-only client and the
-Mac connect-only client. Sniffer `1915:522a` serial `8D4391AA608D9EE4`. Raw
-logs and captures are local-only.
+Probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`. Sniffer serial
+`8D4391AA608D9EE4`. Raw logs and captures are local-only.
 
 ### Peripheral T_IFS (SCAN_REQ end to SCAN_RSP start)
 
 Image: 60 s ELF sha256
 `903df8d24d7076c08f620ba3137a6be14cba704be5970cf5c1c092322e5ed73e`, flash
-verified. Wide capture (no `--follow`), 12 x 4 s Mac scans per run, four runs.
+verified. Wide capture, four runs.
 
-- 8 samples where the sniffer stayed on the request channel: 147, 147, 148,
-  148, 148, 148, 148, 148 us (min 147, max 148). All were `SCAN_RSP` headers
-  `0x44`, length 17, CRC good, on the request channel.
-- The sample count is small. The sniffer hops about once per packet and left
-  the channel after most requests, so those requests say nothing about the
-  response. In those four runs 19 board-addressed requests were captured
-  and 8 have a same-channel `SCAN_RSP` (firmware counted 28 accepted
-  requests and 28 completed responses); for the other 11 no response was
-  captured, which is not evidence that none was sent.
-- Not measured: connection-event responses, 2M, other peers. The shared
-  `link::transmit` still schedules the connection response at RX end + 120 us
-  with `tx_basic` and stops the engine right after; that offset is not
-  calibrated on this chip and no connection-event frame from this board has
-  been captured.
+- 8 samples: 147, 147, 148, 148, 148, 148, 148, 148 us. All were `SCAN_RSP`
+  headers `0x44`, length 17, CRC good, on the request channel.
+- 19 board-addressed requests were captured and 8 have a same-channel
+  `SCAN_RSP`. The other 11 are not evidence of no response, because the
+  sniffer left the channel. Firmware counted 28 accepted requests and 28
+  completed responses.
 
-### Connection attempt (earlier image, ELF sha256 `fad4732c...`)
+## Board result, 2026-12-25
 
-- A `CONNECT_IND` was accepted. The Mac client never reported `connected`
-  (`timeout_connecting`).
-- Connection events mostly received nothing. One 60 s run: 30 events, 3 RX,
-  3 TX, 27 missed, supervision timeout after 886644 us. The follow capture
-  saw central `LL_VERSION_IND` packets and no peripheral packet after them,
-  so firmware TX counters are not on-air evidence.
+Initiator: CH585, local central image, not in this repository. Initiator
+random address `c1:ff:ee:00:00:21`. Peripheral address `c1:ff:ee:00:00:92`.
+CH592 probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`.
 
-## Review follow-ups (2026-12-22)
+Earlier image `cd362b60`: several runs connected, held, and closed with
+reason 8. Those are firmware counters. Connection-event T_IFS has two on-air
+samples, both 148 us, from follow capture run207 on an earlier image. Later
+follow captures decoded 0 connection data packets. Most connection events
+were empty on the board counters. The cause is not located.
 
-- advDelay: each advertising event now starts a 20 ms interval plus a
-  pseudo-random 0-10 ms delay (xorshift seeded from the clock), measured from
-  the event start. Board-verified only as far as advertising keeps running
-  (adv rounds ~7200 in 60 s); the delay distribution was not captured.
-- Run end: at the 60/360 s limit the example asks the link engine to send
-  `LL_TERMINATE_IND` (0x16) and waits for its ACK, bounded by the supervision
-  timeout, instead of cutting the radio. Host-built only; no connection was
-  established on the board, so it has not run.
-- The local stop and RX poll were removed in favour of `LinkRadio::stop` and
-  `link::receive`.
+Review image, 60 s ELF sha256
+`abd2b303514223d1ba413f9b02b6fd5c434858d5d18749a623fa3b8f827f8bfe`, rebuilt
+and flash-verified on 2026-12-25. `_ebss` `0x20004f48`, `_stack_start`
+`0x20006800`, gap 6328 bytes. Measured frames: `main` 752, `advertise` 336,
+`run_connection` 2896, `connection_event` 208, `receive` 64, `transmit` 32.
+Those frames leave 2040 bytes before radio frames. This is not a measured
+peak.
+
+run263 on that image: CH592 counted 2 connections, 264 events, 53 received
+PDUs, 53 transmits, 0 late, 53 unconfirmed primed waits, 0 late patches,
+close reason 8, duration 4016268 us, stage 9. The CH585 counted 2
+connections and 2 disconnects. Slot 61 stayed 0, so the run-limit terminate
+did not run: the central disconnected first. These are firmware counters,
+not an air capture.
 
 ## Limits
 
 - No GATT, no Android run, no 2M, no DLE.
-- Connection-event T_IFS is unmeasured and the connection is not accepted:
-  the Mac client still ends in `timeout_connecting` (runs 136, 137, 150), and
-  the 120 us scheduled-TX offset in `link::transmit` is not calibrated here.
-- advDelay and the graceful terminate are not verified on a connection.
-- Software cannot veto the auto response: after any RX in the advertising
-  window the LLE may send the `SCAN_RSP`, including for a request addressed
-  to another device or a `CONNECT_IND`. Only one run checked for this (no
-  foreign requests arrived), so it is untested.
-- The 600 us wait blocks the advertising loop after each accepted request.
+- Connection-event T_IFS still has only the two 148 us samples.
+- The run-limit terminate is host-tested through the shared API and has not
+  closed a board connection.
+- advDelay was not measured as a distribution.
+- The automatic response can fire for a frame that is not a request to this
+  device. Untested.
 - The package and LED pins of this board are still unrecorded.

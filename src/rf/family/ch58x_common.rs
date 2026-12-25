@@ -435,6 +435,7 @@ macro_rules! ch58x_common {
             #[inline(never)]
             fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
                 self.isr.response_primed = false;
+                self.isr.response_unconfirmed = false;
                 self.shut();
                 let start = clock.now_us();
                 while unsafe { regs::read(LLE_BASE, lle::CMD) } & 3 != 0 {

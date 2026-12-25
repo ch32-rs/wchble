@@ -175,10 +175,6 @@ fn receive_adv(
     }
 }
 
-/// 20 ms is the minimum connectable advInterval; advDelay adds up to 10 ms.
-const ADV_INTERVAL_US: u32 = 20_000;
-const ADV_DELAY_MAX_US: u32 = 10_000;
-
 /// Legacy LL payload P3 accepts and answers with.
 const P3_PAYLOAD_LIMIT: usize = 27;
 /// P3 advertises no optional features, so the engine gates encryption/DLE.
@@ -365,41 +361,32 @@ fn run_connection(
     radio.set_aa_crc(params.access_addr, params.crc_init);
     put(2, 3);
     put(37, 0);
-    // At the run limit send LL_TERMINATE_IND and wait for its ACK, bounded by
-    // the supervision timeout, instead of cutting the radio (Core 5.4 Vol 6
-    // Part B 5.1.6).
-    let hard = finish.wrapping_add(u32::from(params.timeout) * 10_000 + 200_000);
+    // Reserve one T_terminate before the run limit. The peer sees 0x13 and
+    // the local close reports 0x16.
+    let budget = finish.wrapping_sub(began);
+    let (terminate_at, finish) =
+        link::budget_schedule(began, budget, params.timeout, params.interval);
     let mut terminating = false;
     loop {
-        if !terminating && reached(clock.now_us(), finish) {
-            // 0x16: connection terminated by the local Host.
-            session.request_terminate(&mut host, 0x16, clock.now_us());
+        if !terminating && reached(clock.now_us(), terminate_at) {
+            session.request_owner_terminate(&mut host, clock.now_us());
             terminating = true;
             inc(61);
         }
         // SAFETY: rx/tx are static cells; StopTimeout parks without reuse.
-        match unsafe { link::step(&mut session, &mut host, radio, clock, rx, tx, hard) } {
+        match unsafe { link::step_budget(&mut session, &mut host, radio, clock, rx, tx, finish) } {
             Control::Continue => {}
             Control::Closed(_) | Control::Reset => {
                 put(2, 2);
                 return;
             }
             Control::Finish => {
-                stop(radio, clock);
-                let duration = clock.now_us().wrapping_sub(began);
-                if duration > get(44) {
-                    put(44, duration);
+                // Cap reached before a terminate PDU was queued.
+                if !link::close_session(&mut host, radio, clock, &session, 0x16) {
+                    inc(22);
+                    put(2, 0xee);
+                    park();
                 }
-                trace_at(
-                    clock.now_us(),
-                    6,
-                    session.event_counter(),
-                    session.channel(),
-                    0,
-                    0,
-                    get(37),
-                    duration,
-                );
                 put(2, 2);
                 return;
             }
@@ -431,7 +418,7 @@ fn advertise(
     while !reached(clock.now_us(), finish) {
         let event_start = clock.now_us();
         radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-        for channel in [37u8, 38, 39] {
+        for channel in adv.channels() {
             if reached(clock.now_us(), finish) {
                 break;
             }
@@ -523,7 +510,7 @@ fn advertise(
         rng ^= rng << 13;
         rng ^= rng >> 17;
         rng ^= rng << 5;
-        let next = event_start.wrapping_add(ADV_INTERVAL_US + rng % (ADV_DELAY_MAX_US + 1));
+        let next = event_start.wrapping_add(adv.event_interval_us(rng as u16));
         while !reached(clock.now_us(), next) && !reached(clock.now_us(), finish) {
             core::hint::spin_loop();
         }

@@ -705,13 +705,37 @@ ch58x_common! {
     // After an RX the LLE sends whatever `TXBUFPTR` names ~T_IFS later, so the
     // response goes out in hardware; software only patches the frame in place.
     unsafe fn prime_response(&mut self, frame: &[u8]) {
+        // A failed prime must not leave the previous window armed.
+        self.isr.response_primed = false;
+        self.isr.response_unconfirmed = false;
         if tx_frame_valid(frame) && frame.as_ptr() as usize & 0x3 == 0 {
             unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32) };
             self.isr.response_primed = true;
         }
     }
 
+    fn prime_link_response(&mut self, tx: &mut [u8]) {
+        if tx.len() < 2 {
+            self.isr.response_primed = false;
+            return;
+        }
+        // Placeholder Empty PDU. The real response replaces it before T_IFS.
+        tx[0] = 0x01;
+        tx[1] = 0;
+        // SAFETY: `tx` stays the DMA source until `respond` or `stop`.
+        unsafe { self.prime_response(&tx[..2]) };
+    }
+
+    fn response_lead_us(&self) -> u32 {
+        0
+    }
+
+    fn response_unconfirmed(&self) -> bool {
+        self.isr.response_unconfirmed
+    }
+
     // Keep the engine running after RX_DONE when a response is primed.
+    // `true` here does not mean the engine is idle.
     fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
         self.isr.response_primed || self.stop(clock)
     }
@@ -722,20 +746,27 @@ ch58x_common! {
         frame: &[u8],
         start: u32,
     ) -> Result<()> {
+        self.isr.response_unconfirmed = false;
         // TXBUFPTR reads back only the low 16 bits of the SRAM address.
         let primed = self.isr.response_primed
             && unsafe { regs::read(LLE_BASE, lle5::TXBUFPTR) } & 0xffff
                 == frame.as_ptr() as u32 & 0xffff;
         if !primed {
-            return unsafe { self.tx_basic(clock, frame, 0, Some(start)) };
+            self.isr.response_primed = false;
+            // `start` is the RX end; software TX still uses the 120 us lead.
+            return unsafe { self.tx_basic(clock, frame, 0, Some(start.wrapping_add(120))) };
         }
         if !tx_frame_valid(frame) {
+            self.isr.response_primed = false;
             return Err(Error::InvalidState);
         }
         // The hardware-sent frame does not raise TX_DONE on the board (run143),
-        // so wait T_IFS plus airtime plus slack; the caller stops the engine.
+        // so wait T_IFS plus airtime plus slack from the RX end. `Ok` does not
+        // prove the patched frame went out. The caller stops the engine.
         let limit = start.wrapping_add(150 + (u32::from(frame[1]) + 10) * 8 + 300);
         while (clock.now_us().wrapping_sub(limit) as i32) < 0 {}
+        self.isr.response_primed = false;
+        self.isr.response_unconfirmed = true;
         Ok(())
     }
 }
