@@ -1,0 +1,13 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+rustflags = []
+
+[unstable]
+build-std = ["core"]
+
+[env]
+TROUBLE_HOST_CONNECTION_EVENT_QUEUE_SIZE = "1"
+TROUBLE_HOST_L2CAP_RX_QUEUE_SIZE = "1"
+TROUBLE_HOST_L2CAP_TX_QUEUE_SIZE = "1"

@@ -16,9 +16,9 @@
 //! **CH592 is not a CH585/CH595 alias.** `LLE_DevInit` writes the `0x6E` pair
 //! at `+0x2C/+0x3C` (CH585: `0x6C`), `BB_DevInit` writes `BB+0x38 = 0xFF`
 //! (CH585: `0x3FF`), and runtime differs: TX/RX DMA pointers are
-//! `LLE+0x78`/`+0x7C`, TX completion is `IRQSTAT` bit0, RX completion bit3,
-//! and the RX-arm clear is bit17 (`0x20000`). Do **not** reuse the V208 mode
-//! words or the CH585 table.
+//! `LLE+0x78`/`+0x7C`. Status bits depend on the phase: the connection TX
+//! phase uses bit 0, the standalone TX wait uses bits 1 and 3, and the
+//! RX-arm clear is bit 17 (`0x20000`).
 //!
 //! Runtime channel programming follows the BLE-stack path
 //! (`ll_advertise_sync_tx` / `BLE_CheckChannel`): `BB+0[5:0]` = channel,
@@ -69,7 +69,7 @@ mod lle5 {
 ///
 /// | bit | vendor flag | meaning |
 /// |-----|-------------|---------|
-/// | 0   | `gBleIPPara+1` | RX finished (alternative) |
+/// | 0   | `gBleIPPara+1` | RX finished or connection TX finished, by phase |
 /// | 1   | `gBleIPPara+3` | TX finished (bit1 path, seen on silicon) |
 /// | 2   | `gBleIPPara+0` | RX finished |
 /// | 3   | `gBleIPPara+2` | TX finished |
@@ -79,7 +79,9 @@ mod lle5 {
 /// | 18  | TICK | LLE tick (`LLE+0x68 = -1`) |
 /// | 19  | `gBleLlPara+0x79` | LL state flags |
 mod lle5_irq {
-    /// Any bit the vendor treats as a TX completion (bits 3 and 1).
+    /// Bit used by `ll_slave_process` to finish the connection TX phase.
+    pub const LINK_TX_DONE: u32 = 0x0000_0001;
+    /// Any bit the vendor treats as a standalone TX completion (bits 3 and 1).
     pub const TX_DONE: u32 = 0x0000_0008 | 0x0000_0002;
     /// Any bit the vendor treats as an RX completion (bits 0 and 2).
     pub const RX_DONE: u32 = 0x0000_0001 | 0x0000_0004;
@@ -501,7 +503,7 @@ impl Ch592Radio {
     /// optional: on silicon the `0x20000` bit only clears with **bit 17** of
     /// the guard register cleared (`fence.i` between). V208 shadows its
     /// `0x2000` arm bit with guard bit 13; CH592's arm bit moved to bit 17.
-    fn set_phy_tx_mode(&mut self, mode: PhyMode, payload_len: u8) {
+    fn set_phy_tx_mode(&mut self, mode: PhyMode, window_half_us: u32, clear: u32) {
         let is_2m = matches!(mode, PhyMode::Rate2m);
         if is_2m {
             unsafe { regs::rmw(BB_BASE, bb::RFCTRL, 0, bb5::PHY_2M) };
@@ -512,12 +514,8 @@ impl Ch592Radio {
             let saved = regs::read(LLE_BASE, lle::GUARD);
             regs::write(LLE_BASE, lle::GUARD, saved & !lle5_irq::CLEAR_ARM);
             analog::fence_i();
-            regs::write(LLE_BASE, lle::IRQSTAT, lle5_irq::CLEAR_ARM);
-            regs::write(
-                LLE_BASE,
-                lle::WINDOW,
-                v208_tx_window_half_us(mode, payload_len),
-            );
+            regs::write(LLE_BASE, lle::IRQSTAT, lle5_irq::CLEAR_ARM | clear);
+            regs::write(LLE_BASE, lle::WINDOW, window_half_us);
             regs::write(LLE_BASE, lle::GUARD, saved);
         }
     }
@@ -538,6 +536,62 @@ impl Ch592Radio {
                 regs::write_u8(BB_BASE, 0x13, BB_RXGAIN_1M);
             }
         }
+    }
+
+    /// Complete the automatic RX-to-TX turnaround (`ll_slave_process`).
+    /// The RX command stays live. The caller holds `frame` until the LLE stops.
+    unsafe fn respond_link<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        rx_end: u32,
+    ) -> Result<()> {
+        if !tx_frame_valid(frame) || frame.as_ptr() as usize & 3 != 0 {
+            return Err(Error::InvalidState);
+        }
+        let ifs = rx_end.wrapping_add(150);
+        if clock.now_us().wrapping_sub(ifs) as i32 >= 0 {
+            return Err(Error::Late);
+        }
+        let tx_window = v208_tx_window_half_us(self.phy_tx, frame[1]);
+        // The vendor passes the length octet plus four to BLE_SetPHYTxMode.
+        let margin = v208_tx_window_half_us(self.phy_tx, 4)
+            - v208_tx_window_half_us(self.phy_tx, 0);
+        let window = tx_window + margin;
+        unsafe {
+            // Publish the completed PDU before changing the DMA source.
+            core::arch::asm!("fence w, o", options(nostack));
+            regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32);
+            regs::rmw(BB_BASE, bb::RFCTRL, 0, bb5::TX_TRIG);
+            regs::rmw(BB_BASE, bb::AUTOCFG, 3, 0);
+        }
+        self.set_phy_tx_mode(self.phy_tx, window, lle5_irq::RX_DONE | lle5_irq::TX_DONE);
+        unsafe {
+            regs::rmw(BB_BASE, bb::RFCTRL, bb5::DIR_MASK, 0);
+            regs::rmw(BB_BASE, bb::RFCTRL, bb5::DIR_MASK, bb5::DIR_RX);
+            regs::rmw(RFEND_BASE, rfend5::FECTRL, 0, rfend::FECTRL_RF_ON);
+            regs::write(LLE_BASE, lle::MODE, lle5_mode::TX);
+            regs::rmw(BB_BASE, bb::RFCTRL, 0, bb5::TX_TRIG);
+            regs::rmw(BB_BASE, bb::AUTOCFG, 3, 0);
+        }
+
+        let deadline = rx_end.wrapping_add(window / 2);
+        // BLE_SetPHYTxMode budgets 158 us for the 150 us inter-frame space.
+        let earliest_end = rx_end.wrapping_add(tx_window / 2 - 8);
+        self.isr.response_unconfirmed = true;
+        loop {
+            let now = clock.now_us();
+            if now.wrapping_sub(earliest_end) as i32 >= 0
+                && unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & lle5_irq::LINK_TX_DONE != 0
+            {
+                self.isr.response_unconfirmed = false;
+                break;
+            }
+            if now.wrapping_sub(deadline) as i32 >= 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Vendor `ble_ll_hw_api_shut`.
@@ -634,7 +688,11 @@ ch58x_common! {
         // this transmission's result.
         self.irq_clear_guarded(lle5_irq::TX_DONE);
 
-        self.set_phy_tx_mode(self.phy_tx, frame[1]);
+        self.set_phy_tx_mode(
+            self.phy_tx,
+            v208_tx_window_half_us(self.phy_tx, frame[1]),
+            0,
+        );
         let hw_window = unsafe { regs::read(LLE_BASE, lle::WINDOW) };
 
         if let Some(start) = start_cputime {
@@ -702,8 +760,8 @@ ch58x_common! {
         rc
     }
 
-    // After an RX the LLE sends whatever `TXBUFPTR` names ~T_IFS later, so the
-    // response goes out in hardware; software only patches the frame in place.
+    // A scan response can be loaded as-is ahead of RX. The LLE schedules the
+    // turnaround at T_IFS.
     unsafe fn prime_response(&mut self, frame: &[u8]) {
         // A failed prime must not leave the previous window armed.
         self.isr.response_primed = false;
@@ -715,16 +773,16 @@ ch58x_common! {
     }
 
     unsafe fn prime_link_response(&mut self, tx: &mut [u8]) {
+        self.isr.response_primed = false;
+        self.isr.response_unconfirmed = false;
         if tx.len() < 2 {
-            self.isr.response_primed = false;
-            self.isr.response_unconfirmed = false;
             return;
         }
-        // Placeholder Empty PDU. The real response replaces it before T_IFS.
-        tx[0] = 0x01;
-        tx[1] = 0;
-        // SAFETY: `tx` stays the DMA source until `respond` or `stop`.
-        unsafe { self.prime_response(&tx[..2]) };
+        // Keep the fallback Empty PDU separate from the real response buffer.
+        // Both DMA sources stay live until the connection exchange stops.
+        self.tx_bounce.0[..2].copy_from_slice(&[0x01, 0]);
+        unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, self.tx_bounce.0.as_ptr() as u32) };
+        self.isr.response_primed = true;
     }
 
     fn response_lead_us(&self) -> u32 {
@@ -749,9 +807,13 @@ ch58x_common! {
     ) -> Result<()> {
         self.isr.response_unconfirmed = false;
         // TXBUFPTR reads back only the low 16 bits of the SRAM address.
-        let primed = self.isr.response_primed
-            && unsafe { regs::read(LLE_BASE, lle5::TXBUFPTR) } & 0xffff
-                == frame.as_ptr() as u32 & 0xffff;
+        let tx_ptr = unsafe { regs::read(LLE_BASE, lle5::TXBUFPTR) } & 0xffff;
+        if self.isr.response_primed && tx_ptr == self.tx_bounce.0.as_ptr() as u32 & 0xffff {
+            self.isr.response_primed = false;
+            // SAFETY: the connection caller retains both buffers until stop.
+            return unsafe { self.respond_link(clock, frame, start) };
+        }
+        let primed = self.isr.response_primed && tx_ptr == frame.as_ptr() as u32 & 0xffff;
         if !primed {
             self.isr.response_primed = false;
             // `start` is the RX end; software TX still uses the 120 us lead.
@@ -761,9 +823,9 @@ ch58x_common! {
             self.isr.response_primed = false;
             return Err(Error::InvalidState);
         }
-        // The hardware-sent frame does not raise TX_DONE on the board (run143),
-        // so wait T_IFS plus airtime plus slack from the RX end. `Ok` does not
-        // prove the patched frame went out. The caller stops the engine.
+        // The primed scan response can complete without the standalone
+        // TX_DONE latch. Wait through its airtime before the caller stops the
+        // engine and report the unconfirmed completion.
         let limit = start.wrapping_add(150 + (u32::from(frame[1]) + 10) * 8 + 300);
         while (clock.now_us().wrapping_sub(limit) as i32) < 0 {}
         self.isr.response_primed = false;
