@@ -18,8 +18,8 @@ RAM. A flash-resident advertising loop missed `CONNECT_IND`. `memcpy` and
 6536 bytes of `.bss` in the 2026-12-22 build. The link fails if
 `_stack_start - _ebss` is under 6 KiB. The measured connection frames sum to
 4288 bytes, so a 4 KiB floor was below that sum. `build.rs` passes
-`ram-mem.x` before `link.x`. The previous link succeeded with this ASSERT,
-so LLD resolved `_ebss` and `_stack_start` before evaluating it.
+`ram-mem.x` before `link.x`. On this toolchain the link succeeded with this
+ASSERT.
 
 ## Build and run
 
@@ -40,7 +40,8 @@ probe-rs reset --probe 1a86:8010:2FC58F06B4A9 --chip CH592
 ```
 
 `STATS` is a 65-word counter block. Slots 0-63 match the CH585 peripheral
-runner, except slots 10/11 count accepted `SCAN_REQ` and finished waits.
+runner, except as listed below. Slots 10/11 count accepted `SCAN_REQ` and
+finished waits.
 Slot 61 counts run-limit terminate requests. Slot 62 counts primed
 `respond` waits that returned without a TX completion, on both the
 advertising path and the connection path. Slot 64 counts connection waits
@@ -106,11 +107,18 @@ follow captures decoded 0 connection data packets. Most connection events
 were empty on the board counters. The cause is not located.
 
 Review image, 60 s ELF sha256
-`b33cf35591916014016c590271504a0bda3f470a55ec4dedade8db88faa722a4`, rebuilt
-and flash-verified on 2026-12-25. Build log, identity, and flash verify are
-in the local result directory. `_ebss` `0x20004f90`, `_stack_start`
-`0x20006800`, gap 6256 bytes. The 6 KiB link assert passed. This is not a
-measured stack peak.
+`b33cf35591916014016c590271504a0bda3f470a55ec4dedade8db88faa722a4`. A local
+note records that hash and the symbols `_ebss` `0x20004f90`, `_stack_start`
+`0x20006800`, gap 6256 bytes. The saved run265 flash log is empty, and that
+note is timestamped before commit `6795ea6`. Those files do not show a
+rebuild or a flash verify after that commit. The gap is not a measured
+stack peak. run265 below used this image. A later commit stops the radio
+on a CRC-good oversize receive, so this hash is not that later image.
+
+The image after that stop change rebuilt as ELF sha256
+`c3dc88e18b5352bc1d553180f4525c667239fde202a2f38f3c3f0516f51301fe`.
+`_ebss` and `_stack_start` are unchanged, and the 6 KiB link assert passed.
+That image was not flashed.
 
 run265 on that image: CH592 counted 1 connection, 128 events, 15 received
 PDUs, 15 transmits, 0 late, 8 accepted scan requests, 8 finished scan

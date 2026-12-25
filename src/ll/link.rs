@@ -984,6 +984,10 @@ impl<E: AesEngine> Session<E> {
 /// idle. After a packet, `finish_rx` runs. Its default stops the engine.
 /// A backend that primed a response returns `true` while the engine is still
 /// running; the caller must then `respond` or `stop`.
+///
+/// A CRC-good length above the encrypted maximum returns `Missed` after
+/// `stop`. `finish_rx` may have left a primed engine running, so this path
+/// stops it before returning. A failed stop returns `Stopped`.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1098,7 +1102,12 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
         }
         host.note_rx_oversize();
         host.stat_inc(STAT_INVALID_PDU);
-        return RxResult::Missed;
+        // `finish_rx` leaves a primed engine running. Stop before the miss.
+        return if radio.stop(clock) {
+            RxResult::Missed
+        } else {
+            RxResult::Stopped
+        };
     }
     host.stat_put(STAT_RX_HANDLE_LATENCY, clock.now_us().wrapping_sub(end));
     if !crc_ok {
@@ -2522,9 +2531,11 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 ///
 /// # Safety
 ///
-/// `rx` and `tx` must stay valid and unmodified at the same address until
-/// `stop` confirms idle or the device resets; the radio must not be moved,
-/// reused or dropped in the meantime, and its `stop` must be truthful.
+/// `rx` and `tx` must stay valid at the same address until `stop` confirms
+/// idle or the device resets. A primed backend writes an Empty PDU placeholder
+/// into `tx` and may send it; the CPU replaces that placeholder before T_IFS.
+/// The radio must not be moved, reused or dropped in the meantime, and its
+/// `stop` must be truthful.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     s: &mut Session<E>,
