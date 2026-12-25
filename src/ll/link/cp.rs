@@ -55,9 +55,11 @@ impl<E: AesEngine> CpLink<E> {
     ///
     /// # Safety
     ///
-    /// `rx` and `tx` must stay valid and unmodified at the same address until
-    /// `stop` confirms idle or the device resets; the radio must not be moved,
-    /// reused or dropped in the meantime, and its `stop` must be truthful.
+    /// `rx` and `tx` must stay valid at the same address until `stop` confirms
+    /// idle or the device resets. A primed peripheral backend writes an Empty
+    /// PDU placeholder into `tx` and may send it; the CPU replaces that
+    /// placeholder before T_IFS. The radio must not be moved, reused or
+    /// dropped in the meantime, and its `stop` must be truthful.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn step<H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
         &mut self,

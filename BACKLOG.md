@@ -38,13 +38,13 @@ re-checked 2026-12-22). The package variant and LED/button pins are not yet
 recorded. The older CH592 record naming `F93D8F067E10` is untrusted because
 that probe now maps to CH585.
 
-- **CH592 support status (2026-12-22):** only the RF smoke is board-verified.
+- **CH592 support status (2026-12-25):** RF smoke is board-verified. The connect-only peripheral in `examples/ch592-peripheral` has on-air SCAN_RSP T_IFS samples and firmware-counter connection closes; see that example README. Host and GATT are not started. Previous 2026-12-22 note: only the RF smoke was board-verified.
   `examples/ch592-rf-smoke` built from `main` @ `23fd1c5` (ELF sha256
   `2433b12b…`) printed init/TX/RX markers on SDI, and the nRF sniffer saw
   CRC-valid `ADV_IND` frames with AdvA bytes `c1:ff:ee:00:00:01` named
   `wch592`, mostly on ch37 with only a few on ch38/ch39 (raw records
-  local-only: `local-docs/results/ch592-p1-s0-20261222/`). No CH592
-  connection, Host, GATT, 2M or DLE run exists yet.
+  local-only: `local-docs/results/ch592-p1-s0-20261222/`). That sentence was
+  the 2026-12-22 state. Later connection evidence is in the 2026-12-25 item.
 
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
@@ -1765,10 +1765,7 @@ fixture's fixed 600 µs single-AUX case.
   source got 186 reports / 0 misses (1M) and 181 / 1 (2M), interval 128, last
   0x0f payload matched. Evidence:
   `local-docs/results/ch32v208-parity-20261216/ext-scan/`.
-- [ ] **CH592 has no connection or Host example yet.** The 2026-12-22 RF
-  smoke re-run (see Current baseline) is the only CH592 board evidence;
-  the next step is a single-link peripheral example with an independent
-  T_IFS capture.
+- [ ] **CH592 connection acceptance is incomplete.** `examples/ch592-peripheral` advertises, answers `SCAN_REQ`, and has closed connections in firmware counters. Connection-event T_IFS still has only two 148 us air samples, most events are empty, and the run-limit terminate has not closed a board connection. Host and GATT are not started. See `examples/ch592-peripheral/README.md`.
 - [ ] **CH592/CH573 extended scanning are code-only.** They share the
   controller code but have no extended-scan example or board run; do not infer
   capability from the shared path or the V208 result.

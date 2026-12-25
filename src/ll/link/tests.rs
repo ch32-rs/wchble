@@ -76,6 +76,8 @@ pub(crate) struct FakeRadio {
     /// Report a capture that never completes, to exercise the capture timeout.
     stall_capture: bool,
     stop_ok: bool,
+    /// `finish_rx` leaves the engine running, as a primed backend does.
+    primed: bool,
     stops: Rc<Cell<u32>>,
     channel: u8,
     armed: Option<Window>,
@@ -105,6 +107,7 @@ impl FakeRadio {
             tx_error: None,
             stall_capture: false,
             stop_ok: true,
+            primed: false,
             stops,
             channel: 0,
             armed: None,
@@ -120,6 +123,10 @@ impl FakeRadio {
     /// Makes the next `stop` calls report an unconfirmed idle.
     pub(crate) fn set_stop_ok(&mut self, ok: bool) {
         self.stop_ok = ok;
+    }
+    /// Leave the engine running after RX, as a primed response does.
+    pub(crate) fn set_primed(&mut self, primed: bool) {
+        self.primed = primed;
     }
     pub(crate) fn push(&mut self, window: Window) {
         self.windows.push_back(window);
@@ -245,6 +252,9 @@ impl LinkRadio for FakeRadio {
     fn stop<T: InstantUs>(&mut self, _clock: &T) -> bool {
         self.stops.set(self.stops.get() + 1);
         self.stop_ok
+    }
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
+        self.primed || self.stop(clock)
     }
 }
 
@@ -1185,6 +1195,55 @@ fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
         assert!(h.host.acl_rx.is_empty(), "nothing is delivered");
         assert_eq!(h.host.rx_frames, std::vec![usize::from(air_len) + 2]);
     }
+}
+
+#[test]
+fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
+    for air_len in [252u8, 255] {
+        let mut h = Harness::new();
+        h.radio.set_primed(true);
+        h.radio.push(FakeRadio::frame(std::vec![0x21, air_len]));
+        let stops = h.host.stops.get();
+        let mut arm = [0; 2];
+        // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+        let result = unsafe {
+            receive(
+                &mut h.radio,
+                &h.clock,
+                &mut h.host,
+                &mut h.rx,
+                CONNECT_END + 10_000,
+                FINISH,
+                64,
+                &mut arm,
+            )
+        };
+        assert!(matches!(result, RxResult::Missed), "air_len {air_len}");
+        assert_eq!(h.host.stops.get(), stops + 1, "air_len {air_len} stopped");
+        assert_eq!(h.host.stats[9], 1);
+    }
+
+    let mut h = Harness::new();
+    h.radio.set_primed(true);
+    h.radio.set_stop_ok(false);
+    h.radio.push(FakeRadio::frame(std::vec![0x21, 252]));
+    let stops = h.host.stops.get();
+    let mut arm = [0; 2];
+    // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
+    let result = unsafe {
+        receive(
+            &mut h.radio,
+            &h.clock,
+            &mut h.host,
+            &mut h.rx,
+            CONNECT_END + 10_000,
+            FINISH,
+            64,
+            &mut arm,
+        )
+    };
+    assert!(matches!(result, RxResult::Stopped));
+    assert_eq!(h.host.stops.get(), stops + 1);
 }
 
 /// First CRC-bad completion is late enough that the old `until` has passed

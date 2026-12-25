@@ -117,6 +117,8 @@ const STAT_RX_COMPLETE_LATENCY: usize = 54;
 const STAT_RX_HANDLE_LATENCY: usize = 55;
 const STAT_TX_PRE_LATENCY: usize = 56;
 const STAT_TX_POST_LATENCY: usize = 57;
+/// Primed response waits that returned without a TX completion.
+const STAT_TX_UNCONFIRMED: usize = 62;
 const STAT_SEQUENCE_US: usize = 58;
 const STAT_HANDLED_US: usize = 59;
 const STAT_TERMINATION_EXPIRED: usize = 60;
@@ -151,6 +153,9 @@ pub trait LinkHost {
     fn stat_inc(&mut self, slot: usize);
     fn stat_put(&mut self, slot: usize, value: u32);
     fn stat_get(&self, slot: usize) -> u32;
+    /// Connection `transmit` entry was more than 150 us after the RX end.
+    /// Default ignores it. This is not the DMA patch instant.
+    fn note_tx_entry_late(&mut self) {}
     fn sec_inc(&mut self, slot: usize);
     fn sec_put(&mut self, slot: usize, value: u32);
     fn sec_error(&mut self, reason: u8) {
@@ -968,10 +973,21 @@ impl<E: AesEngine> Session<E> {
 ///
 /// # Safety
 ///
-/// `rx` must stay valid, unmodified and exclusively owned until `stop`
-/// confirms idle or the device resets: the CPU must not read or write it
-/// while the window may be active. The radio must not be moved, reused or
-/// dropped in the meantime, and its `stop` must be truthful.
+/// `rx` must stay valid and exclusively owned until `stop` confirms idle or
+/// the device resets. After `RX_DONE` the CPU may read `rx`. A primed backend
+/// may still be sending, so the caller must not reuse `rx` as a DMA target
+/// until `stop`. The radio must not be moved, reused or dropped in the
+/// meantime, and its `stop` must be truthful.
+///
+/// If the deadline has already passed, `receive` returns `Missed` without
+/// arming and without stopping. On a later miss, `stop` runs and `true` means
+/// idle. After a packet, `finish_rx` runs. Its default stops the engine.
+/// A backend that primed a response returns `true` while the engine is still
+/// running; the caller must then `respond` or `stop`.
+///
+/// A CRC-good length above the encrypted maximum returns `Missed` after
+/// `stop`. `finish_rx` may have left a primed engine running, so this path
+/// stops it before returning. A failed stop returns `Stopped`.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1060,7 +1076,8 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
             };
         }
     };
-    let stopped = radio.stop(clock);
+    // A backend with a primed response keeps running until the caller stops.
+    let stopped = radio.finish_rx(clock);
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
     radio.diag_save_poll_gap(poll_max, poll_samples);
     if !stopped {
@@ -1085,7 +1102,12 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
         }
         host.note_rx_oversize();
         host.stat_inc(STAT_INVALID_PDU);
-        return RxResult::Missed;
+        // `finish_rx` leaves a primed engine running. Stop before the miss.
+        return if radio.stop(clock) {
+            RxResult::Missed
+        } else {
+            RxResult::Stopped
+        };
     }
     host.stat_put(STAT_RX_HANDLE_LATENCY, clock.now_us().wrapping_sub(end));
     if !crc_ok {
@@ -1126,10 +1148,19 @@ pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     // The command deadline is platform-specific and must be calibrated on air.
     // SAFETY: `tx_basic` completes the DMA or starts none on `Late`; on any
     // other error the caller keeps `frame` alive past `stop`, see above.
-    let result = unsafe { radio.tx_basic(clock, frame, 0, Some(end.wrapping_add(120))) };
+    let result = unsafe { radio.respond(clock, frame, end.wrapping_add(radio.response_lead_us())) };
     host.stat_put(STAT_TX_POST_LATENCY, clock.now_us().wrapping_sub(end));
     match result {
-        Ok(()) => host.stat_inc(STAT_TX_OK),
+        Ok(()) => {
+            host.stat_inc(STAT_TX_OK);
+            // Primed CH592 send: Ok means the wait ended, not that TX was seen.
+            if radio.response_unconfirmed() {
+                host.stat_inc(STAT_TX_UNCONFIRMED);
+                if host.stat_get(STAT_TX_PRE_LATENCY) > 150 {
+                    host.note_tx_entry_late();
+                }
+            }
+        }
         Err(crate::Error::Late) => host.stat_inc(STAT_TX_LATE),
         Err(_) => host.stat_inc(STAT_TX_ERR),
     }
@@ -1178,9 +1209,15 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 ///
 /// # Safety
 ///
-/// `rx` and `tx` must stay valid and unmodified at the same address until
-/// `stop` confirms idle or the device resets; the radio must not be moved,
-/// reused or dropped in the meantime, and its `stop` must be truthful.
+/// `rx` and `tx` must stay valid at the same address until `stop` confirms
+/// idle or the device resets. A primed backend lets the CPU write `tx` after
+/// `RX_DONE`, before T_IFS. The radio must not be moved, reused or dropped in
+/// the meantime, and its `stop` must be truthful.
+///
+/// After `receive` returns a packet, a primed backend may still be running.
+/// `respond` then waits out the hardware send; `Ok` is not a TX completion,
+/// and the link still advances SN/NESN. `EventEnd::Close` leaves the stop to
+/// `close_session`. `EventEnd::Stopped` means a stop did not confirm idle.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1268,6 +1305,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             .unwrap_or_else(|| s.conn.rx_complete_allowance_us() + 64);
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_begin_snapshot(event == 0 && first_exchange);
+        // A primed backend writes the placeholder; the real PDU replaces it.
+        // SAFETY: `tx` is the connection DMA buffer and stays put until stop.
+        unsafe { radio.prime_link_response(&mut tx.0) };
         // SAFETY: forwarded from this unsafe entry point's caller.
         let rx_result = unsafe {
             receive(
@@ -1340,6 +1380,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // §4.5.6: a second consecutive CRC error closes the event without
             // another response.
             if consecutive_crc >= 2 {
+                if !radio.stop(clock) {
+                    return EventEnd::Stopped;
+                }
                 break;
             }
             // §4.5.1: answer the first CRC-error packet with a retransmission
@@ -1389,6 +1432,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if payload.len() > host.rx_payload_limit().min(MAX_ENCRYPTED) {
             host.note_bad_pdu(header, payload.len());
             host.stat_inc(STAT_INVALID_PDU);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
             break;
         }
         note_rx_pdu(s, payload.len());
@@ -1421,6 +1467,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if outcome.status == RxStatus::Invalid {
             host.note_bad_pdu(header, payload.len());
             host.stat_inc(STAT_INVALID_PDU);
+            if !radio.stop(clock) {
+                return EventEnd::Stopped;
+            }
             break;
         }
         let acknowledged_acl = if outcome.tx_acked {
@@ -2482,9 +2531,11 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 ///
 /// # Safety
 ///
-/// `rx` and `tx` must stay valid and unmodified at the same address until
-/// `stop` confirms idle or the device resets; the radio must not be moved,
-/// reused or dropped in the meantime, and its `stop` must be truthful.
+/// `rx` and `tx` must stay valid at the same address until `stop` confirms
+/// idle or the device resets. A primed backend writes an Empty PDU placeholder
+/// into `tx` and may send it; the CPU replaces that placeholder before T_IFS.
+/// The radio must not be moved, reused or dropped in the meantime, and its
+/// `stop` must be truthful.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     s: &mut Session<E>,

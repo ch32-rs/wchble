@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "ch592-peripheral"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+# 360 s finite run instead of 60 s.
+long-run = []
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = [
+    "ch592",
+    "rt",
+    "memory-x",
+    "highcode",
+], default-features = false }
+wchble = { path = "../..", features = ["ch592", "controller"] }
+qingke-rt = { version = "0.8.4", features = ["highcode"] }
+panic-halt = "1.0"
+static_cell = "2.1"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+
+[profile.release]
+strip = false
+lto = true
+opt-level = "s"
