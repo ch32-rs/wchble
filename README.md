@@ -30,8 +30,7 @@ with per-chip evidence grades. The
 [support matrix](docs/support-matrix.md) summarizes chip hardware, EVT library
 families, capability grades, and product-readiness tiers.
 
-CH57x bring-up uses **CH573**. Verify the target before flashing.
-Verify the target and probe before a hardware session.
+CH57x bring-up uses **CH573**. Verify the target and probe before flashing.
 
 RF backends (cfg-per-family under `src/rf/family/`):
 
@@ -39,11 +38,21 @@ RF backends (cfg-per-family under `src/rf/family/`):
 | --- | --- |
 | `ch32v208` | DevInit/cal + channel/shut/tx_basic/rx_basic/ISR (open `wch_rf`); [on-target RF smoke](examples/ch32v208-rf-smoke/README.md) records a 2026-11-08 run; `LinkRadio` backend drives the shared link engine in [`examples/ch32v208-ble`](examples/ch32v208-ble) — advertising, SCAN_RSP and one accepted connection verified on air (2026-12-05, Android and macOS peers, nRF sniffer T_IFS 150 µs) |
 | `ch572` | CH5xx map + unique new-table constants (`0x64` / `0x16000F`); MMIO TBD |
-| `ch573` | DevInit/cal + DMA-block TX/RX; **DMA window `@0x20004000..0x20008000`**; **ADV TX verified on air** (`examples/ch573-rf-smoke`); **legacy broadcaster** `ADV_IND` 37/38/39 with 20 ms + advDelay, verified by nRF sniffer and macOS scan (`examples/ch573-adv`); 10-level TX power (`TxPower` / `set_tx_power`, applied by `init()`); **ADV RX verified byte-exact** against a known transmitter + RSSI, served by the real LLE IRQ (`install_ble_irq`, PFIC VTF slots 2/3), with the vendor CRC verdict (`BB+0x38` bit5, the `ble_ll_chkcrc` predicate) in `Done { crc_ok }` (`examples/ch573-rx-smoke`); **passive observer** (37/38/39, 15 ms windows, no TX) (`examples/ch573-observer`); [single-link Central with Trouble GATT discovery, read, write and reconnect](examples/ch573-central/README.md) verified against CH582 on LE 1M; [1M Direct Test Mode](examples/ch573-dtm/README.md), [unencrypted HID keyboard with BlueZ Report and Boot tests](examples/ch573-hid-keyboard/README.md), [124-octet DLE and local RPA with connection filtering](examples/ch573-trouble-adv/README.md#dle-and-privacy-on-18-kib); 2026-11-29 same-board vendor A/B (vendor library linked into Rust, diagnostic-only) identified and closed an RX driver gap: preserving `RFCTRL.SHUT` in channel program and using `BB_DevInit` OR `0x0100_8000` restores focus RSSI from ~−89 dBm to ~−60 dBm, matching vendor/sniffer (~−62/~−61) |
+| `ch573` | LE 1M with 18 KiB SRAM and DMA at `0x20004000..0x20008000`. Verified [advertising](examples/ch573-adv), [passive scanning](examples/ch573-observer), [Peripheral GATT and reconnect](examples/ch573-trouble-adv/README.md#reconnect-checks), [single-link Central](examples/ch573-central/README.md), [1M DTM](examples/ch573-dtm/README.md) and [unencrypted HID keyboard](examples/ch573-hid-keyboard/README.md). Separate P5 images verify [124-octet DLE](examples/ch573-trouble-adv/README.md#dle-response-timing) and [volatile RPA/FAL](examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering). [Trouble SMP and bonding](examples/ch573-trouble-adv/README.md#smp-stack-audit) are `SRAM-limited`. |
 | `ch583` | iSLER-based polling RF init/cal + LE 1M/2M TX/RX — **verified on CH582M** ([RF smoke](examples/ch582-rf-smoke)); LE 1M/2M, LESC bonding, RPA/FAL privacy, 251-byte DLE, CSA #2, 10/10 bonded reconnect (`TX_LATE = 1` / `1,514` events, `SUPV = 0`, `errors = 0`), and a 1,800 s sustained encrypted run verified on CH582M against Linux BlueZ ([Trouble GATT](examples/ch582-trouble-gatt/README.md)), plus dual-board DTM, extended/periodic adv & scan/sync, central GATT, and supervision-timeout recovery ([support matrix](docs/support-matrix.md)) |
 | `ch585` | DevInit/cal + channel/shut/tx_basic/rx_basic (carved CH585EVT lib) — **verified on air** (`examples/ch585-rf-smoke`) |
 | `ch592` | DevInit/cal + channel/shut/tx_basic/rx_basic — **RF smoke verified on air** 2026-12-22 (`examples/ch592-rf-smoke`). Connect-only peripheral [`examples/ch592-peripheral`](examples/ch592-peripheral/README.md): SCAN_RSP T_IFS 147–148 us on air; connection close seen in firmware counters on 2026-12-25. [`examples/ch592-trouble-adv`](examples/ch592-trouble-adv/README.md) runs a Trouble Host GATT server on the `small-ram` path; LE 1M connections and GATT reads/writes were board-verified with a CH585 central and an Android peer (PR #67, merged 2026-12-27). [`examples/ch592-ext-scan`](examples/ch592-ext-scan/README.md) adds passive extended scanning, AUX follow and periodic sync, board-verified on 1M/2M secondary (2026-12-28). LE 2M connections, DLE, secure/privacy, central role, active extended scan and AUX chains remain unverified on CH592 |
 | `ch595` | Near-CH585 tables without `nCO2522` (`0x84` highs); MMIO TBD |
+
+CH573 RF checks cover [TX](examples/ch573-rf-smoke) and
+[byte-exact RX](examples/ch573-rx-smoke) with RSSI and the hardware
+CRC verdict (`BB+0x38` bit 5). The LLE IRQ uses `install_ble_irq` and
+PFIC VTF slots 2/3. The driver applies ten `TxPower` levels via
+`set_tx_power` at initialization. A same-board vendor comparison on
+2026-11-29 traced weak RSSI to channel programming and baseband setup.
+Preserving `RFCTRL.SHUT` and setting `0x0100_8000` in `BB_DevInit`
+restored RSSI from about −89 to −60 dBm, matching the vendor and sniffer
+readings within a few dB.
 
 Uncertain fields are tagged `UNCERTAIN` / `Certainty::*` for silicon debug.
 

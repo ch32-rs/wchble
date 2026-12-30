@@ -1529,6 +1529,20 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     }
     // Once inside the Host guard, stay in this tight RF wait like P3.
     let prepare = s.conn.rx_start_us().wrapping_sub(100);
+    // On CH573, staging a Host ACL and copying a long fragment after RX
+    // misses the response deadline. Use the existing pending slot while
+    // there is still at least 100 us of idle time before RF preparation.
+    // Leave fragmentation, control priority and SN ownership to the usual
+    // post-RX path. Encryption has its own prefetch and counter rules.
+    #[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+    if s.link.tx_max_payload() > LL_LEGACY_PAYLOAD
+        && !encryption_supported(s)
+        && !s.pending_host.is_active()
+        && host.has_tx_acl()
+        && !reached(clock.now_us().wrapping_add(100), earlier(prepare, expires))
+    {
+        stage_next_host_acl(host, &mut s.pending_host);
+    }
     while !reached(clock.now_us(), prepare) {
         let now = clock.now_us();
         if reached(now, expires) {

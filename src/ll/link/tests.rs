@@ -1402,6 +1402,57 @@ fn bad_crc_retransmits_the_outstanding_pdu_and_acks_only_once() {
     assert_eq!(h.host.acked, std::vec![tag]);
 }
 
+#[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+#[test]
+fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
+    let mut h = Harness::new_at(u32::MAX - 500);
+    let tag = crate::hci::connection::test_tag(0, 1, 8);
+    let mut acl = queued_data_acl(tag);
+    acl.len = 124;
+    acl.bytes[..124].fill(0x5a);
+    h.host.acl_tx.push_back(acl);
+    h.session.link.set_max_payloads(124, 124);
+
+    // No RX means the only opportunity to stage is before the window.
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.session.pending_host.is_active());
+    assert!(!h.session.link.has_outstanding());
+    assert!(h.host.acked.is_empty());
+
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(&h.radio.sent[0][2..], &[0x5a; 124]);
+    assert!(h.host.acked.is_empty());
+    assert_eq!(h.host.diag_tx.len(), 1);
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.acked, std::vec![tag]);
+}
+
+#[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+#[test]
+fn dle_prefetch_skips_short_guards_and_encryption_capable_sessions() {
+    for encrypted in [false, true] {
+        let mut h = Harness::new_with_features([u8::from(encrypted), 0, 0, 0, 0, 0, 0, 0]);
+        h.session.link.set_max_payloads(124, 124);
+        let tag = crate::hci::connection::test_tag(0, 1, 8);
+        h.host.acl_tx.push_back(queued_data_acl(tag));
+        if !encrypted {
+            h.clock
+                .now
+                .set(h.session.conn.rx_start_us().wrapping_sub(150));
+        }
+        h.radio.push(FakeRadio::missed());
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+        assert!(!h.session.pending_host.is_active());
+        assert_eq!(h.host.acl_tx.len(), 1);
+    }
+}
+
 #[test]
 fn host_tx_diag_reports_the_packet_once_and_not_as_rx() {
     let mut h = Harness::new();

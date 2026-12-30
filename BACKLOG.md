@@ -252,11 +252,16 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   trial left 1,352 bytes. With one bond slot, Trouble LESC and Legacy-enabled
   builds left 4,112 and 4,064 bytes. Their individual pairing frames
   required 5,568 and 5,680 bytes. Linking DataFlash storage reduced the
-  gaps to 2,288 and 2,240 bytes. These are link-only results.
+  gaps to 2,288 and 2,240 bytes. The [SMP stack audit](examples/ch573-trouble-adv/README.md#smp-stack-audit)
+  found global `z` reduced the single frame to 1,936 bytes. The nested
+  paths still need 6,224 and 6,448 bytes against gaps of 4,232 and 4,184.
+  Even the no-GATT probes overflow the budget. These are link-only results.
   Reduce SMP stack usage before testing encryption, pairing, persistent
   bonds, peer IRK resolution and desktop HID integration on air.
-- [ ] Investigate six late replies and six retransmissions over the two
-  bounded DLE links. Sustained throughput remains open.
+- [x] [Bounded DLE response timing](examples/ch573-trouble-adv/README.md#dle-response-timing).
+  Moving ACL staging before RX reduced six late starts in two BlueZ
+  cycles to zero across two six-cycle runs. Each run had two retries.
+- [ ] Characterize residual retries and sustained DLE throughput.
 - [x] **P5 reconnect and budget expiry on Linux BlueZ (2026-12-30).**
   nRF Sniffer showed unacknowledged late replies preceding supervision
   timeout. SRAM polling and copying reduced the response delay. BlueZ
@@ -483,7 +488,8 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
   & `.highcode` `respond()` (PR #81); 1P+1C `SRAM-limited` (PR #79); CH583M
   validation deferred.
 - **CH573:** RF smoke; Observer; P3b SCAN_REQ; P4 single-hold; P5 Trouble
-  GATT (paused).
+  GATT, single-link Central, 1M DTM, unencrypted keyboard, bounded DLE and
+  volatile privacy. See the [remaining gates](#ch573).
 - **Issue #9:** A1/A2/B1–B5/B7–B10 closed; B6/B6b residues are active above.
 - **X6b boot manager + A/B slots:** PR #31; X6c secure DFU deferred (slot
   size).

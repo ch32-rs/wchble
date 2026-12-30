@@ -1,4 +1,10 @@
-//! CH573 BLE IP bases, DevInit tables from EVT, and DMA-block TX/RX bring-up.
+//! CH573 LE 1M radio for advertising, scanning, single-link Peripheral
+//! and Central events, and Direct Test Mode.
+//!
+//! The shared link loop schedules the response from the RX timestamp.
+//! The start deadline and the length-dependent TX completion timeout
+//! are separate. Bounded DLE stages Host data before RX in `ll::link`.
+//! The P5 example documents the measured 124-octet limit and SRAM budget.
 //!
 //! Tables recovered from `CH573EVT/EXAM/BLE/LIB/libCH57xBLE.a`
 //! (`lle.o` / `bb.o` / `rfend.o` / `dma.o` / `ip.o` / `rf_fh.o`).
@@ -12,7 +18,7 @@
 //! - IRQs BB=`BLEB`=20, LLE=`BLEL`=21 (PAC / vector table)
 //!
 //! Hard constraint: SRAM is only `0x2000_3800..0x2000_8000` (18 KiB), and DMA
-//! reaches just the high half (`0x2000_4000..0x2000_8000`) because pointer
+//! reaches just the high 16 KiB (`0x2000_4000..0x2000_8000`) because pointer
 //! registers keep the low 14 bits. Low-SRAM buffers alias and read back
 //! garbage.
 
@@ -167,7 +173,7 @@ impl TxPower {
     }
 }
 
-/// CH573 radio — DevInit + DMA-block TX/RX (V208-shaped MODE words).
+/// CH573 LE 1M backend with a separate DMA block and timed link responses.
 #[derive(Debug)]
 pub struct Ch573Radio {
     channel: Channel,

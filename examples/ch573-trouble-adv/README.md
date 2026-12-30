@@ -495,9 +495,9 @@ read-back cycles on one boot. nRF Sniffer saw the following on both links.
 - A 117-byte read result occupied a 122-byte LL payload. The write and
   notification each occupied one 124-byte LL payload. BlueZ checked the
   bytes and the retained value on reconnect. Both links ended with `0x13`.
-- The board recorded no TX errors or supervision timeouts. Six late replies
-  and six local retransmissions remain. This run measures interoperability
-  only. Sustained throughput and ATT queued writes remain untested.
+- The board recorded no TX errors or supervision timeouts. This initial run
+  recorded six late replies and six local retransmissions. Sustained
+  throughput and ATT queued writes remain untested.
 
 A long application value can also pass via 27-byte fragmentation. Check
 the actual LL lengths. The feature bitmap must reach both SoftRunner and
@@ -505,6 +505,35 @@ the new session. After enabling that exchange, a fixed 500 µs wait for
 TX completion cut off a 122-byte LL payload (1,056 µs on LE 1M).
 Seven bad-CRC responses coincided with seven TX errors and a supervision
 timeout. The CH573 driver now allows another 8 µs per octet above 37.
+
+### DLE response timing
+
+With firmware built from `038a7f1`, two BlueZ cycles reproduced six
+`TX_LATE` events. In both the original capture and the repeat, nRF
+Sniffer saw the Central repeat an empty poll with unchanged SN and
+NESN before each of four 122-byte read responses and two 124-byte
+notifications. The first attempt missed the radio start deadline.
+The link counts another attempt at the outstanding PDU as a retry
+even when the first attempt never went on air.
+
+Previously the response window included both staging the Host ACL
+and copying the long LL fragment. The `ch573-dle` Peripheral now stages
+one queued ACL into the existing pending slot before RX when TX length
+exceeds 27 and more than 100 µs remain before preparation and expiry.
+The normal post-RX path chooses control traffic, fragments and sequence
+numbers and retains the HCI credit until ACK. Sessions advertising
+encryption skip this optimization. The radio start deadline, late
+tolerance and TX completion timeout are unchanged.
+
+Two runs of six BlueZ cycles with a reset between runs passed all 12
+read, subscribe, write, notification, read-back and disconnect checks.
+Each run recorded zero late starts, TX errors and supervision timeouts,
+six termination ACKs and two local retries. The captures do not
+establish a cause for every retry. The sniffer followed five links in
+the first run and all six in the second. In the second run all 12 long
+read responses and six notifications followed their polls by 150–152 µs
+without a repeated poll. All six writes used one 124-octet LL payload.
+The DLE stack watermark stayed at 3,396 bytes in both runs.
 
 ### Volatile privacy and filtering
 
@@ -599,6 +628,68 @@ a 76-byte single-record payload buffer. The Flash driver increased
 configurations are `SRAM-limited`. Encrypted RF, Just Works pairing,
 bond save/reload and encrypted reconnect remain unverified. The
 measurements do not rule out a different SMP implementation.
+
+### SMP stack audit
+
+On 2026-12-31 the P5 sizing build used Rust 1.95.0, the CI-pinned
+Trouble sources unchanged and the one-slot configuration above. The
+release profile already uses fat LTO and separate Host RX, TX and control
+tasks. Setting only `codegen-units = 1` at `opt-level = "s"` left the
+same gaps. LLVM reported 5,504 and 5,616 bytes for `Pairing::handle_input`
+in these builds. The original release prologues subtract
+`0x7f0 + 0x800 + 0x5d0` and `0x7f0 + 0x800 + 0x640` from SP.
+
+Setting **global** `opt-level = "z"` with one codegen unit reduced that
+frame to `0x790` (1,936 bytes) for both feature sets. It moved substantial
+work into callees. The following sizes include only the frames on one
+nested Secure Connections path, in bytes.
+
+| Global z, one codegen unit | Static | Stack gap | Nested frames | Shortfall |
+| --- | ---: | ---: | ---: | ---: |
+| LESC | 14,200 | 4,232 | 6,224 | 1,992 |
+| Legacy enabled | 14,248 | 4,184 | 6,448 | 2,264 |
+| LESC without GATT | 13,216 | 5,216 | 6,192 | 976 |
+| Legacy enabled without GATT | 13,264 | 5,168 | 6,416 | 1,248 |
+| LESC without GATT, split RX poll and reduced diagnostics | 13,032 | 5,400 | 6,272 | 872 |
+| Legacy enabled with the same reductions | 13,080 | 5,352 | 6,496 | 1,144 |
+| LESC plus storage probe | 16,008 | 2,424 | 6,224 | 3,800 |
+| Legacy enabled plus storage probe | 16,056 | 2,376 | 6,448 | 4,072 |
+
+The no-GATT builds remove the attribute server and keep a minimal
+advertise, accept and connection event loop. The split test puts
+`RxRunner::run` polling behind an out-of-line function and keeps six
+words each of P5 and link diagnostics. The outer 64-byte poll still
+calls a 1,232-byte or 1,440-byte inner poll.
+
+For the frame audit, emit `.stack_sizes` with the diagnostic rustc flag
+`-Zemit-stack-sizes`. Inspect `llvm-readelf --stack-sizes --demangle`
+and cross-check the non-tail calls with `llvm-objdump -d -C`. The LESC
+GATT path contains these frames.
+
+```text
+Host RX task poll                  1248
+  Pairing::handle_l2cap_command      80
+    Pairing::handle_input          1936
+      peripheral::handle_dhkey_ea   288
+        DHKey::f5                  1408
+          f5 closure                464
+            Aes128Cmac::finalize     32
+              CMAC driver finalize  160
+                software AES        192
+                  Aes128::new       416
+```
+
+The Legacy-enabled binary still accepts Secure Connections and retains
+this path, with 1,456 bytes in the poll and 304 in `handle_dhkey_ea`.
+A Legacy-only exchange may take a different path. Even excluding
+the entire outer poll leaves 4,976 bytes on the LESC GATT path.
+The pinned Embassy AES-128 CMAC context reserves 432 bytes on RV32.
+A smaller driver state alone cannot shrink that interface.
+
+These are static call-path sums before executor entry and interrupts.
+No tested profile provides enough space to run SMP safely. A smaller
+upstream pairing or crypto call path is worth investigating before RF
+pairing tests. Keep the normal linker guard enabled.
 
 ## Limits
 
