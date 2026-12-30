@@ -2906,7 +2906,7 @@ fn advance_one_publishes_a_queued_connection_update() {
 
     let mut link = SessionLink::new(h.session);
     let next = link.session.event_counter().wrapping_add(1);
-    link.session.update_instant = Some(next);
+    link.session.update_instant = Some((next, true));
     link.session.update_report = None;
     link.advance_one().unwrap();
     assert_eq!(link.session.event_counter(), next);
@@ -4550,7 +4550,7 @@ fn deferred_connection_update_commits_when_event_skipped() {
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.session.conn.event_counter(), 1);
-    assert_eq!(h.session.update_instant, Some(6));
+    assert_eq!(h.session.update_instant, Some((6, true)));
 
     // Jump the clock across Instant 6 so `step_inner`'s missed-event catch-up
     // advances over the update Instant without running `run_event`.
@@ -4601,10 +4601,23 @@ fn connection_update_at_current_instant_notifies_host_immediately() {
 #[test]
 fn anchor_point_move_does_not_notify_host() {
     let mut h = Harness::new();
+    h.session.control.local_features[0] |= 1 << crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ;
     h.radio.push(FakeRadio::frame(std::vec![
         3, 12, 0, 1, 2, 0, 24, 0, 0, 0, 200, 0, 6, 0
     ]));
     h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.session.update_instant, Some((6, false)));
+
+    // Overlapping Host update must be blocked until the silent anchor move's Instant lands.
+    h.host.update_request = Some((24, 40, 0, 200));
+    let now = h.clock.now();
+    assert_eq!(
+        super::service_update(&mut h.host, &mut h.session, now),
+        None
+    );
+    assert!(!h.session.control.conn_param_busy());
+
     for _ in 0..200 {
         assert_eq!(h.step(FINISH), Control::Continue);
         if h.session.conn.event_counter() >= 7 {
@@ -4659,7 +4672,7 @@ fn skipped_update_instant_after_supervision_expiry_does_not_notify_host() {
     ]));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
-    assert_eq!(h.session.update_instant, Some(6));
+    assert_eq!(h.session.update_instant, Some((6, true)));
 
     // Jump past both supervision timeout (200 * 10 ms = 2s) and Instant 6.
     let expired = h

@@ -730,7 +730,7 @@ pub struct Session<E: AesEngine> {
     /// End the link once the control PDU in `pending_control` is acknowledged.
     terminate_after_control: Option<u8>,
     terminate_requested: Option<u8>,
-    update_instant: Option<u16>,
+    update_instant: Option<(u16, bool)>,
     /// Status plus the live interval/latency/timeout for the Host's LE
     /// Connection Update Complete, held until the bridge accepts it.
     update_report: Option<(u8, u16, u16, u16)>,
@@ -876,7 +876,7 @@ impl<E: AesEngine> Session<E> {
         conn: &PeripheralConnection,
         prev: ConnectParams,
         host_initiated: bool,
-        update_instant: &mut Option<u16>,
+        update_instant: &mut Option<(u16, bool)>,
         update_report: &mut Option<(u8, u16, u16, u16)>,
         payload: &[u8],
     ) {
@@ -887,34 +887,37 @@ impl<E: AesEngine> Session<E> {
         let latency = u16::from_le_bytes([payload[6], payload[7]]);
         let timeout = u16::from_le_bytes([payload[8], payload[9]]);
         let instant = u16::from_le_bytes([payload[10], payload[11]]);
-        if !host_initiated
-            && (interval, latency, timeout) == (prev.interval, prev.latency, prev.timeout)
-        {
-            return;
-        }
+        let notify = host_initiated
+            || (interval, latency, timeout) != (prev.interval, prev.latency, prev.timeout);
         if instant == conn.event_counter() {
             *update_instant = None;
-            *update_report = Some((
-                0,
-                conn.params.interval,
-                conn.params.latency,
-                conn.params.timeout,
-            ));
+            if notify {
+                *update_report = Some((
+                    0,
+                    conn.params.interval,
+                    conn.params.latency,
+                    conn.params.timeout,
+                ));
+            }
         } else {
-            *update_instant = Some(instant);
+            *update_instant = Some((instant, notify));
         }
     }
 
     /// Publish a queued Connection Update once its instant has passed.
     fn report_update_instant(&mut self) {
-        if self.update_instant == Some(self.conn.event_counter()) {
-            self.update_instant = None;
-            self.update_report = Some((
-                0,
-                self.conn.params.interval,
-                self.conn.params.latency,
-                self.conn.params.timeout,
-            ));
+        if let Some((instant, notify)) = self.update_instant {
+            if instant == self.conn.event_counter() {
+                self.update_instant = None;
+                if notify {
+                    self.update_report = Some((
+                        0,
+                        self.conn.params.interval,
+                        self.conn.params.latency,
+                        self.conn.params.timeout,
+                    ));
+                }
+            }
         }
     }
 
