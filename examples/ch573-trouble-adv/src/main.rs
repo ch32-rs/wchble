@@ -388,7 +388,7 @@ async fn controller_task(
     let mut was_enabled = false;
     let mut adv_len = 0usize;
     let mut session: Option<Session<Aes128>> = None;
-    // Per-connection budget; `P5_BUDGET_SECS` shortens it for deadline runs.
+    // Per-connection budget; `P5_BUDGET_SECS` allows a 31-minute hold budget.
     let mut finish = 0u32;
     // Terminate starts one supervision window before `finish`, so the peer
     // sees LL_TERMINATE_IND instead of waiting out its own timeout.
@@ -909,7 +909,7 @@ const fn parse_budget_secs(value: Option<&str>) -> u32 {
         secs = secs * 10 + (bytes[i] - b'0') as u32;
         i += 1;
     }
-    assert!(secs > 0 && secs <= 30 * 60, "P5_BUDGET_SECS range");
+    assert!(secs > 0 && secs <= 31 * 60, "P5_BUDGET_SECS range");
     secs
 }
 

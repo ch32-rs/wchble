@@ -31,7 +31,7 @@ ASSERT(_stack_end + (SIZEOF(.dma_buffer) ? 0x1200 : 0x1100) <= _stack_start,
     .unwrap();
     println!("cargo:rustc-link-arg-bins=-T{}", script.display());
     println!("cargo:rerun-if-changed=build.rs");
-    // Diagnostic only: shorten the per-connection budget (seconds).
+    // Diagnostic only: override the per-connection budget (seconds).
     println!("cargo:rerun-if-env-changed=P5_BUDGET_SECS");
     if let Ok(secs) = std::env::var("P5_BUDGET_SECS") {
         println!("cargo:rustc-env=P5_BUDGET_SECS={secs}");

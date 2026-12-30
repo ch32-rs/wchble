@@ -1376,8 +1376,14 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
 /// device resets. The radio must not be moved, reused or dropped in the
 /// meantime (an internal TX bounce may be the DMA source), and its `stop`
 /// must be truthful.
-#[cfg_attr(highcode_tx_carveout, link_section = ".highcode")]
-#[inline(never)]
+// On CH573 the RX stop runs on the response path. Spend the wrapper's
+// SRAM on that stop and keep the timed radio command in .highcode.
+#[cfg_attr(
+    all(highcode_tx_carveout, not(ch573_poll_ram)),
+    link_section = ".highcode"
+)]
+#[cfg_attr(ch573_poll_ram, inline(always))]
+#[cfg_attr(not(ch573_poll_ram), inline(never))]
 pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
     clock: &C,

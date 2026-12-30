@@ -2102,8 +2102,8 @@ impl LinkRadio for Ch573Radio {
     }
 
     #[cfg_attr(
-        // Same SRAM budget note as `rx_basic`: stop is post-TX cleanup.
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        // finish_rx calls stop before the link layer can read a new PDU.
+        any(ch573_poll_ram, all(target_arch = "riscv32", not(feature = "small-ram"))),
         link_section = ".highcode"
     )]
     #[inline(never)]
