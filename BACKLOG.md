@@ -229,22 +229,26 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   (`16,329 B` `.data+.bss` + `>16,976 B` stack) and is gated off as
   `SRAM-limited` on CH582's 32 KiB SRAM.
 
-### CH573 (paused)
+### CH573
 
-Work is paused. Two open Basic Peripheral items remain:
+Two Basic Peripheral items remain open:
 
 - [ ] **Intermittent connection failures, disconnect panics, reconnect and
   deadline expiry.** Causes of intermittent failures and historical
   disconnect panics are unknown; reconnect and deadline expiry remain
   unverified. 2026-12-22 host tests on Trouble `3aa6fd2` cover
   `Connection::next()` / `GattConnection::next()` across disconnect without
-  panic, but do not close the board gap. Evidence notes:
-  `local-docs/results/ch573-p5-next-20261222/` (local).
+  panic. On 2026-12-30 two Linux BlueZ discovery runs against the
+  `70ed723` baseline ended in supervision timeout (`0x08`). One recorded
+  15 late responses. Correlate connection captures with the board counters
+  before changing RF timing. The [P5 reconnect checks](examples/ch573-trouble-adv/README.md#reconnect-checks)
+  separate Host slot reuse from over-the-air retries.
 - [ ] **Host notification after an unconfirmed stop (`StopTimeout`).** Since
   `91387c3` the example parks on an unconfirmed stop (shared stop-confirm
-  rule). Review fixes notify the Host with Disconnection Complete `0x1f` and
-  are host-tested; the path has not been observed on hardware and is not
-  board-injectable with the current stop hook. See
+  rule). The 2026-12-30 `host-self-test` image on CH573 delivered
+  Disconnection Complete `0x1f` to Trouble and parked after flushing the
+  queue. The test injected the controller decision at the bridge. An actual
+  RF stop timeout remains unobserved. See
   [CH573 P4 / P5 notes](#ch573-p4--experimental-delivery-and-remaining-acceptance).
 
 ---
@@ -417,7 +421,7 @@ follow-ups and no longer block P4; they are summarized under Deferred.
 **P5 (started 2026-12-05):** Host example `examples/ch573-trouble-adv` —
 macOS and Android GATT discover/read/write/notify board-verified
 (2026-12-17/18). Android advertisement visibility root cause was SCAN_RSP
-(2026-12-18). Active open items are the two CH573 gates above. Work paused.
+(2026-12-18). The two CH573 gates above track the remaining work.
 
 ---
 

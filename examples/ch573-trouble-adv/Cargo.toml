@@ -6,6 +6,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# On-board synthetic peer. Exercises the Host without transmitting.
+host-self-test = []
+
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = [
     "ch573",

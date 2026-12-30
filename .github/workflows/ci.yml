@@ -120,6 +120,9 @@ jobs:
           - example: ch573-peripheral
           - example: ch573-trouble-adv
             trouble: true
+          - example: ch573-trouble-adv
+            trouble: true
+            features: host-self-test
           - example: ch582-peripheral
             trouble: true
           - example: ch582-peripheral

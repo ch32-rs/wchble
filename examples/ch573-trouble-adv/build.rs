@@ -19,11 +19,13 @@ fn main() {
 ASSERT(SIZEOF(.dma_buffer) == 0 || ADDR(.dma_buffer) >= ORIGIN(RAM) + LENGTH(RAM) - 0x4000,
        "dma_buffer below CH573 DMA window (0x2000_4000)")
 ASSERT(SIZEOF(.dma_buffer) <= 0x800, "dma_buffer exceeds reserved 0x800")
-ASSERT(SIZEOF(.highcode) == 0 || _highcode_vma_end <= ADDR(.dma_buffer) - 0x800,
-       "highcode leaves no stack below dma_buffer")
-ASSERT(ADDR(.uninit) + SIZEOF(.uninit) <= ADDR(.dma_buffer) - 0x1200,
-       "static RAM leaves less than 0x1200 bytes for stack")
 _stack_start = SIZEOF(.dma_buffer) ? ADDR(.dma_buffer) : ORIGIN(RAM) + LENGTH(RAM);
+/* An empty DMA section can have address zero. Subtracting from that
+   address wraps and silently disables the old stack check. Check the end
+   of all static RAM against the actual stack top. The shared TX buffer
+   lives in BSS. Preserve the larger reserve for dedicated DMA sections. */
+ASSERT(_stack_end + (SIZEOF(.dma_buffer) ? 0x1200 : 0x1100) <= _stack_start,
+       "CH573 P5 static RAM leaves too little stack")
 "#,
     )
     .unwrap();
