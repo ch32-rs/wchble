@@ -12,6 +12,10 @@ publish = false
 default = ["privacy"]
 # 360 s finite run instead of 120 s.
 long-run = []
+# 1800 s finite run for the >=30-minute stability gate.
+long-run-1800 = []
+# 30 s finite run for iterative acceptance runs (not a product image).
+short-run = []
 # LE Secure Connections Just Works through Trouble's security feature.
 # p256-min supplies P-256 ECDH, the CH582 hardware AES block (with a software
 # fallback) supplies AES-128 ECB/CMAC, and the RNG driver is provided by this
@@ -51,6 +55,7 @@ wchble = { path = "../..", features = [
     "ch583",
     "controller",
     "small-ram",
+    "small-ram-highcode",
 ] }
 wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver"] }
 panic-halt = "1.0"
@@ -64,7 +69,7 @@ trouble-host = { path = "../../../trouble/host", default-features = false, featu
     "att-queued-writes",
     "default-packet-pool",
     "default-packet-pool-mtu-128",
-    "default-packet-pool-size-8",
+    "default-packet-pool-size-4",
 ] }
 embassy-sync = { version = "0.8", default-features = false }
 embassy-futures = "0.1"
@@ -93,4 +98,4 @@ opt-level = "z"
 opt-level = 3
 
 [profile.release.package.wchble]
-opt-level = 3
+opt-level = "s"

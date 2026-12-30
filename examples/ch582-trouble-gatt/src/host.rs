@@ -178,7 +178,7 @@ pub const PHASE_ADVERTISING: u32 = 2;
 pub const PHASE_CONNECTED: u32 = 3;
 pub const PHASE_FATAL: u32 = 0xff;
 
-pub const HOST_ERROR_WORDS: usize = 32;
+pub const HOST_ERROR_WORDS: usize = 16;
 #[no_mangle]
 pub static mut HOST_ERROR: [u32; HOST_ERROR_WORDS] = [0; HOST_ERROR_WORDS];
 
