@@ -2083,7 +2083,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
 
 /// Stage the next Host ACL packet directly into `pending_host`, retiring
 /// zero-length packets immediately.
-#[cfg_attr(highcode_tifs, link_section = ".highcode")]
+#[inline(always)]
 fn stage_next_host_acl<H: LinkHost>(host: &mut H, pending_host: &mut PendingHostSlot) {
     if !pending_host.is_active() {
         if !pending_host.stage(host) {
@@ -2229,6 +2229,7 @@ pub fn service_encryption<E: AesEngine, H: LinkHost<Aes = E>>(
 
 /// Drain a deferred Instant-bearing control PDU (`0x00` / `0x01`) right after
 /// the event loop while `event_counter` still matches reception.
+#[inline(never)]
 fn drain_deferred_instant_control<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     s: &mut Session<E>,
