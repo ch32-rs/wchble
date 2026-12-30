@@ -323,33 +323,10 @@ async fn keyboard(stack: &'static BleStack, server: &'static Server, k: &'static
     }
 }
 
-// Before HAL/interrupt initialization, mark only the unused stack below
-// the current frame. Read back after a run to find the deepest write.
-#[inline(never)]
-fn mark_stack() {
-    extern "C" {
-        static _stack_end: u8;
-    }
-    let base = core::ptr::addr_of!(_stack_end) as usize;
-    // SAFETY: no heap, no other stack user. This leaf assembly never moves
-    // SP, skips live frames and keeps a further 128 bytes clear.
-    unsafe {
-        core::arch::asm!(
-            "addi {limit}, sp, -128",
-            "2: bgeu {p}, {limit}, 3f",
-            "sw {value}, 0({p})",
-            "addi {p}, {p}, 4",
-            "j 2b",
-            "3:",
-            p=inout(reg) base=>_, limit=out(reg) _, value=in(reg) 0xa55a69c3u32,
-            options(nostack)
-        );
-    }
-}
-
 #[embassy_executor::main(entry = "ch5xx_hal::entry")]
 async fn main(spawner: Spawner) {
-    mark_stack();
+    // SAFETY: first operation on the only stack, before HAL setup.
+    unsafe { ch573_trouble_adv::mark_stack() };
     let (server, keys) = init_gatt();
     let stack = start(spawner, ADDRESS).await;
     spawner.spawn(keyboard(stack, server, keys).unwrap());

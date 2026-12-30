@@ -241,8 +241,22 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   the [CH573 keyboard](examples/ch573-hid-keyboard/README.md) across three
   connections, including the Report Map, Report and Boot input notifications,
   LED writes, suspend/resume and state reset on reconnect.
-- [ ] Measure SRAM and stack headroom for DLE, security and privacy separately.
-  Pairing, bonding and desktop HID integration remain open.
+- [x] **Bounded DLE and local privacy (2026-12-31).** Separate P5 images
+  verified against Linux BlueZ and nRF Sniffer. DLE reached 124 LL octets
+  and ATT MTU 124, with 117-byte GATT values on two links. The DLE stack
+  watermark was 3,396 of 4,600 bytes. Local RPA rotation, GATT after
+  rotation, FAL rejection of BlueZ and admission of a listed CH582 passed.
+  Privacy used 3,092 of 5,384 stack bytes. See the
+  [P5 measurements](examples/ch573-trouble-adv/README.md#dle-and-privacy-on-18-kib).
+- [ ] **SRAM-limited on the measured builds.** A 251-byte plaintext DLE
+  trial left 1,352 bytes. With one bond slot, Trouble LESC and Legacy-enabled
+  builds left 4,112 and 4,064 bytes. Their individual pairing frames
+  required 5,568 and 5,680 bytes. Linking DataFlash storage reduced the
+  gaps to 2,288 and 2,240 bytes. These are link-only results.
+  Reduce SMP stack usage before testing encryption, pairing, persistent
+  bonds, peer IRK resolution and desktop HID integration on air.
+- [ ] Investigate six late replies and six retransmissions over the two
+  bounded DLE links. Sustained throughput remains open.
 - [x] **P5 reconnect and budget expiry on Linux BlueZ (2026-12-30).**
   nRF Sniffer showed unacknowledged late replies preceding supervision
   timeout. SRAM polling and copying reduced the response delay. BlueZ

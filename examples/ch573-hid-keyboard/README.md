@@ -75,8 +75,9 @@ is built in the uninitialized server slot and moved out in a separate
 function to limit simultaneous stack frames.
 
 The release linker requires at least 4,096 bytes between `_stack_end`
-and `_stack_start`. Both CI configurations left 4,168 bytes in local
-builds with the pinned dependencies. The default build used 14,264 bytes
+and `_stack_start`. With the updated CH573 TX timeout, local builds of
+both CI configurations left 4,152 bytes with the pinned dependencies.
+The default build used 14,280 bytes
 of static SRAM including code in RAM. Check the symbols again after
 changing dependencies or compiler settings.
 
@@ -89,7 +90,8 @@ and may miss unwritten frame space. It provides no worst-case bound.
 
 ## Board results (2026-12-31)
 
-With the default firmware, BlueZ passed three consecutive connections
+Before the long TX timeout change, the default firmware left a 4,168-byte
+gap. BlueZ passed three consecutive connections
 (two reconnects, one boot). nRF Sniffer followed all three. Each trace
 contained HID service discovery, the exact 63 map bytes at offsets
 0, 22 and 44, both CCCD enables, both eight-byte input notifications,

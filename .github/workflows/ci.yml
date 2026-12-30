@@ -27,6 +27,8 @@ jobs:
             features: controller,small-ram
           - profile: small-ram with 128-byte HCI packets
             features: controller,small-ram,hci-packet-128
+          - profile: CH573 bounded DLE
+            features: controller,ch573-dle
           - profile: CH573 legacy link
             features: controller,ch573-legacy-ll
           - profile: CH573 controller small-ram
@@ -137,6 +139,16 @@ jobs:
           - example: ch573-trouble-adv
             trouble: true
             features: host-self-test
+          - example: ch573-trouble-adv
+            trouble: true
+            no_default: true
+            features: dle
+          - example: ch573-trouble-adv
+            trouble: true
+            features: privacy
+          - example: ch573-trouble-adv
+            trouble: true
+            features: fal-filter
           - example: ch582-peripheral
             trouble: true
           - example: ch582-peripheral
@@ -191,9 +203,13 @@ jobs:
       - name: Link release firmware
         working-directory: wchble/examples/${{ matrix.example }}
         env:
+          NO_DEFAULT: ${{ matrix.no_default }}
           FEATURES: ${{ matrix.features }}
         run: |
           args=()
+          if [[ "$NO_DEFAULT" == "true" ]]; then
+            args+=(--no-default-features)
+          fi
           if [[ -n "$FEATURES" ]]; then
             args+=(--features "$FEATURES")
           fi

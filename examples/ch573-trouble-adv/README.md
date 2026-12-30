@@ -6,8 +6,9 @@ minimal GATT service (`0xFFF0` / `0xFFF1` read, write, notify).
 
 The P5 application lives in [the binary](src/bin/ch573-trouble-adv.rs).
 The [shared library](src/lib.rs) also runs the controller and Trouble
-tasks for the [CH573 keyboard](../ch573-hid-keyboard/README.md). Only the
-keyboard selects the compact diagnostics and 27-octet link payload.
+tasks for the [CH573 keyboard](../ch573-hid-keyboard/README.md). The keyboard
+and privacy configurations use compact diagnostics and a 27-octet link.
+The [DLE configuration](#bounded-data-length) supports 124 octets.
 
 The Host owns advertising through HCI. The radio task executes the
 controller's TX requests, listens for `CONNECT_IND` after each `ADV_IND` (and
@@ -35,8 +36,8 @@ keep the 255-byte HCI ceiling. `LE Read Buffer Size` advertises at most
 `HCI_PACKET_CAPACITY - 4` ACL payload octets (124 on this build, 251
 otherwise), because a 4-octet HCI ACL header plus payload must fit one
 transport packet. A Host ACL the controller refuses is counted and its
-credit returned in Number Of Completed Packets. The example uses Trouble
-MTU 27, so that ceiling is unused here.
+credit returned in Number Of Completed Packets. The default Trouble pool uses 27-byte packets,
+so it never reaches that ceiling.
 The 2026-12-17 GATT image without the TX `.highcode` carve-out recorded
 about 6 KiB of remaining stack; the 2026-12-18 Android GATT image with that
 carve-out recorded about 4.1 KiB.
@@ -45,8 +46,8 @@ The advertiser uses two disjoint regions in the link TX buffer. The
 controller confirms a radio stop before handing that storage to the
 connection. The GATT table has ten entries for the three services,
 three characteristic declarations, their values and one CCCD. With the
-CI dependencies the default build leaves 4,376 bytes between static RAM
-and the stack top. The self-test leaves 4,400 bytes. These are linker
+CI dependencies the default build leaves 4,360 bytes between static RAM
+and the stack top. The self-test leaves 4,384 bytes. These are linker
 budgets. Runtime stack depth depends on the call path. The linker checks
 the actual stack top, reserving at least 4,352 bytes when DMA storage is
 in BSS. An empty `.dma_buffer` section can have address zero.
@@ -463,9 +464,145 @@ reason, drained queue, no radio re-arm or buffer reuse and recovery
 after reset. Save the snapshot before resetting. A lost central, an
 overdue GATT read or `0x08` alone does not show a stop timeout.
 
+## DLE and privacy on 18 KiB
+
+These are separate, single-link LE 1M builds. Use the sibling revisions
+pinned in CI. Flash and reset the matching ELF before each test. Run
+the verifier on Linux with BlueZ and Bleak, with just the test board
+advertising this name nearby.
+
+| Build from this directory | Test after reset |
+| --- | --- |
+| `cargo build --locked --release --no-default-features --features dle` | `python3 tools/reconnect.py --dle --cycles 2` |
+| `cargo build --locked --release --features privacy` | `python3 tools/reconnect.py --privacy --cycles 1` |
+| `cargo build --locked --release --features fal-filter` | Try the privacy test with an unlisted central. Expect no connection and an increase in `PRIVACY_REJECTS`. |
+
+### Bounded data length
+
+The `dle` image replaces the default pool with two 128-byte buffers
+and the four-byte value with a fixed 117-byte value. Its controller
+feature `ch573-dle` limits each direction to 124 plaintext octets.
+A 128-byte HCI packet has a four-byte ACL header. Each link buffer
+also has room for a four-byte MIC. The GATT test uses a four-byte
+L2CAP header and a three-byte ATT Write Request or notification header.
+The default and `ch573-legacy-ll` buffer sizes are unchanged.
+
+On 2026-12-31 Linux BlueZ passed two read, subscribe, write, notify and
+read-back cycles on one boot. nRF Sniffer saw the following on both links.
+
+- CH573 sent `LL_LENGTH_REQ` with 124 RX and TX octets. The peer returned
+  251 in each direction. Both used 2,120 µs. ATT MTU negotiated to 124.
+- A 117-byte read result occupied a 122-byte LL payload. The write and
+  notification each occupied one 124-byte LL payload. BlueZ checked the
+  bytes and the retained value on reconnect. Both links ended with `0x13`.
+- The board recorded no TX errors or supervision timeouts. Six late replies
+  and six local retransmissions remain. This run measures interoperability
+  only. Sustained throughput and ATT queued writes remain untested.
+
+A long application value can also pass via 27-byte fragmentation. Check
+the actual LL lengths. The feature bitmap must reach both SoftRunner and
+the new session. After enabling that exchange, a fixed 500 µs wait for
+TX completion cut off a 122-byte LL payload (1,056 µs on LE 1M).
+Seven bad-CRC responses coincided with seven TX errors and a supervision
+timeout. The CH573 driver now allows another 8 µs per octet above 37.
+
+### Volatile privacy and filtering
+
+The ADC temperature variation check runs before the controller uses
+LE Rand. It rejects a stuck source and provides no cryptographic entropy
+guarantee. Each boot generates a temporary local IRK. The controller
+uses the resolving list with a zero peer IRK, rotates at advertising
+event boundaries with a ten-second test timeout and refuses to transmit
+a fallback identity advertisement. The local name remains visible.
+
+BlueZ and nRF Sniffer observed two different resolvable-format addresses
+10.02 s apart. BlueZ completed a GATT cycle on the second address with
+normal termination. The verifier checks the address tag and change.
+No peer IRK was provisioned, so this test cannot establish bonded peer
+resolution or persistent privacy.
+
+`fal-filter` permits connection requests from the synthetic static
+identity in `ch582-central` and leaves scanning open. With an unlisted
+BlueZ central, the sniffer saw repeated connection requests. The board
+rejected six and opened zero links. A static allowlist does not
+authenticate a central.
+
+For the positive control, a CH582 central using the listed identity
+completed three GATT cycles in each of two runs. Each run recorded
+three connections, six reads, three writes and three disconnects on
+the central and three acknowledged terminations on CH573. A third run
+recorded two completed cycles and one connection error. These results
+come from counters on both boards. The sniffer missed the admitted
+CH582 links. This used a bench adaptation of `ch582-central`.
+To repeat, target `ch573-p5`,
+select short UUIDs `0xFFF0` and `0xFFF1`, expect initial value zero,
+set the controller random address to the Host example identity and
+call `finish_rx` before inspecting each completed scan or data buffer.
+The CH582 radio copies DMA data to the caller in that step.
+
+### Memory measurements
+
+Release builds used the CI sibling revisions. Sizes below are in bytes.
+Static includes code in SRAM. The linker gap is `_stack_start - _stack_end`.
+The example paints unused words with `0xa55a69c3` before HAL setup,
+stopping 128 bytes below SP. After the run, count untouched words from
+`_stack_end` up and subtract their byte count from the gap. The result
+estimates the deepest stack write since marking. It excludes earlier boot,
+may miss unwritten frame space and supplies no worst-case bound.
+
+| Configuration | Static | Gap | Observed stack | Untouched |
+| --- | ---: | ---: | ---: | ---: |
+| Default P5, two BlueZ GATT cycles | 14,072 | 4,360 | 3,988 | 372 |
+| Bounded DLE | 13,832 | 4,600 | 3,396 | 1,204 |
+| Local RPA | 13,048 | 5,384 | 3,092 | 2,292 |
+| RPA and FAL, listed and unlisted peers | 13,048 | 5,384 | 3,092 | 2,292 |
+
+Check `RX_DMA`, `SCRATCH` and `TX_BUF` in the ELF as well. Their entire
+ranges fell within the high 16 KiB DMA window in all five P5 builds
+(`0x20004000..0x20008000`). The linker enforces a 4,352-byte minimum
+stack gap for the normal BSS layout. In the DLE and privacy configurations
+only `P5STATS[0..32]` and the usual 32 `LINKSTATS` words are retained.
+`GATTSTATS[4]` reports the last successful write length in the DLE build.
+
+### Link-only limits
+
+The following sizing experiments were separate local builds with the
+minimum gap check relaxed for inspection. None were flashed. There are no
+runtime watermarks for them. The shipped linker check stays enabled.
+
+| Experimental configuration | Static | Gap |
+| --- | ---: | ---: |
+| 251 plaintext octets, 255-byte HCI, LL and pool buffers, 244-byte value | 17,080 | 1,352 |
+| LESC, one bond slot | 14,320 | 4,112 |
+| LESC with Legacy Pairing enabled, one slot | 14,368 | 4,064 |
+| LESC plus DataFlash storage probe | 16,144 | 2,288 |
+| Legacy enabled plus DataFlash storage probe | 16,192 | 2,240 |
+
+The full-size trial widened LL storage to include the MIC. Its
+`init_soft` frame alone required 2,400 bytes. The ordinary library
+profile reserves the MIC within its 251-byte air ceiling, limiting
+plaintext to 247 even with a large HCI transport.
+
+The security probes used Trouble security, two 72-byte pool buffers,
+compact diagnostics, legacy LL buffers, software AES, the RNG driver
+and `p256-min`. The pinned Trouble Legacy feature also enables security.
+It retains the Secure Connections path. With size optimization and fat
+LTO the disassembled `Pairing::handle_input` prologue alone reserved
+5,568 bytes for LESC and 5,680 with Legacy enabled, before callers,
+callees or interrupts. Reducing the default ten bond slots to one
+improved the gaps from 3,680 and 3,560 bytes respectively. Changing
+Trouble to size optimization level `z` did not remove the frame issue.
+
+The storage probe linked the HAL Flash driver, `DualCopyStore` and
+a 76-byte single-record payload buffer. The Flash driver increased
+`.highcode` by 1,708 bytes. No persistent data was written. These
+configurations are `SRAM-limited`. Encrypted RF, Just Works pairing,
+bond save/reload and encrypted reconnect remain unverified. The
+measurements do not rule out a different SMP implementation.
+
 ## Limits
 
-- No SMP/bonding, no 2M, no DLE, no multiple connections.
+- No SMP/bonding, no 2M, no multiple connections. DLE is opt-in.
 - Android advertisement visibility and the minimal unencrypted GATT path above
   are board-verified on CPH2411, and the PR #62 review-fix image was re-run
   once on macOS and once on CPH2411 (2026-12-22); the `c74c3a1` image also

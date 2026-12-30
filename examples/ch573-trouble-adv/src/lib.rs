@@ -2,6 +2,9 @@
 //! Owns the RF engine, Host runners and their static storage.
 #![no_std]
 
+#[cfg(all(feature = "dle", any(feature = "compact", feature = "host-self-test")))]
+compile_error!("dle requires the bounded link and the long-value application");
+
 #[cfg(feature = "host-self-test")]
 pub mod self_test;
 
@@ -68,6 +71,12 @@ use wchble::rf::family::ch573::{
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::{LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
+
+#[cfg(feature = "dle")]
+const FEATURES: [u8; 8] =
+    wchble::ll::ctrl::feature_bits(&[wchble::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION]);
+#[cfg(not(feature = "dle"))]
+const FEATURES: [u8; 8] = [0; 8];
 
 /// Disconnect reason reported when the radio did not confirm idle.
 const UNCONFIRMED_STOP_REASON: u8 = 0x1f;
@@ -149,7 +158,11 @@ static STACK: StaticCell<BleStack> = StaticCell::new();
 #[no_mangle]
 #[used]
 pub static P5STATS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-const SLOTS: usize = if cfg!(feature = "compact") { 32 } else { 72 };
+const SLOTS: usize = if cfg!(any(feature = "compact", feature = "dle")) {
+    32
+} else {
+    72
+};
 
 /// Anchor of the event the engine is about to serve, for trace offsets.
 static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
@@ -194,7 +207,18 @@ impl LinkExtras for Extras {
     type Aes = Aes128;
 
     fn local_features(&self) -> [u8; 8] {
-        [0; 8]
+        FEATURES
+    }
+
+    #[cfg(feature = "privacy")]
+    fn resolve_peer(&mut self, soft: &mut SoftRunner, info: &mut wchble::hci::ConnectionInfo) {
+        if info.peer_address_type != 0 && wchble::ll::privacy::is_resolvable(info.peer_address) {
+            info.peer_identity = soft.resolve_pending_peer();
+            if info.peer_identity.is_some() {
+                info.peer_rpa = Some(info.peer_address);
+            }
+        }
+        soft.clear_pending_peer();
     }
 
     fn stat_inc(&mut self, slot: usize) {
@@ -534,6 +558,17 @@ async fn controller_task(
             continue;
         }
 
+        // Rotate between events, never between channels or during a link.
+        #[cfg(feature = "privacy")]
+        {
+            if soft.poll_privacy(clock.now_us()) {
+                adv_len = soft.build_adv_pdu(adv_buf).unwrap_or(0);
+            }
+            // Refuse a fallback identity advertisement.
+            if adv_len == 0 || soft.local_rpa() != Some(soft.ll.adv.own_addr) {
+                panic!("no local RPA");
+            }
+        }
         stat(40, 1);
         stat(41, clock.now_us());
         // The advertising interval is start-to-start; capture the event start
@@ -624,6 +659,12 @@ async fn controller_task(
                         let own = soft.ll.adv.own_addr;
                         let random = soft.ll.adv.random_addr;
                         match ConnectParams::parse(pdu, crc_ok, own, random) {
+                            #[cfg(feature = "privacy")]
+                            Ok(params)
+                                if !soft.admit_connection(params.peer_addr, params.peer_random) =>
+                            {
+                                PRIVACY_REJECTS.fetch_add(1, Ordering::Relaxed);
+                            }
                             Ok(params) => {
                                 stat_add(33);
                                 stat(
@@ -650,7 +691,13 @@ async fn controller_task(
                         stat_add(35);
                         // Scheduled SCAN_RSP at corrected_end + T_IFS, not a
                         // computed deadline after further poll work.
-                        if soft.ll.adv.validate_scan_req(pdu, crc_ok) {
+                        if soft.ll.adv.validate_scan_req(pdu, crc_ok)
+                            && (!cfg!(feature = "privacy")
+                                || soft.scan_request_allowed(
+                                    pdu[2..8].try_into().unwrap(),
+                                    pdu[0] & 0x40 != 0,
+                                ))
+                        {
                             if let Some(n) = soft.ll.adv.build_scan_rsp(rsp_buf) {
                                 let air_end = end.wrapping_sub(SCAN_RSP_POLL_LAG_US);
                                 let sent = unsafe {
@@ -700,7 +747,13 @@ async fn controller_task(
             let chsel = soft.ll.adv.chsel;
             // `end` is already poll_stamp − CONNECT_IND_POLL_LAG_US.
             // Budget starts at acceptance, not at task startup.
-            let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
+            let s = Session::new(params, chsel, end, end, [0u8; 12], FEATURES);
+            #[cfg(feature = "privacy")]
+            let s = {
+                let mut s = s;
+                s.set_own_rpa(soft.local_rpa().unwrap());
+                s
+            };
             // A budget shorter than one T_terminate is stretched so the
             // handshake is never cut off by the hard cap.
             (terminate_at, finish) = link::budget_schedule(
@@ -828,6 +881,8 @@ fn init_soft(address: [u8; 6]) -> &'static mut SoftRunner {
     };
     soft.set_bd_addr([0x00, 0x00, 0x00, 0xC2, 0xFF, 0xEE]);
     soft.set_random_addr(address);
+    #[cfg(feature = "dle")]
+    soft.set_le_features(FEATURES);
     soft
 }
 
@@ -842,7 +897,7 @@ fn init_resources() -> &'static mut HostResources<DefaultPacketPool, 1, 1> {
 pub async fn start(spawner: Spawner, address: [u8; 6]) -> &'static BleStack {
     stat(23, sp());
     // The time driver owns TMR0; this slice uses no other singleton.
-    drop(hal::init(rcc::Config::PLL_60MHZ.into()));
+    let _peripherals = hal::init(rcc::Config::PLL_60MHZ.into());
     CLOCK.start();
     ADV_RAND.store(raw_ticks() | 1, Ordering::Relaxed);
 
@@ -874,6 +929,8 @@ pub async fn start(spawner: Spawner, address: [u8; 6]) -> &'static BleStack {
     let controller = wchble::hci::new();
     stat(0, 3);
     let soft = init_soft(address);
+    #[cfg(feature = "privacy")]
+    assert!(seed_entropy(_peripherals.ADC, soft));
     stat(0, 4);
     stat(25, sp());
 
@@ -928,4 +985,71 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Mark unused stack below the current frame to measure the deepest write.
+///
+/// # Safety
+/// Call once before HAL and interrupt initialization on the single main
+/// stack, with no heap or other users of the linker-reserved stack range.
+#[inline(never)]
+pub unsafe fn mark_stack() {
+    extern "C" {
+        static _stack_end: u8;
+    }
+    let base = core::ptr::addr_of!(_stack_end) as usize;
+    // SAFETY: no heap, no other stack user. This leaf assembly never moves
+    // SP, skips live frames and keeps a further 128 bytes clear.
+    unsafe {
+        core::arch::asm!(
+            "addi {limit}, sp, -128",
+            "2: bgeu {p}, {limit}, 3f",
+            "sw {value}, 0({p})",
+            "addi {p}, {p}, 4",
+            "j 2b",
+            "3:",
+            p=inout(reg) base=>_, limit=out(reg) _, value=in(reg) 0xa55a69c3u32,
+            options(nostack)
+        );
+    }
+}
+
+#[cfg(feature = "privacy")]
+#[no_mangle]
+static PRIVACY_REJECTS: AtomicU32 = AtomicU32::new(0);
+
+// Same temperature ADC variation check as the CH582 example. A stuck
+// source must fail before the first LE Rand or any advertising.
+#[cfg(feature = "privacy")]
+#[inline(never)]
+fn seed_entropy(adc_peri: hal::Peri<'_, hal::peripherals::ADC>, soft: &mut SoftRunner) -> bool {
+    use wchble::rand::EntropyPool;
+    let mut pool = EntropyPool::new();
+    let mut adc = hal::adc::Adc::new(adc_peri, hal::adc::Config::default());
+    let mut temperature = adc.enable_temperature();
+    let mut values = [0u32; 32];
+    let mut distinct = 0usize;
+    let mut count = 0u32;
+    let mut min = u32::MAX;
+    let mut max = 0u32;
+    for _ in 0..128 {
+        if let Ok(value) = adc.blocking_read(&mut temperature) {
+            let value = u32::from(value);
+            pool.add_sample(value);
+            pool.add_sample(hal::pac::SYSTICK.cntl().read().cntl());
+            count += 1;
+            min = min.min(value);
+            max = max.max(value);
+            if !values[..distinct].contains(&value) && distinct < values.len() {
+                values[distinct] = value;
+                distinct += 1;
+            }
+        }
+    }
+    let entropy_ok = count >= 64 && max.wrapping_sub(min) >= 2 && distinct >= 4;
+    if !entropy_ok {
+        return false;
+    }
+    let seed = pool.seed();
+    soft.set_entropy_seed(&seed)
 }

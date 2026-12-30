@@ -7,8 +7,12 @@ use crate::crypto::BLE_MIC_LEN;
 /// (Core 5.4, Vol 6, Part B, §4.5.10). The MIC is a separate on-air field,
 /// so an encrypted PDU may reach 255 octets on air; this controller keeps
 /// its air ceiling at 251 and therefore advertises `LL_MAX_PLAINTEXT`.
-#[cfg(not(feature = "ch573-legacy-ll"))]
+#[cfg(not(any(feature = "ch573-legacy-ll", feature = "ch573-dle")))]
 pub const LL_MAX_PAYLOAD: u16 = 251;
+/// Cap both directions to one Host ACL payload plus MIC storage.
+#[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+pub const LL_MAX_PAYLOAD: u16 =
+    (crate::hci::transport::HCI_PACKET_CAPACITY - 4 + BLE_MIC_LEN) as u16;
 /// The CH573 keyboard reserves a legacy payload plus space for the MIC.
 #[cfg(feature = "ch573-legacy-ll")]
 pub const LL_MAX_PAYLOAD: u16 = LL_LEGACY_PAYLOAD + BLE_MIC_LEN as u16;
@@ -184,9 +188,8 @@ impl DataLength {
 
     /// Apply the Host's `LE Set Data Length` request. It only sets this
     /// controller's TX preference; the receive limit is a local capability.
-    /// The advertised value is a payload count, so a request for 251 is
-    /// granted as 247: the MIC must still fit inside the 251-octet air
-    /// ceiling.
+    /// Clamp to the configured plaintext limit, leaving room for a MIC
+    /// within the selected link buffer.
     pub fn set_local_tx(&mut self, octets: u16, time: u16) {
         self.local_tx_octets = clamp(octets, LL_LEGACY_PAYLOAD, LL_MAX_PLAINTEXT);
         self.local_tx_time = clamp(time, LL_LEGACY_TIME_US, LL_MAX_TIME_US);
@@ -358,6 +361,28 @@ impl<'a> HostAclFragmenter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+    #[test]
+    fn ch573_bounds_both_directions_to_one_acl_packet() {
+        let mut dle = DataLength::new();
+        dle.set_local_tx(251, 2120);
+        assert_eq!(dle.tx_payload(), 27);
+        let reply = dle.on_peer_length(LengthParams {
+            max_rx_octets: 251,
+            max_rx_time: 2120,
+            max_tx_octets: 251,
+            max_tx_time: 2120,
+        });
+        assert_eq!(reply.to_octets(), [124, 0, 0x48, 8, 124, 0, 0x48, 8]);
+        assert_eq!((dle.tx_octets(false), dle.rx_octets(false)), (124, 124));
+        assert_eq!((dle.tx_octets(true), dle.rx_octets(true)), (128, 128));
+        // 117 bytes plus ATT Write Request and L2CAP headers fit exactly.
+        let value = [0; 117 + 3 + 4];
+        let mut fragments = HostAclFragmenter::new(&value, dle.tx_plaintext(), 2);
+        assert_eq!(fragments.next_fragment().unwrap().data, value);
+        assert!(fragments.is_done());
+    }
 
     #[test]
     fn length_params_round_trip_and_clamp() {

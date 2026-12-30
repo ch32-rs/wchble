@@ -899,6 +899,8 @@ mod tests {
             len,
             if cfg!(feature = "ch573-legacy-ll") {
                 31
+            } else if cfg!(feature = "ch573-dle") {
+                128
             } else {
                 251
             }

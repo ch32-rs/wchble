@@ -44,14 +44,33 @@ async def hold_link(client, char, value, disconnected, seconds, interval):
         target = min(seconds, target + step)
 
 
+async def find_private(previous=None):
+    # Requires a single test peripheral with this name in range. Check the
+    # prand tag and a change of address without printing either address.
+    return await BleakScanner.find_device_by_filter(
+        lambda dev, adv: adv.local_name == "ch573-p5"
+        and dev.address != previous
+        and int(dev.address[:2], 16) >> 6 == 1,
+        timeout=16,
+    )
+
+
 async def exercise(args):
-    previous = bytes(4)
+    previous = bytes(117 if args.dle else 4)
     for cycle in range(1, args.cycles + 1):
-        device = await BleakScanner.find_device_by_filter(
-            lambda dev, adv: adv.local_name == "ch573-p5"
-            and dev.address.upper() == args.address.upper(),
-            timeout=10,
-        )
+        if args.privacy:
+            device = await find_private()
+            if device is not None and cycle == 1:
+                device = await find_private(previous=device.address)
+                if device is None:
+                    raise RuntimeError("no RPA rotation")
+                print("observed RPA rotation", flush=True)
+        else:
+            device = await BleakScanner.find_device_by_filter(
+                lambda dev, adv: adv.local_name == "ch573-p5"
+                and dev.address.upper() == args.address.upper(),
+                timeout=10,
+            )
         if device is None:
             raise RuntimeError(f"cycle {cycle}: no matching advertisement")
         disconnected = asyncio.Event()
@@ -68,7 +87,10 @@ async def exercise(args):
             if initial != previous:
                 raise RuntimeError(f"expected {previous.hex()}, read {initial.hex()}")
             await client.start_notify(char, partial(on_notify, notifications))
-            value = cycle.to_bytes(4, "little")
+            value = (
+                bytes((cycle + i) & 0xff for i in range(117))
+                if args.dle else cycle.to_bytes(4, "little")
+            )
             await client.write_gatt_char(char, value, response=True)
             received = await asyncio.wait_for(notifications.get(), timeout=3)
             if received != value or await client.read_gatt_char(char) != value:
@@ -90,6 +112,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address", default="C2:FF:EE:00:00:75")
     parser.add_argument("--cycles", type=int, default=3)
+    image = parser.add_mutually_exclusive_group()
+    image.add_argument("--dle", action="store_true", help="verify the 117-byte DLE build")
+    image.add_argument("--privacy", action="store_true", help="scan by name for changing RPAs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--hold", type=float, default=0, help="idle seconds before one more read")
     mode.add_argument("--wait-close", type=int, help="seconds to wait for remote disconnect")

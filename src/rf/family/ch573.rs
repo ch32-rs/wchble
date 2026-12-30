@@ -551,7 +551,13 @@ impl Ch573Radio {
         }
     }
 
-    /// Rough 1M airtime window (half-µs), enough for ADV PDUs.
+    // Bit 9 arrives at TX completion. Keep the legacy guard through the
+    // maximum advertising payload, then add 8 us per extra LE 1M octet.
+    const fn tx_done_timeout_us(payload_len: u8) -> u32 {
+        500 + payload_len.saturating_sub(37) as u32 * 8
+    }
+
+    /// 1M airtime window (half-µs).
     fn tx_window_half_us(payload_len: u8) -> u32 {
         // EVT RF_Tx: `(len << 4) + 0x1cc`; ADV paths use `+0x118`, but this
         // stays the wider RF_Tx window on purpose (extra completion margin).
@@ -1142,8 +1148,10 @@ impl Ch573Radio {
 
         // `LLE_IRQLibHandler` kicks the baseband on LLE IRQ bit9 (`0x200`)
         // with COUNT=0x190, AUTOCFG bit1 and RFCTRL bit28. Mirror that from
-        // a tight poll; give up after 500 µs.
-        let kick_deadline = clock.now_us().wrapping_add(500);
+        // a tight poll. A fixed 500 us timeout truncates long DLE frames.
+        let kick_deadline = clock
+            .now_us()
+            .wrapping_add(Self::tx_done_timeout_us(frame[1]));
         let mut kicked = false;
         loop {
             if unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & TX_ARM_EVENT != 0 {
@@ -2144,5 +2152,22 @@ impl LinkRadio for Ch573Radio {
             core::arch::asm!("fence iorw, iorw", options(nostack));
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ch573Radio;
+
+    #[test]
+    fn completion_guard_covers_long_1m_data_pdus() {
+        for len in 0..=251 {
+            let timeout = Ch573Radio::tx_done_timeout_us(len);
+            if len <= 37 {
+                assert_eq!(timeout, 500);
+            }
+            // The radio needs 80 us of framing plus 8 us per payload byte.
+            assert!(timeout >= 80 + 8 * u32::from(len) + 124);
+        }
     }
 }
