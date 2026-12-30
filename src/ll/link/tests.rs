@@ -2646,7 +2646,7 @@ fn an_encrypted_remote_terminate_waits_for_a_late_ack() {
         .push_back(queued_data_acl(crate::hci::connection::test_tag(0, 1, 7)));
     assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
     assert!(h.session.pending_enc.is_none());
-    assert!(h.session.pending_host.is_none());
+    assert!(!h.session.pending_host.is_active());
     assert_eq!(h.host.acl_tx.len(), 1, "the ACL was not taken");
 
     // The Central resends its terminate; this response carries the ACK.

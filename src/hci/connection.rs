@@ -661,13 +661,26 @@ impl ConnectionBridge {
     /// caller must not interleave another producer between this and receive_acl.
     #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     pub fn can_receive_acl(&self, llid: u8, len: usize) -> bool {
-        self.info.is_some()
-            && !self.disconnecting
-            && !self.resetting
-            && matches!(llid, 1 | 2)
+        if self.info.is_none()
+            || self.disconnecting
+            || self.resetting
+            || !matches!(llid, 1 | 2)
             // Same bound as `receive_acl`: never ACK a PDU the bridge drops.
-            && 4 + len <= transport::HCI_PACKET_CAPACITY
-            && (llid == 1 && len == 0 || self.rx.iter().any(Option::is_none))
+            || 4 + len > transport::HCI_PACKET_CAPACITY
+        {
+            return false;
+        }
+        if llid == 1 && len == 0 {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.rx.len() {
+            if self.rx[i].is_none() {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
@@ -718,26 +731,61 @@ impl ConnectionBridge {
     /// Whether [`Self::take_tx_acl`] would return a packet.
     #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     pub fn has_tx_acl(&self) -> bool {
-        !self.disconnecting
-            && !self.resetting
-            && self.tx.iter().flatten().any(|slot| !slot.in_flight)
+        if self.disconnecting || self.resetting {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.tx.len() {
+            if let Some(slot) = &self.tx[i] {
+                if !slot.in_flight {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Moving a packet to LL does not release its HCI credit. The caller owns
     /// retransmission and must retain this tag until the LL acknowledges it.
     #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     pub fn take_tx_acl(&mut self) -> Option<TxAcl> {
+        let mut slot = core::mem::MaybeUninit::<TxAcl>::uninit();
+        let _tag = self.take_tx_acl_into(&mut slot)?;
+        // SAFETY: `take_tx_acl_into` initialized `slot` before returning `Some`.
+        Some(unsafe { slot.assume_init() })
+    }
+
+    /// Move the oldest waiting ACL packet directly into `out` without the
+    /// extra full-packet copies of returning `TxAcl` through intermediate
+    /// return slots (the on-air ACL staging copy is 251 bytes).
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    pub fn take_tx_acl_into(&mut self, out: &mut core::mem::MaybeUninit<TxAcl>) -> Option<TxTag> {
         if self.disconnecting || self.resetting {
             return None;
         }
-        let slot = self
-            .tx
-            .iter_mut()
-            .flatten()
-            .filter(|slot| !slot.in_flight)
-            .min_by_key(|slot| slot.acl.tag.serial)?;
+        let mut best: Option<usize> = None;
+        let mut best_serial = u32::MAX;
+        let mut i = 0;
+        while i < self.tx.len() {
+            if let Some(slot) = &self.tx[i] {
+                if !slot.in_flight && (best.is_none() || slot.acl.tag.serial < best_serial) {
+                    best = Some(i);
+                    best_serial = slot.acl.tag.serial;
+                }
+            }
+            i += 1;
+        }
+        let index = best?;
+        let slot = self.tx[index].as_mut()?;
         slot.in_flight = true;
-        Some(slot.acl)
+        let tag = slot.acl.tag;
+        // SAFETY: `out` is writable; `slot.acl` is a live `TxAcl` and the slot
+        // stays allocated until its acknowledgement releases the copy.
+        unsafe {
+            core::ptr::copy_nonoverlapping(core::ptr::addr_of!(slot.acl), out.as_mut_ptr(), 1);
+        }
+        Some(tag)
     }
 
     /// Only the first acknowledgement of a live, in-flight ACL tag returns a

@@ -343,6 +343,13 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         self.bridge_mut().take_tx_acl()
     }
     #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    fn take_tx_acl_into(&mut self, out: &mut core::mem::MaybeUninit<TxAcl>) -> Option<TxTag> {
+        if !self.live() {
+            return None;
+        }
+        self.bridge_mut().take_tx_acl_into(out)
+    }
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     fn has_tx_acl(&self) -> bool {
         self.live() && self.bridge().has_tx_acl()
     }

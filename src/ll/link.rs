@@ -195,6 +195,14 @@ pub trait LinkHost {
     /// Returns false when the bridge refuses the fragment.
     fn receive_acl(&mut self, llid: u8, payload: &[u8]) -> bool;
     fn take_tx_acl(&mut self) -> Option<TxAcl>;
+    /// Move the next Host ACL packet straight into the caller's staging slot.
+    /// The default preserves the older return-by-value implementations.
+    fn take_tx_acl_into(&mut self, out: &mut core::mem::MaybeUninit<TxAcl>) -> Option<TxTag> {
+        let acl = self.take_tx_acl()?;
+        let tag = acl.tag;
+        out.write(acl);
+        Some(tag)
+    }
     /// Whether [`Self::take_tx_acl`] would return a packet. Sets the MD bit,
     /// so the Central keeps the event open while Host data is queued.
     fn has_tx_acl(&self) -> bool {
@@ -405,6 +413,67 @@ struct PendingHost {
     offset: usize,
     /// Only the last fragment owns the HCI tag (and returns the credit).
     fragments: u32,
+}
+
+/// Optional storage for [`PendingHost`] that lets the Host copy directly into
+/// the session field before it becomes initialized.
+struct PendingHostSlot {
+    value: core::mem::MaybeUninit<PendingHost>,
+    active: bool,
+}
+
+impl PendingHostSlot {
+    const fn empty() -> Self {
+        Self {
+            value: core::mem::MaybeUninit::uninit(),
+            active: false,
+        }
+    }
+
+    #[inline(always)]
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline(always)]
+    fn acl_slot(&mut self) -> &mut core::mem::MaybeUninit<TxAcl> {
+        // SAFETY: `MaybeUninit::as_mut_ptr` is valid for the field projection;
+        // `TxAcl` and `MaybeUninit<TxAcl>` have the same layout.
+        unsafe {
+            &mut *core::ptr::addr_of_mut!((*self.value.as_mut_ptr()).acl)
+                .cast::<core::mem::MaybeUninit<TxAcl>>()
+        }
+    }
+
+    /// Mark the slot live after `acl_slot` was initialized by `take_tx_acl_into`.
+    #[inline(always)]
+    fn activate(&mut self) {
+        debug_assert!(!self.active);
+        // SAFETY: the caller initialized `acl`; offset/fragments are plain
+        // integers written below before the slot becomes readable.
+        unsafe {
+            let ptr = self.value.as_mut_ptr();
+            (*ptr).offset = 0;
+            (*ptr).fragments = 0;
+        }
+        self.active = true;
+    }
+
+    #[inline(always)]
+    fn as_mut(&mut self) -> Option<&mut PendingHost> {
+        if self.active {
+            // SAFETY: `active` is only set after `acl` and the counters were
+            // initialized.
+            Some(unsafe { self.value.assume_init_mut() })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.active = false;
+    }
 }
 
 /// An LL control PDU whose parsing does not depend on the event Instant.
@@ -652,7 +721,7 @@ pub struct Session<E: AesEngine> {
     /// All three uses are mutually exclusive.
     pending_enc: Option<EncTx>,
     enc_change_pending: bool,
-    pending_host: Option<PendingHost>,
+    pending_host: PendingHostSlot,
     /// X1 telemetry: (our ADV ChSel, the CONNECT_IND ChSel).
     chsel: (bool, bool),
     max_tx_pdu: u16,
@@ -729,7 +798,7 @@ impl<E: AesEngine> Session<E> {
             enc_rsp_sent: false,
             pending_enc: None,
             enc_change_pending: false,
-            pending_host: None,
+            pending_host: PendingHostSlot::empty(),
             chsel: (advertiser_chsel, initiator_chsel),
             max_tx_pdu: 0,
             max_rx_pdu: 0,
@@ -1495,7 +1564,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // or an Empty PDU; the corrupt packet does not advance the SN.
             let retry = s.link.has_outstanding();
             s.link
-                .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
+                .set_more_data(s.pending_host.is_active() || host.has_tx_acl());
             let frame_len = s.link.prepare_tx_pdu(&mut tx.0);
             let tx_end = packet
                 .end
@@ -1865,7 +1934,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         // packet, or another queued one), so the Central keeps the event
         // open instead of closing it after a single exchange.
         s.link
-            .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
+            .set_more_data(s.pending_host.is_active() || host.has_tx_acl());
         let frame_len = s.link.prepare_tx_pdu(&mut tx.0);
         let tx_end = packet
             .end
@@ -1978,20 +2047,19 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
 /// Queue the next plaintext LL fragment of the Host ACL packet.
 #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
 fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {
-    if s.pending_host.is_none() {
-        let Some(acl) = host.take_tx_acl() else {
-            return;
-        };
-        if acl.len == 0 {
-            let _ = host.ack_tx(acl.tag);
+    if !s.pending_host.is_active() {
+        if host.take_tx_acl_into(s.pending_host.acl_slot()).is_none() {
             return;
         }
-        host.diag_acl_tx(acl.llid, &acl.bytes[..acl.len]);
-        s.pending_host = Some(PendingHost {
-            acl,
-            offset: 0,
-            fragments: 0,
-        });
+        s.pending_host.activate();
+        let host_pdu = s.pending_host.as_mut().unwrap();
+        if host_pdu.acl.len == 0 {
+            let tag = host_pdu.acl.tag;
+            s.pending_host.clear();
+            let _ = host.ack_tx(tag);
+            return;
+        }
+        host.diag_acl_tx(host_pdu.acl.llid, &host_pdu.acl.bytes[..host_pdu.acl.len]);
     }
     let max = usize::from(s.link.tx_max_payload());
     let done = {
@@ -2019,7 +2087,7 @@ fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Ses
         if fragments > 1 {
             s.host_packets_segmented += 1;
         }
-        s.pending_host = None;
+        s.pending_host.clear();
         s.acl_tag = Some(tag);
     }
 }
@@ -2364,17 +2432,16 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         }
     }
     if s.pending_enc.is_none() {
-        if s.pending_host.is_none() {
-            if let Some(acl) = host.take_tx_acl() {
-                if acl.len == 0 {
-                    let _ = host.ack_tx(acl.tag);
+        if !s.pending_host.is_active() {
+            if host.take_tx_acl_into(s.pending_host.acl_slot()).is_some() {
+                s.pending_host.activate();
+                let host_pdu = s.pending_host.as_mut().unwrap();
+                if host_pdu.acl.len == 0 {
+                    let tag = host_pdu.acl.tag;
+                    s.pending_host.clear();
+                    let _ = host.ack_tx(tag);
                 } else {
-                    host.diag_acl_tx(acl.llid, &acl.bytes[..acl.len]);
-                    s.pending_host = Some(PendingHost {
-                        acl,
-                        offset: 0,
-                        fragments: 0,
-                    });
+                    host.diag_acl_tx(host_pdu.acl.llid, &host_pdu.acl.bytes[..host_pdu.acl.len]);
                 }
             }
         }
@@ -2429,7 +2496,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
                 if fragments > 1 {
                     s.host_packets_segmented += 1;
                 }
-                s.pending_host = None;
+                s.pending_host.clear();
             }
         }
     }
