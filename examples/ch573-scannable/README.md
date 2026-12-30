@@ -49,7 +49,7 @@ scheduled-TX path is calibrated from both roles.
 ```
 cargo build --release
 tools/ch5xx-preflight/target/release/ch5xx-preflight \
-    --probe 1a86:8010:5CED8F06E1D2 --chip CH573 --verify <elf>
+    --probe "${PROBE:?select the CH573 probe}" --chip CH573 --verify <elf>
 ```
 
 The preflight helper halts once, stops the BLE engine (a halted core does not

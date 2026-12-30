@@ -29,7 +29,9 @@ mirrors the vendor bit9 kick from a tight poll, and treats the window drain
 ## Build and flash
 
 ```sh
-cargo run --release          # probe 1a86:8010:5CED8F06E1D2, RTT via probe-rs
+cargo build --release
+probe-rs run --chip CH573 --probe "${PROBE:?select the CH573 probe}" --scan-region ram \
+  target/riscv32imac-unknown-none-elf/release/ch573-adv
 ```
 
 `DEFMT_LOG=info` is set in `.cargo/config.toml`. Expected start:

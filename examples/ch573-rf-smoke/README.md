@@ -19,7 +19,7 @@ at `0x4000C000` (`+0x10` TX / `+0x18` RX; see `examples/ch573-rx-smoke`) as
 **16-bit offsets from
 `0x20000000`** (e.g. `0x20004c20` → `0x4c20`). This example pins its buffers
 in `.dma_buffer` at `0x20004c00`. LLE `+0x78/+0x7c` do **not** stick. Do
-**not** flash this image with the CH585 preflight probe (`F93D8F067E10`).
+**not** flash this image with the CH585 preflight probe.
 
 ## Build / flash
 
@@ -27,7 +27,7 @@ in `.dma_buffer` at `0x20004c00`. LLE `+0x78/+0x7c` do **not** stick. Do
 cd examples/ch573-rf-smoke
 cargo run --release
 # or:
-probe-rs run --chip CH573 --probe 1a86:8010:5CED8F06E1D2 --scan-region ram \
+probe-rs run --chip CH573 --probe "${PROBE:?select the CH573 probe}" --scan-region ram \
   target/riscv32imac-unknown-none-elf/release/ch573-rf-smoke
 ```
 

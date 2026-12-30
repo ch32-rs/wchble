@@ -48,14 +48,14 @@ lines on `Done`/`Timeout`; the caller unmasks before the next window.
 CH573 SRAM is `@0x20003800..0x20008000`; the DMA engine keeps the low 14 bits
 of a pointer, so buffers must live in `@0x20004000..0x20008000`. This example
 pins them in `.dma_buffer` at `0x20004c00+`. Do **not** flash with the CH585
-preflight probe (`F93D8F067E10`).
+preflight probe.
 
 ## Build / flash
 
 ```bash
 cd examples/ch573-rx-smoke
 cargo build --release
-probe-rs run --chip CH573 --probe 1a86:8010:5CED8F06E1D2 --scan-region ram \
+probe-rs run --chip CH573 --probe "${PROBE:?select the CH573 probe}" --scan-region ram \
   target/riscv32imac-unknown-none-elf/release/ch573-rx-smoke
 ```
 
@@ -198,12 +198,12 @@ event. Build this example with `CH573_RX_NO_TX=1` as the passive receiver:
 ```bash
 cd examples/ch585-rf-smoke
 CH585_RF_SMOKE_TX_POWER=0 cargo build --release --features adv-ch37
-probe-rs download --probe 1a86:8010:F93D8F067E10 --chip CH585 --protocol jtag \
+probe-rs download --probe "${PEER_PROBE:?select the CH585 probe}" --chip CH585 --protocol jtag \
   --verify --start target/riscv32imc-unknown-none-elf/release/ch585-rf-smoke
 
 cd ../ch573-rx-smoke
 CH573_RX_NO_TX=1 cargo build --release
-probe-rs run --chip CH573 --probe 1a86:8010:5CED8F06E1D2 --scan-region ram \
+probe-rs run --chip CH573 --probe "${PROBE:?select the CH573 probe}" --scan-region ram \
   target/riscv32imac-unknown-none-elf/release/ch573-rx-smoke > rtt.log 2>&1 &
 nrfutil ble-sniffer sniff --port /dev/cu.usbmodem21201 --only-advertising \
   --output-pcap-file cap.pcap

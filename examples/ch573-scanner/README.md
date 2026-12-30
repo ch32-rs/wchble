@@ -45,7 +45,7 @@ Every RX arm now drops `TIMER1|TIMER2` together with the payload/CRC bits.
 ```
 cargo build --release
 tools/ch5xx-preflight/target/release/ch5xx-preflight \
-    --probe 1a86:8010:5CED8F06E1D2 --chip CH573 --verify \
+    --probe "${PROBE:?select the CH573 probe}" --chip CH573 --verify \
     examples/ch573-scanner/target/riscv32imac-unknown-none-elf/release/ch573-scanner
 ```
 

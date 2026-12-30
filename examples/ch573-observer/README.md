@@ -135,11 +135,11 @@ sniffer first and stop it after the board parks so the capture spans the run.
 ```bash
 cd examples/ch573-observer
 cargo build --release
-probe-rs run --chip CH573 --probe 1a86:8010:5CED8F06E1D2 --scan-region ram \
+probe-rs run --chip CH573 --probe "${PROBE:?select the CH573 probe}" --scan-region ram \
   target/riscv32imac-unknown-none-elf/release/ch573-observer
 ```
 
-Do **not** flash with the CH585 preflight probe (`F93D8F067E10`).
+Do **not** flash with the CH585 preflight probe.
 
 SRAM is `@0x20003800..0x20008000` and the DMA engine keeps only the low 14
 bits of a pointer, so the buffers live in `.dma_buffer` at `0x20004c00+`
