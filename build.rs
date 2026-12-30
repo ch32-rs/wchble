@@ -10,6 +10,7 @@ fn main() {
         "highcode_tifs",
         "highcode_tifs_non_ch573",
         "highcode_tx_carveout",
+        "small_ram_highcode",
         "control_fifo_2",
         "ll_extended_trace",
     ] {
@@ -46,6 +47,10 @@ fn main() {
 
     if riscv32 && (!small_ram || ch32v208 || ch573 || small_ram_highcode) {
         println!("cargo::rustc-cfg=highcode_tx_carveout");
+    }
+
+    if riscv32 && small_ram_highcode {
+        println!("cargo::rustc-cfg=small_ram_highcode");
     }
 
     if small_ram || (!ch573 && !ch592) {

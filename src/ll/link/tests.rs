@@ -4542,18 +4542,15 @@ fn review92_invalid_map_instant() {
 }
 
 #[test]
-fn deferred_connection_update_commits_when_control_occupied_and_event_skipped() {
+fn deferred_connection_update_commits_when_event_skipped() {
     let mut h = Harness::new();
-    // Occupy pending_control with a DLE/unknown reply so `can_defer_instant`
-    // is still true (second slot is free), and push an LL_CONNECTION_UPDATE_IND
-    // for Instant 6.
-    h.session.pending_control = Some(ControlPdu::unknown(0xfe));
     h.radio.push(FakeRadio::frame(std::vec![
         3, 12, 0, 1, 0, 0, 32, 0, 0, 0, 200, 0, 6, 0
     ]));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.session.conn.event_counter(), 1);
+    assert_eq!(h.session.update_instant, Some(6));
 
     // Jump the clock across Instant 6 so `step_inner`'s missed-event catch-up
     // advances over the update Instant without running `run_event`.
@@ -4564,6 +4561,60 @@ fn deferred_connection_update_commits_when_control_occupied_and_event_skipped() 
     assert!(h.session.conn.event_counter() >= 7);
     assert_eq!(h.session.conn.params.interval, 32);
     assert_eq!(h.host.updates, std::vec![(0, 32, 0, 200)]);
+}
+
+#[test]
+fn control_queue_full_backpressures_update_without_losing_pending_reply() {
+    let mut h = Harness::new();
+    while h.session.has_control_room() {
+        h.session.push_control(ControlPdu::unknown(0xfe));
+    }
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 0, 0, 32, 0, 0, 0, 200, 0, 6, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.stats[31], 1);
+    assert!(h.session.update_instant.is_none());
+    assert_eq!(&h.radio.sent[0][2..], &[0x07, 0xfe]);
+}
+
+#[test]
+fn connection_update_at_current_instant_notifies_host_immediately() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 0, 0, 32, 0, 0, 0, 200, 0, 0, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..200 {
+        assert_eq!(h.step(FINISH), Control::Continue);
+        if h.session.conn.event_counter() >= 1 && !h.host.updates.is_empty() {
+            break;
+        }
+    }
+    assert!(h.session.conn.event_counter() >= 1);
+    assert_eq!(h.session.conn.params.interval, 32);
+    assert!(h.session.update_instant.is_none());
+    assert_eq!(h.host.updates, std::vec![(0, 32, 0, 200)]);
+}
+
+#[test]
+fn anchor_point_move_does_not_notify_host() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 2, 0, 24, 0, 0, 0, 200, 0, 6, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..200 {
+        assert_eq!(h.step(FINISH), Control::Continue);
+        if h.session.conn.event_counter() >= 7 {
+            break;
+        }
+    }
+    assert!(h.session.conn.event_counter() >= 7);
+    assert_eq!(h.session.conn.params.interval, 24);
+    assert!(h.session.update_instant.is_none());
+    assert!(h.host.updates.is_empty());
 }
 
 #[test]

@@ -95,7 +95,7 @@ pub struct TxAcl {
     pub bytes: [u8; ACL_DATA_PACKET_LENGTH],
 }
 
-/// Write-once staging destination for [`ConnectionBridge::take_tx_acl_into`]
+/// Write-only staging destination for [`ConnectionBridge::take_tx_acl_into`]
 /// and [`crate::ll::link::LinkHost::take_tx_acl_into`].
 ///
 /// Enforces initialization before the caller's slot can be activated: a safe
@@ -773,7 +773,7 @@ impl ConnectionBridge {
 
     /// Whether [`Self::take_tx_acl`] would return a packet.
     #[cfg_attr(highcode_tifs, link_section = ".highcode")]
-    #[cfg_attr(feature = "small-ram-highcode", inline(never))]
+    #[cfg_attr(small_ram_highcode, inline(never))]
     pub fn has_tx_acl(&self) -> bool {
         if self.disconnecting || self.resetting {
             return false;

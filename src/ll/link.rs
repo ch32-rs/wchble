@@ -865,9 +865,38 @@ impl<E: AesEngine> Session<E> {
 
     /// Record the Instant of an accepted `LL_CONNECTION_UPDATE_IND` so
     /// [`Self::report_update_instant`] can notify the Host when it lands.
-    fn record_update_instant(update_instant: &mut Option<u16>, payload: &[u8]) {
-        if payload.first() == Some(&0x00) && payload.len() == 12 {
-            *update_instant = Some(u16::from_le_bytes([payload[10], payload[11]]));
+    ///
+    /// When `instant == conn.event_counter()`, `ControlState::on_pdu` has
+    /// already applied the new parameters, so queue `update_report` right away.
+    /// Per Core Vol 6, Part B, §5.1.1, anchor-point moves that leave interval,
+    /// latency and timeout unchanged do not notify the Host.
+    fn record_update_instant(
+        conn: &PeripheralConnection,
+        prev: ConnectParams,
+        update_instant: &mut Option<u16>,
+        update_report: &mut Option<(u8, u16, u16, u16)>,
+        payload: &[u8],
+    ) {
+        if payload.first() != Some(&0x00) || payload.len() != 12 {
+            return;
+        }
+        let interval = u16::from_le_bytes([payload[4], payload[5]]);
+        let latency = u16::from_le_bytes([payload[6], payload[7]]);
+        let timeout = u16::from_le_bytes([payload[8], payload[9]]);
+        let instant = u16::from_le_bytes([payload[10], payload[11]]);
+        if (interval, latency, timeout) == (prev.interval, prev.latency, prev.timeout) {
+            return;
+        }
+        if instant == conn.event_counter() {
+            *update_instant = None;
+            *update_report = Some((
+                0,
+                conn.params.interval,
+                conn.params.latency,
+                conn.params.timeout,
+            ));
+        } else {
+            *update_instant = Some(instant);
         }
     }
 
@@ -1786,6 +1815,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                             {
                                 s.deferred_control.store(payload);
                             } else {
+                                let prev_params = s.conn.params;
                                 match s.control.on_pdu(&mut s.conn, payload, LOCAL_VERSION) {
                                     Ok(action) => {
                                         // DLE takes effect once the request or
@@ -1812,7 +1842,10 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                             }
                                             ControlAction::None => {
                                                 Session::<E>::record_update_instant(
+                                                    &s.conn,
+                                                    prev_params,
                                                     &mut s.update_instant,
+                                                    &mut s.update_report,
                                                     payload,
                                                 );
                                             }
@@ -2240,6 +2273,7 @@ fn drain_deferred_instant_control<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     let deferred_len = usize::from(s.deferred_control.len);
     s.deferred_control.len = 0;
+    let prev_params = s.conn.params;
     match s.control.on_pdu(
         &mut s.conn,
         &s.deferred_control.bytes[..deferred_len],
@@ -2249,7 +2283,10 @@ fn drain_deferred_instant_control<E: AesEngine, H: LinkHost<Aes = E>>(
             s.apply_data_length(host);
             if matches!(action, ControlAction::None) {
                 Session::<E>::record_update_instant(
+                    &s.conn,
+                    prev_params,
                     &mut s.update_instant,
+                    &mut s.update_report,
                     &s.deferred_control.bytes[..deferred_len],
                 );
             }
@@ -2274,6 +2311,7 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
         return None;
     }
     let deferred_len = usize::from(s.deferred_control.len);
+    let prev_params = s.conn.params;
     let result = s.control.on_pdu(
         &mut s.conn,
         &s.deferred_control.bytes[..deferred_len],
@@ -2294,7 +2332,10 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
                 ControlAction::Terminate(reason) => return Some(reason),
                 ControlAction::None => {
                     Session::<E>::record_update_instant(
+                        &s.conn,
+                        prev_params,
                         &mut s.update_instant,
+                        &mut s.update_report,
                         &s.deferred_control.bytes[..deferred_len],
                     );
                 }
@@ -2638,6 +2679,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
             host.stat_put(STAT_LAST_CONTROL, u32::from(plain[0]));
             host.diag_control_opcode(plain[0]);
             note_control_rx(s, &plain);
+            let prev_params = s.conn.params;
             match s.control.on_pdu(&mut s.conn, &plain[..len], LOCAL_VERSION) {
                 Ok(action) => {
                     // DLE takes effect once the request or response has been
@@ -2670,7 +2712,10 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                         }
                         ControlAction::None => {
                             Session::<E>::record_update_instant(
+                                &s.conn,
+                                prev_params,
                                 &mut s.update_instant,
+                                &mut s.update_report,
                                 &plain[..len],
                             );
                         }
