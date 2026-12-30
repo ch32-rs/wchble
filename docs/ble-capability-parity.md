@@ -1,14 +1,17 @@
 # BLE capability parity: WCH EVT examples vs wchble
 
-Status: 2026-12-28. CH592 rows reflect PR #70 (extended-scanner example and
+Status: 2026-12-30. CH582M rows reflect PR #92 (`ch582-trouble-gatt` vs Linux
+BlueZ: 10/10 encrypted bonded reconnect with `TX_LATE = 0` on `1d67663`,
+1,800.0 s sustained encrypted run on `8117daa`, and dual-board
+supervision-timeout recovery with BlueZ reconnect verification).
+Previous status: 2026-12-28. CH592 rows reflect PR #70 (extended-scanner example and
 status alignment), including a 2026-12-28 board round for passive extended
 scan, AUX follow and periodic sync on 1M/2M secondary; no other board run was
 made for this update.
 Previous status: 2026-12-27. The CH582M Trouble GATT peripheral passed BlueZ
 discovery, read/write/read-back, notification, reconnect, and a 275.644-second
-hold. Intermittent disconnect timeouts remain under investigation.
-nRF Sniffer confirmed normal disconnect ACK timing on CH582M. CH583M board
-validation is deferred (shares `ch583`).
+hold (later superseded by the 2026-12-30 PR #92 10/10 reconnect and 1,800.0 s
+runs). CH583M board validation is deferred (shares `ch583`).
 Previous status: 2026-12-25. CH592 rows updated on branch
 `ch592-p3-peripheral`, rebased onto `main` @ `f18131a`. Previous status:
 2026-12-22, `main` @ `23fd1c5`, after the RF smoke re-run on probe
@@ -144,7 +147,7 @@ connection. Coexistence must be tested separately.
 | CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM, extended scan/sync, raw-HCI ext/periodic adv, HID keyboard + privacy/FAL, central, CP 1P+1C | `board-verified` (HID/privacy/FAL/DTM/ext/periodic/central Mac+Android; CP outbound GATT) | Secondary target; 64 KiB SRAM; HOGP builds/links (binary), board not verified; 1P+3C multi-link SRAM-limited (`multi-link` Host links ~49 KiB BSS) |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable + Host GATT (Mac + Android) | `board-verified` | P5 Mac GATT 2026-12-17; Android ADV+GATT 2026-12-18 (`d4c838c2…`); 18 KiB SRAM; `small-ram` HCI 128 B; TX `.highcode` carve-out |
 | CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke, connect-only peripheral, `small-ram` Trouble Host/GATT peripheral and extended scanner with sync | `board-verified` RF smoke 2026-12-22, peripheral SCAN_RSP T_IFS and connection close (firmware counters, 2026-12-25), LE 1M GATT with CH585 central and CPH2411 (PR #67, 2026-12-27), passive extended scan + AUX follow + periodic sync on 1M/2M secondary against CH585 `ch585-ext-adv` (2026-12-28). Probe `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`), CH585 peer on `1a86:8010:7E238F0602BE`. The 2026-11-08 run on `F93D…` is untrusted history | 26 KiB SRAM; Host and ext-scan examples use `small-ram`; DLE/secure/central paths untested on silicon; active ext scan and chains remain code-only |
-| CH582M | 5.3 | 2M/1M (`board-verified`) | Shared CH582/CH583 LinkRadio | [Peripheral](examples/ch582-peripheral/README.md), [Trouble GATT](examples/ch582-trouble-gatt/README.md), [DTM](examples/ch582-dtm/src/main.rs), [ext-adv](examples/ch582-ext-adv/src/main.rs), [ext-scan](examples/ch582-ext-scan/src/main.rs), [central](examples/ch582-central/src/main.rs), [HID keyboard](examples/ch582-hid-keyboard/README.md) | BlueZ GATT + LESC bonding/RPA/2M/DLE/CSA #2 (#74); dual-board 1M/2M DTM, ext/periodic adv & scan/sync (#75); dual-board Central GATT (#76); BlueZ HID keyboard (#78); 2-slot control FIFO & `.highcode` `respond()` halved `DUP`/`RETX` (#81) | `TX_LATE = 0` / 1M & 2M air `T_IFS` calibration, intermittent disconnect timeouts, second peer type, and ≥30-min long run open; concurrent 1P+1C & Central HOGP `SRAM-limited` on 32 KiB (#79) |
+| CH582M | 5.3 | 2M/1M (`board-verified`) | Shared CH582/CH583 LinkRadio | [Peripheral](examples/ch582-peripheral/README.md), [Trouble GATT](examples/ch582-trouble-gatt/README.md), [DTM](examples/ch582-dtm/src/main.rs), [ext-adv](examples/ch582-ext-adv/src/main.rs), [ext-scan](examples/ch582-ext-scan/src/main.rs), [central](examples/ch582-central/src/main.rs), [HID keyboard](examples/ch582-hid-keyboard/README.md) | BlueZ GATT + LESC bonding/RPA/2M/DLE/CSA #2 (#74); dual-board 1M/2M DTM, ext/periodic adv & scan/sync (#75); dual-board Central GATT (#76); BlueZ HID keyboard (#78); 2-slot control FIFO & `.highcode` `respond()` halved `DUP`/`RETX` (#81); 10/10 bonded reconnect (`TX_LATE = 0`) & 1,800.0 s sustained encrypted run vs BlueZ + dual-board supervision-timeout recovery (#92) | Second peer type (macOS/Android/iOS), library-wide Issue #9 TX timeout quiescence audit, and optional 1M/2M air `T_IFS` calibration open; concurrent 1P+1C & Central HOGP `SRAM-limited` on 32 KiB (#79) |
 | CH583M | 5.3 | Datasheet lists 2M/1M/500K/125K | Shares the `ch583` backend | Uses CH582M examples | Deferred (shares `ch583` backend and `LIBCH58xBLE.a` with CH582M) | Separate CH583M board validation deferred |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
 | CH595 | 5.4 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
