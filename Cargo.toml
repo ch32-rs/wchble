@@ -91,6 +91,9 @@ small-ram-highcode-adv = ["small-ram-highcode"]
 # Opt into 128-byte HCI packets. CH573 with `small-ram` selects this ceiling
 # automatically; other small-RAM builds retain the 255-byte default.
 hci-packet-128 = []
+# Fit the CH573 keyboard database by sizing link buffers for 27 octets
+# plus the MIC. Other CH573 examples keep the full-size link buffers.
+ch573-legacy-ll = ["ch573", "small-ram", "hci-packet-128"]
 # Four concurrent links (1 peripheral + 3 central). Requires the larger
 # non-small-ram HCI rings; not available together with `small-ram`.
 multi-link = []

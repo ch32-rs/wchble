@@ -17,9 +17,9 @@ pub struct AclFragment {
     pub len: u16,
 }
 
-/// Largest on-air data-PDU payload this layer can store: the DLE maximum of
-/// 251 octets, MIC included. The effective per-link limit is smaller until
-/// DLE completes; [`LinkSequence::set_max_payloads`] applies it.
+/// Storage limit including the MIC (251 octets by default, 31 with
+/// `ch573-legacy-ll`). [`LinkSequence::set_max_payloads`] applies the
+/// negotiated per-link limits within this bound.
 pub const MAX_LEGACY_PAYLOAD: usize = crate::ll::enc::MAX_ENCRYPTED;
 
 use super::dle::{LL_DEFAULT_RX_PAYLOAD, LL_LEGACY_PAYLOAD, LL_MAX_PAYLOAD};
@@ -394,22 +394,23 @@ mod tests {
             RxStatus::Invalid
         );
 
+        const LIMIT: usize = MAX_LEGACY_PAYLOAD;
         link.set_max_payloads(251, 251);
-        assert_eq!(link.tx_max_payload(), 251);
+        assert_eq!(link.tx_max_payload(), LIMIT as u16);
         assert_eq!(
-            link.on_rx(2, &[1; 251], true, true).status,
+            link.on_rx(2, &[1; LIMIT], true, true).status,
             RxStatus::Accepted
         );
         assert_eq!(
-            link.on_rx(2, &[1; 252], true, true).status,
+            link.on_rx(2, &[1; LIMIT + 1], true, true).status,
             RxStatus::Invalid
         );
-        assert_eq!(link.queue(2, &[1; 252]), Err(TxError::Length));
-        assert!(link.queue(2, &[1; 251]).is_ok());
+        assert_eq!(link.queue(2, &[1; LIMIT + 1]), Err(TxError::Length));
+        assert!(link.queue(2, &[1; LIMIT]).is_ok());
         // Clamping protects the buffers from caller mistakes.
         link.set_max_payloads(0, u16::MAX);
         assert_eq!(link.tx_max_payload(), 27);
-        assert_eq!(link.rx_max_payload(), 251);
+        assert_eq!(link.rx_max_payload(), LIMIT as u16);
     }
 
     #[test]

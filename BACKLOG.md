@@ -237,8 +237,12 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   [CH573 RX and TX](examples/ch573-dtm/README.md) against CH582.
   Receiver Test End matched the CRC-valid count in both directions.
   CH573 rejected 2M and Coded before accepting the 1M command.
-- [ ] Bring up Peripheral HID. Measure
-  SRAM and stack headroom for DLE, security and privacy separately.
+- [x] **Unencrypted Peripheral HID (2026-12-31).** Linux BlueZ verified
+  the [CH573 keyboard](examples/ch573-hid-keyboard/README.md) across three
+  connections, including the Report Map, Report and Boot input notifications,
+  LED writes, suspend/resume and state reset on reconnect.
+- [ ] Measure SRAM and stack headroom for DLE, security and privacy separately.
+  Pairing, bonding and desktop HID integration remain open.
 - [x] **P5 reconnect and budget expiry on Linux BlueZ (2026-12-30).**
   nRF Sniffer showed unacknowledged late replies preceding supervision
   timeout. SRAM polling and copying reduced the response delay. BlueZ

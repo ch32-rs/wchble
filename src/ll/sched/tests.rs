@@ -1357,7 +1357,11 @@ fn widening_moves_the_rx_prepare_point_per_event() {
     assert_eq!(after.validate(after.prepare_us), Ok(()));
     conn.set_rx_max_payload(251);
     let dle = PeripheralAdapter { conn: conn.clone() }.window();
-    assert!(dle.min_service_us > after.min_service_us);
+    if cfg!(feature = "ch573-legacy-ll") {
+        assert_eq!(dle.min_service_us, after.min_service_us);
+    } else {
+        assert!(dle.min_service_us > after.min_service_us);
+    }
     assert_eq!(dle.validate(dle.prepare_us), Ok(()));
 }
 

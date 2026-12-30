@@ -34,7 +34,7 @@ use crate::crypto::{Aes128, AesEngine};
 
 use super::ctrl::{ControlPdu, EncReq, EncRsp};
 
-/// Largest plaintext payload of an encrypted PDU: the 251-octet air ceiling
+/// Largest plaintext payload of an encrypted PDU: the configured air ceiling
 /// minus the MIC. It also covers pre-DLE peers: an Android Central has been
 /// observed sending 28-octet encrypted PDUs without negotiating. The
 /// negotiated per-link limit is smaller until DLE completes; see
@@ -895,11 +895,21 @@ mod tests {
         let plaintext = [0x5a; MAX_PLAINTEXT];
         let len = tx.encrypt(0x02, &plaintext, &mut wire).unwrap();
         assert_eq!(len, MAX_ENCRYPTED);
-        assert_eq!(len, 251);
+        assert_eq!(
+            len,
+            if cfg!(feature = "ch573-legacy-ll") {
+                31
+            } else {
+                251
+            }
+        );
         let mut rx = peripheral();
         rx.enable_rx();
         let mut plain = [0; MAX_PLAINTEXT];
-        assert_eq!(rx.decrypt(0x02, &wire[..len], &mut plain), Ok(247));
+        assert_eq!(
+            rx.decrypt(0x02, &wire[..len], &mut plain),
+            Ok(MAX_PLAINTEXT)
+        );
         assert_eq!(&plain, &plaintext);
     }
 

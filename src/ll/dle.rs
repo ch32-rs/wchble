@@ -7,9 +7,13 @@ use crate::crypto::BLE_MIC_LEN;
 /// (Core 5.4, Vol 6, Part B, §4.5.10). The MIC is a separate on-air field,
 /// so an encrypted PDU may reach 255 octets on air; this controller keeps
 /// its air ceiling at 251 and therefore advertises `LL_MAX_PLAINTEXT`.
+#[cfg(not(feature = "ch573-legacy-ll"))]
 pub const LL_MAX_PAYLOAD: u16 = 251;
+/// The CH573 keyboard reserves a legacy payload plus space for the MIC.
+#[cfg(feature = "ch573-legacy-ll")]
+pub const LL_MAX_PAYLOAD: u16 = LL_LEGACY_PAYLOAD + BLE_MIC_LEN as u16;
 /// Largest payload this controller receives or sends inside one LL PDU:
-/// 251 on air minus the MIC, which is what we put in the octet fields.
+/// subtract the MIC before advertising the octet fields.
 pub const LL_MAX_PLAINTEXT: u16 = LL_MAX_PAYLOAD - BLE_MIC_LEN as u16;
 /// Legacy payload of a data PDU, MIC excluded.
 pub const LL_LEGACY_PAYLOAD: u16 = 27;
@@ -372,7 +376,7 @@ mod tests {
             max_tx_time: 60000,
         }
         .clamped();
-        assert_eq!(clamped.max_rx_octets, 251);
+        assert_eq!(clamped.max_rx_octets, LL_MAX_PAYLOAD);
         assert_eq!(clamped.max_rx_time, LL_LEGACY_TIME_US);
         assert_eq!(clamped.max_tx_octets, 27);
         assert_eq!(clamped.max_tx_time, 2120);
@@ -400,17 +404,17 @@ mod tests {
             .saturating_sub(4)
             .min(LL_MAX_PLAINTEXT as usize) as u16;
         assert!(dle.negotiated());
-        // The local advertisement is a payload count: 251 on air minus MIC,
+        // The local advertisement is a payload count excluding the MIC,
         // further capped by HCI packet capacity.
         assert_eq!(rsp.max_rx_octets, expected_rx);
-        assert_eq!(rsp.max_tx_octets, 247);
-        assert_eq!(dle.tx_payload(), 247);
+        assert_eq!(rsp.max_tx_octets, LL_MAX_PLAINTEXT);
+        assert_eq!(dle.tx_payload(), LL_MAX_PLAINTEXT);
         assert_eq!(dle.rx_payload(), expected_rx);
-        assert_eq!(dle.tx_octets(false), 247);
-        assert_eq!(dle.tx_octets(true), 251);
+        assert_eq!(dle.tx_octets(false), LL_MAX_PLAINTEXT);
+        assert_eq!(dle.tx_octets(true), LL_MAX_PAYLOAD);
         assert_eq!(dle.rx_octets(false), expected_rx);
         assert_eq!(dle.rx_octets(true), expected_rx + 4);
-        assert_eq!(dle.tx_plaintext(), 247);
+        assert_eq!(dle.tx_plaintext(), LL_MAX_PLAINTEXT as usize);
     }
 
     #[test]
@@ -426,7 +430,7 @@ mod tests {
 
         // A 128-byte HCI packet leaves 124 bytes for the ACL payload, so the
         // advertised DLE receive window must not claim the full 247 bytes.
-        assert_eq!(local_rx_octets_for_hci(128), 124);
+        assert_eq!(local_rx_octets_for_hci(128), 124.min(LL_MAX_PLAINTEXT));
         assert_eq!(local_rx_octets_for_hci(255), LL_MAX_PLAINTEXT);
     }
 
@@ -452,7 +456,7 @@ mod tests {
         // HCI capacity may cap it further.
         assert_eq!(dle.rx_octets(true), (effective_rx + 4).min(130));
         assert_eq!(dle.rx_octets(false), effective_rx);
-        assert_eq!(dle.tx_octets(true), 251);
+        assert_eq!(dle.tx_octets(true), LL_MAX_PAYLOAD);
     }
 
     #[test]
@@ -465,15 +469,15 @@ mod tests {
             max_tx_octets: 100,
             max_tx_time: 1120,
         });
-        assert_eq!(dle.tx_octets(false), 65);
-        assert_eq!(dle.rx_octets(false), 100);
+        assert_eq!(dle.tx_octets(false), 65.min(LL_MAX_PLAINTEXT));
+        assert_eq!(dle.rx_octets(false), 100.min(LL_MAX_PLAINTEXT));
         assert_eq!(dle.tx_time_us(), 848);
         assert_eq!(dle.rx_time_us(), 1120);
         // `LE Set Data Length` is a TX-only preference: it must not shrink
         // the receive limit the peer already negotiated.
         dle.set_local_tx(27, 328);
         assert_eq!(dle.tx_octets(false), 27);
-        assert_eq!(dle.rx_octets(false), 100);
+        assert_eq!(dle.rx_octets(false), 100.min(LL_MAX_PLAINTEXT));
         assert_eq!(dle.tx_time_us(), 328);
         assert_eq!(dle.rx_time_us(), 1120);
         let expected_rx = crate::hci::transport::HCI_PACKET_CAPACITY
@@ -494,9 +498,9 @@ mod tests {
             max_tx_octets: 247,
             max_tx_time: 328,
         });
-        assert_eq!(dle.tx_octets(false), 31);
+        assert_eq!(dle.tx_octets(false), 31.min(LL_MAX_PLAINTEXT));
         assert_eq!(dle.tx_octets(true), 31);
-        assert_eq!(dle.rx_octets(false), 31);
+        assert_eq!(dle.rx_octets(false), 31.min(LL_MAX_PLAINTEXT));
         assert_eq!(dle.rx_octets(true), 31);
         // 2120 us admits 255 octets on air, so the octet field decides.
         dle.on_peer_length(LengthParams {
@@ -505,8 +509,8 @@ mod tests {
             max_tx_octets: 247,
             max_tx_time: 2120,
         });
-        assert_eq!(dle.tx_octets(false), 247);
-        assert_eq!(dle.tx_octets(true), 251);
+        assert_eq!(dle.tx_octets(false), LL_MAX_PLAINTEXT);
+        assert_eq!(dle.tx_octets(true), LL_MAX_PAYLOAD);
     }
 
     #[test]

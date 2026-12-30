@@ -4,6 +4,11 @@ Experimental CH573 P5 bring-up: a `SoftRunner` controller plus Trouble Host
 drives legacy advertising, accepts one unencrypted connection, and serves a
 minimal GATT service (`0xFFF0` / `0xFFF1` read, write, notify).
 
+The P5 application lives in [the binary](src/bin/ch573-trouble-adv.rs).
+The [shared library](src/lib.rs) also runs the controller and Trouble
+tasks for the [CH573 keyboard](../ch573-hid-keyboard/README.md). Only the
+keyboard selects the compact diagnostics and 27-octet link payload.
+
 The Host owns advertising through HCI. The radio task executes the
 controller's TX requests, listens for `CONNECT_IND` after each `ADV_IND` (and
 answers `SCAN_REQ` with the configured scan response), then serves connection
@@ -40,8 +45,8 @@ The advertiser uses two disjoint regions in the link TX buffer. The
 controller confirms a radio stop before handing that storage to the
 connection. The GATT table has ten entries for the three services,
 three characteristic declarations, their values and one CCCD. With the
-CI dependencies the default build leaves 4,384 bytes between static RAM
-and the stack top. The self-test leaves 4,408 bytes. These are linker
+CI dependencies the default build leaves 4,376 bytes between static RAM
+and the stack top. The self-test leaves 4,400 bytes. These are linker
 budgets. Runtime stack depth depends on the call path. The linker checks
 the actual stack top, reserving at least 4,352 bytes when DMA storage is
 in BSS. An empty `.dma_buffer` section can have address zero.

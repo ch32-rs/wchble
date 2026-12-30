@@ -7,6 +7,8 @@ edition = "2021"
 publish = false
 
 [features]
+# Keep only the first 32 diagnostic words for the legacy keyboard.
+compact = ["wchble/ch573-legacy-ll"]
 # On-board synthetic peer. Exercises the Host without transmitting.
 host-self-test = []
 

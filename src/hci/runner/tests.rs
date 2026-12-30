@@ -801,10 +801,11 @@ fn dle_commands_report_the_maximum_and_store_the_suggestion() {
     pollster::block_on(async {
         inject_cmd(0x202f, &[]);
         runner.serve_one().await;
+        let max = LL_MAX_PLAINTEXT as u8;
         expect_command_complete(
             0x202f,
             HCI_SUCCESS,
-            &[0xf7, 0, 0x48, 0x08, 0xf7, 0, 0x48, 0x08],
+            &[max, 0, 0x48, 0x08, max, 0, 0x48, 0x08],
         );
 
         inject_cmd(0x2060, &[]);
