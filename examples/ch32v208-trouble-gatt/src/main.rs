@@ -545,7 +545,8 @@ impl<F: Future> IdleHook for GattIdle<'_, F> {
             PeripheralEvent::ScanReqAllowed => inc(10),
             PeripheralEvent::ScanRspSent(Response::Completed) => inc(11),
             PeripheralEvent::ScanRspSent(Response::Unconfirmed) => {}
-            PeripheralEvent::ScanRspErr => inc(12),
+            PeripheralEvent::ScanRspLate => inc(12),
+            PeripheralEvent::ScanRspErr => inc(5),
             PeripheralEvent::ConnectIndSeen => inc(13),
             PeripheralEvent::ConnectRejected { admit_us } => {
                 #[cfg(feature = "privacy")]
@@ -1161,7 +1162,11 @@ fn main() -> ! {
             &clock,
             &mut idle_hook,
             &mut extras,
-            PeripheralConfig::new(LOCAL_FEATURES).with_duration_us(budget),
+            PeripheralConfig::new(LOCAL_FEATURES)
+                .with_duration_us(budget)
+                .with_terminate_before_budget(false)
+                .with_adv_jitter_us(0)
+                .with_disabled_idle_us(3_000),
         )
     };
     if outcome == PeripheralOutcome::RadioFault {
