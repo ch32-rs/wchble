@@ -15,8 +15,7 @@ hold (later superseded by the 2026-12-30 PR #92 10/10 reconnect and 1,800.0 s
 runs). CH583M board validation is deferred (shares `ch583`).
 Previous status: 2026-12-25. CH592 rows updated on branch
 `ch592-p3-peripheral`, rebased onto `main` @ `f18131a`. Previous status:
-2026-12-22, `main` @ `23fd1c5`, after the RF smoke re-run on probe
-`1a86:8010:2FC58F06B4A9`.
+2026-12-22, `main` @ `23fd1c5`, after the RF smoke re-run.
 
 Previous status: 2026-12-20, `main` @ `196ba68` plus the `ch32v208-parity`
 branch commits. V208 CP dual-role now lives in `examples/ch32v208-cp-gatt`
@@ -55,10 +54,7 @@ Rules:
 - CH32V208 BLE examples are not in the local `CH32V20xEVT` extraction (only
   `EVT/EXAM/SRC` is present). Rows sourced from
   `openwch/ch32v20x` are marked `external-evidence` with the commit.
-- Board identity must be re-checked for every hardware session. Recorded
-  probes: CH573 `1a86:8010:5CED8F06E1D2`, CH32V208
-  `1a86:8010:7E238F0602BE`, CH585 `1a86:8010:F93D8F067E10`,
-  CH592 `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`, 2026-12-22).
+- Board identity must be re-checked for every hardware session.
 
 ## Official inventory
 
@@ -93,7 +89,7 @@ claim that every chip has the RAM to hold it in wchble.
 
 | Capability | Official source | What the source actually does | wchble status | Gap / disposition |
 | --- | --- | --- | --- | --- |
-| Extended advertising (primary + AUX) | CH585 has no dedicated folder; `SYNC_ADV` uses periodic; vendor library supports extended sets | `ADV_EXT_IND` + `AUX_ADV_IND`; secondary PHY selectable | `board-verified` one set, non-connectable, non-scannable, 1M/2M AUX on CH585 (`examples/ch585-trouble-gatt --features x2-ext-adv`, `examples/ch585-ext-adv`) and CH32V208 (`examples/ch32v208-ext-adv`, 2026-12-16, probe `1a86:8010:7E238F0602BE`) through raw HCI 0x2036/0x2037/0x2039 (`src/ll/adv.rs` `ExtAdvState`) | No connectable/scannable ext set; no AUX chain |
+| Extended advertising (primary + AUX) | CH585 has no dedicated folder; `SYNC_ADV` uses periodic; vendor library supports extended sets | `ADV_EXT_IND` + `AUX_ADV_IND`; secondary PHY selectable | `board-verified` one set, non-connectable, non-scannable, 1M/2M AUX on CH585 (`examples/ch585-trouble-gatt --features x2-ext-adv`, `examples/ch585-ext-adv`) and CH32V208 (`examples/ch32v208-ext-adv`, 2026-12-16) through raw HCI 0x2036/0x2037/0x2039 (`src/ll/adv.rs` `ExtAdvState`) | No connectable/scannable ext set; no AUX chain |
 | Extended scanning | `SYNC_SCAN/APP/observer.c`; vendor `GAPRole_ObserverStartDiscovery` with extended info | Scans extended advertising, reads `periodicAdvInterval`, creates sync | `board-verified` on CH585 (2026-12-12, post-re-review round) and CH32V208 (2026-12-16, `examples/ch32v208-ext-scan`): 0x2041/0x2042, extended-header/AuxPtr parsing and 0x0d reports (`src/ll/scan.rs`, `src/hci/runner.rs`); the `Data` field of the HCI event matched the 128-byte X2a marker byte-for-byte (CH585: 1M 38/38, 2M 35/35 AUX; V208: plain 1M 30 reports/32 AUX, plain 2M 58/61; sync 1M 186 reports/0 misses, 2M 181/1). Sources were the CH32V208 beacon fixture for CH585 and `examples/ch585-ext-adv` (1M/2M, plain/periodic) for CH32V208. CH592 has its own example (`examples/ch592-ext-scan`, `board-verified` 2026-12-28: plain 1M 36/36 AUX, plain 2M 22/22, sync 95/0 misses 1M and 176/0 2M, marker matched); CH573 is `code` through the shared controller | Passive 1M primary only; active scan/`AUX_SCAN_REQ` is not implemented; long AuxPtr offsets, ACAD, chains and the directed/anonymous on-air paths are code-only |
 | Periodic advertising | `SYNC_ADV/APP/broadcaster.c` | Periodic advertising enabled; `DEFAULT_PERIODIC_INTERVAL=80` (100 ms); ADI and TX power included | `board-verified` HCI-driven on-air advertiser on CH585 and CH32V208 (2026-12-16): `examples/ch585-ext-adv --features periodic[,phy-2m]` and `examples/ch32v208-ext-adv --features periodic[,phy-2m]` send SyncInfo in AUX_ADV_IND and one AUX_SYNC_IND per 160 ms round through 0x203e/0x203f/0x2040; scanners received 1M/2M periodic reports (CH585->V208: 186/0 and 181/1; V208->CH585: 179/4 and 171/6) with the X2a marker match. HCI/LL state and builders remain host-tested (`src/ll/adv.rs`, `src/ll/sync.rs`, `src/hci/runner.rs`). The V208 fixture (`examples/ch32v208-ble --features x2-periodic-beacon[-2m]`) remains a direct-state signal source | Connection coexistence still open; no periodic list/PAwR |
 | Periodic sync | `SYNC_SCAN/APP/observer.c` | `GAPRole_CreateSync`, periodic interval, sync timeout, periodic reports | `board-verified` on CH585 and CH32V208 (2026-12-16): `examples/ch585-ext-scan --features sync` and `examples/ch32v208-ext-scan --features sync` establish explicit-address `0x2044` sync and receive 0x0f reports from the raw-HCI periodic sources on both secondary PHYs. V208 scanner: 186 (1M, 0 misses) and 181 (2M, 1 miss) reports; CH585 scanner: 179/4 and 171/6; `Periodic_Advertising_Interval` 128 and the **last** HCI 0x0f `Data` matched the 128-byte X2a marker. Earlier CH585 round against the V208 fixture: 165/0 and 175/4. `SyncInfo`/`SyncReceiver` (`src/ll/sync.rs`) and cancel/list/receive-enable/`0x10` are `host-tested` (`bt-hci` decoded) | Receive-only; no nRF Connect peer check; periodic list on-air path, `0x2046`/`0x2059` on air, and connection coexistence are not board-verified |
@@ -112,7 +108,7 @@ connection. Coexistence must be tested separately.
 | Heart Rate | `HeartRate/APP/heartrate.c` | HRS measurements every 2 s; Battery and DIS | `absent` as a profile; GATT/DIS/Battery primitives exist | Phase 5 |
 | Cycling Speed and Cadence | `CyclingSensor/APP/cyclingsensor.c` | CSC measurements; Battery and DIS | `absent` as a profile | Phase 5 |
 | Running Speed and Cadence | `RunningSensor/APP/runningsensor.c` | RSC measurements; Battery and DIS | `absent` as a profile | Phase 5 |
-| HID keyboard | `HID_Keyboard/APP/hidkbd.c` | HID over GATT; report map; 2M request | `board-verified` encrypted keyboard on CH585 (`examples/ch585-hid-keyboard`) and CH32V208 (`examples/ch32v208-hid-keyboard`, 2026-12-16, probe `1a86:8010:7E238F0602BE`) | Report map coverage only |
+| HID keyboard | `HID_Keyboard/APP/hidkbd.c` | HID over GATT; report map; 2M request | `board-verified` encrypted keyboard on CH585 (`examples/ch585-hid-keyboard`) and CH32V208 (`examples/ch32v208-hid-keyboard`, 2026-12-16) | Report map coverage only |
 | HID mouse | `HID_Mouse/APP/hidmouse.c` | 4-byte mouse report; 2M request | `absent` as an example; HOGP host parses mouse reports (`src/hogp.rs`) | Phase 5 |
 | HID consumer control | `HID_Consumer/APP/hidconsumer.c` | Consumer report; 2M request | `absent` | Phase 5 |
 | HID touch | `HID_Touch/APP/hidtouch.c` | 6-byte touch report; 2M request | `absent` | Phase 5 |
@@ -132,7 +128,7 @@ connection. Coexistence must be tested separately.
 | Capability | Official source | What the source actually does | wchble status | Gap / disposition |
 | --- | --- | --- | --- | --- |
 | OTA / IAP | `BackupUpgrade_IAP`, `BackupUpgrade_JumpIAP`, `BackupUpgrade_OTA`, `OnlyUpdateApp_*`; OTA PDF | Vendor boot layout with fixed LIB and swappable APP; OTA transport is vendor-specific | `code` image header/boot selection (`src/ota/mod.rs`); boot-manager and slot examples (`examples/ch585-boot-manager`, `ch585-ota-layout`); no BLE DFU transport | Blocked: secure image 345,384 B > 216 KiB slot; user decision 2026-11-24 rejects CRC-only/lab DFU |
-| Direct Test Mode | `Direct_Test_Mode/APP/RF_dtm.c`, `RF_main.c` | HCI DTM over UART1 at 115200: 1M/2M RX/TX, Test End, enhanced 0x2033/0x2034, power/PA/LNA/single-carrier | SoftRunner path `board-verified` on CH585 and now CH32V208 (2026-12-16, probe `1a86:8010:7E238F0602BE`): V208 RX 1M/2M vs CH585 TX and V208 TX 1M/2M vs CH585 RX, `rx_ok` 15131/20997 and 17339/25467 with Test End counts; whitening OFF / EVT AA+CRC; UART H4, vendor `0xFFxx`, and Coded DTM not claimed | Phase 4 SoftRunner merged; UART HCI follow-up |
+| Direct Test Mode | `Direct_Test_Mode/APP/RF_dtm.c`, `RF_main.c` | HCI DTM over UART1 at 115200: 1M/2M RX/TX, Test End, enhanced 0x2033/0x2034, power/PA/LNA/single-carrier | SoftRunner path `board-verified` on CH585 and now CH32V208 (2026-12-16): V208 RX 1M/2M vs CH585 TX and V208 TX 1M/2M vs CH585 RX, `rx_ok` 15131/20997 and 17339/25467 with Test End counts; whitening OFF / EVT AA+CRC; UART H4, vendor `0xFFxx`, and Coded DTM not claimed | Phase 4 SoftRunner merged; UART HCI follow-up |
 | CH585 BLE Host | CH585 EVT examples | Full vendor Host/GATT roles | `board-verified` Host/GATT/central/HOGP (`examples/ch585-trouble-gatt`, `ch585-central`) | Primary target |
 | CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`), SoftRunner DTM (`examples/ch32v208-dtm`), extended scan/sync (`examples/ch32v208-ext-scan`), raw-HCI extended/periodic advertising (`examples/ch32v208-ext-adv`), encrypted HID keyboard + privacy/FAL (`examples/ch32v208-hid-keyboard`, 2026-12-16; privacy/FAL re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix), Mac/Android central 3/3 via scheduled TX (`examples/ch32v208-central`, `CONNECT_OFFSET=120`, 2026-12-16), CP 1P+1C outbound GATT (`examples/ch32v208-cp-gatt`, 2026-12-16 combined image); HOGP builds/links (binary) on the 2026-12-19 split crate, board not verified; 1P+3C `multi-link` SRAM-limited | Secondary target; Coded explicitly rejected; PAwR not verified |
 | CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 Host/GATT Mac (2026-12-17) and Android ADV+GATT (2026-12-18) on `examples/ch573-trouble-adv` | Reconnection / deadline expiry still open |
@@ -147,7 +143,7 @@ connection. Coexistence must be tested separately.
 | CH585 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
 | CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM, extended scan/sync, raw-HCI ext/periodic adv, HID keyboard + privacy/FAL, central, CP 1P+1C | `board-verified` (HID/privacy/FAL/DTM/ext/periodic/central Mac+Android; CP outbound GATT) | Secondary target; 64 KiB SRAM; HOGP builds/links (binary), board not verified; 1P+3C multi-link SRAM-limited (`multi-link` Host links ~49 KiB BSS) |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable + Host GATT (Mac + Android) | `board-verified` | P5 Mac GATT 2026-12-17; Android ADV+GATT 2026-12-18 (`d4c838c2…`); 18 KiB SRAM; `small-ram` HCI 128 B; TX `.highcode` carve-out |
-| CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke, connect-only peripheral, `small-ram` Trouble Host/GATT peripheral and extended scanner with sync | `board-verified` RF smoke 2026-12-22, peripheral SCAN_RSP T_IFS and connection close (firmware counters, 2026-12-25), LE 1M GATT with CH585 central and CPH2411 (PR #67, 2026-12-27), passive extended scan + AUX follow + periodic sync on 1M/2M secondary against CH585 `ch585-ext-adv` (2026-12-28). Probe `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`), CH585 peer on `1a86:8010:7E238F0602BE`. The 2026-11-08 run on `F93D…` is untrusted history | 26 KiB SRAM; Host and ext-scan examples use `small-ram`; DLE/secure/central paths untested on silicon; active ext scan and chains remain code-only |
+| CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke, connect-only peripheral, `small-ram` Trouble Host/GATT peripheral and extended scanner with sync | `board-verified` RF smoke 2026-12-22, peripheral SCAN_RSP T_IFS and connection close (firmware counters, 2026-12-25), LE 1M GATT with CH585 central and CPH2411 (PR #67, 2026-12-27), passive extended scan + AUX follow + periodic sync on 1M/2M secondary against CH585 `ch585-ext-adv` (2026-12-28). The 2026-11-08 run is untrusted history | 26 KiB SRAM; Host and ext-scan examples use `small-ram`; DLE/secure/central paths untested on silicon; active ext scan and chains remain code-only |
 | CH582M | 5.3 | 2M/1M (`board-verified`) | Shared CH582/CH583 LinkRadio | [Peripheral](examples/ch582-peripheral/README.md), [Trouble GATT](examples/ch582-trouble-gatt/README.md), [DTM](examples/ch582-dtm/src/main.rs), [ext-adv](examples/ch582-ext-adv/src/main.rs), [ext-scan](examples/ch582-ext-scan/src/main.rs), [central](examples/ch582-central/src/main.rs), [HID keyboard](examples/ch582-hid-keyboard/README.md) | BlueZ GATT + LESC bonding/RPA/2M/DLE/CSA #2 (#74); dual-board 1M/2M DTM, ext/periodic adv & scan/sync (#75); dual-board Central GATT (#76); BlueZ HID keyboard (#78); 2-slot control FIFO & `.highcode` `respond()` halved `DUP`/`RETX` (#81); 10/10 bonded reconnect on `main` `70ed723` (`TX_LATE = 1`, `SUPV = 0`, `errors = 0`, ELF `89b2ce2b...`) & 1,800.0 s sustained encrypted run (`8117daa`) vs BlueZ + dual-board supervision-timeout recovery (#92) | Second peer type (macOS/Android/iOS), library-wide Issue #9 TX timeout quiescence audit, and optional `TX_LATE = 0` / 1M & 2M air `T_IFS` calibration open; concurrent 1P+1C & Central HOGP `SRAM-limited` on 32 KiB (#79) |
 | CH583M | 5.3 | Datasheet lists 2M/1M/500K/125K | Shares the `ch583` backend | Uses CH582M examples | Deferred (shares `ch583` backend and `LIBCH58xBLE.a` with CH582M) | Separate CH583M board validation deferred |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
@@ -170,13 +166,11 @@ connection. Coexistence must be tested separately.
 
 ## Known evidence conflicts and traps
 
-1. **CH592 probe serial.** The older `examples/ch592-rf-smoke/README.md`
-   record named `1a86:8010:F93D8F067E10` for a 2026-11-08 run; that serial now
-   maps to the CH585 probe, so the run is retained only as untrusted history.
-   The current CH592 board is on `1a86:8010:2FC58F06B4A9` (Chip ID
-   `0x92000000`, re-checked 2026-12-22); re-check per session.
-2. **CH32V208 probe serial.** Older records use `2FC48F06B4A8`; the current
-   map uses `7E238F0602BE`. Both are historical; re-check per session.
+1. **CH592 board identity.** The probe assignment recorded on 2026-11-08
+   later mapped to CH585. Treat that run as untrusted history. CH592 was
+   re-checked on 2026-12-22 (Chip ID `0x92000000`).
+2. **CH32V208 board identity.** Probe assignments have changed between
+   sessions. Re-check each time.
 3. **CH585/CH592/CH32V208 Coded.** `set_phy` now rejects Coded explicitly by
    keeping 1M; the datasheets list only 2M/1M and no Coded board evidence exists.
    The old fall-through behaviour is removed.
@@ -209,7 +203,7 @@ connection. Coexistence must be tested separately.
   CH585 example builds for 1P+3C. Host tests pass (`cargo test`, 77;
   `--features ch585,controller`, 550; `--features ch585,controller,multi-link`,
   552; `--features ch32v208,controller,multi-link`, 552).
-- CH585 board attempt (2026-12-11, probe `1a86:8010:F93D8F067E10`): reached
+- CH585 board attempt (2026-12-11): reached
   1 inbound + 1 outbound link with a complete GATT cycle and `TX_LATE=0`;
   the second outbound connect landed on the first advertiser because three
   macOS `CBPeripheralManager` processes share one controller address. The
@@ -225,8 +219,8 @@ connection. Coexistence must be tested separately.
   `--features ch32v208,controller` 570; `--features ch585,controller,multi-link`
   572.
 - Phase 2 board round (2026-12-12, second round after the PR #57 review,
-  CH585 probe `1a86:8010:F93D8F067E10`): scanner image `cc98d51b…`; source
-  was the CH32V208 beacon fixture on probe `1a86:8010:7E238F0602BE`, image
+  CH585): scanner image `cc98d51b…`; source
+  was the CH32V208 beacon fixture, image
   `c032bea1…` (1M) and `32a333f3…` (2M). 1M: 42 `ADV_EXT_IND`, 42/42
   followed, 42 reports, 0 dropped, secondary PHY 1; 2M: 36 seen, 36/36
   followed, 36 reports, 0 dropped, secondary PHY 2. Both runs compared the

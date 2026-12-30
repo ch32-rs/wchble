@@ -30,8 +30,7 @@ with per-chip evidence grades. The
 [support matrix](docs/support-matrix.md) summarizes chip hardware, EVT library
 families, capability grades, and product-readiness tiers.
 
-The connected CH57x bring-up board is **CH573** (recorded probe
-`1a86:8010:5CED8F06E1D2`); CH572 is a separate chip, not this board.
+CH57x bring-up uses **CH573**. Verify the target before flashing.
 Verify the target and probe before a hardware session.
 
 RF backends (cfg-per-family under `src/rf/family/`):

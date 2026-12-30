@@ -33,16 +33,15 @@ Letter namespaces collide — always qualify them:
 
 ## Current baseline
 
-The connected CH57x bring-up board is **CH573**, with recorded probe
-`1a86:8010:5CED8F06E1D2`; verify the target and probe for each session.
+The CH57x bring-up target is **CH573**. Verify the target and probe for
+each session.
 A CH572 backend stub or historical plan does not identify the connected board
 or authorize CH572 hardware work.
 
-The current CH592 board is on WCH-Link probe `1a86:8010:2FC58F06B4A9`
-(`probe-rs info`: family CH59X, Chip ID `0x92000000`, detected CH592;
-re-checked 2026-12-22). The package variant and LED/button pins are not yet
-recorded. The older CH592 record naming `F93D8F067E10` is untrusted because
-that probe now maps to CH585.
+The CH592 board was re-checked on 2026-12-22 with `probe-rs info`
+(family CH59X, Chip ID `0x92000000`, detected CH592). The package variant
+and LED/button pins are not yet recorded. An older probe assignment
+now maps to CH585.
 
 - **CH592 support status (2026-12-28):** LE 1M Trouble Host GATT in
   `examples/ch592-trouble-adv` is board-verified with a CH585 central and
@@ -192,8 +191,7 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   `codegen-units = 1` (2026-12-19 split); board not verified. The dual-role
   crate split and the single-link peripheral split of 2026-12-19 have not
   been re-run on the board. Library-level long-run and supervision-timeout
-  recovery are the shared items above. Probe
-  `1a86:8010:7E238F0602BE`. Evidence root:
+  recovery are the shared items above. Evidence root
   `local-docs/results/ch32v208-parity-20261216/`.
 
 ### CH592
