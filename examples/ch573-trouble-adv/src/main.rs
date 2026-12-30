@@ -68,7 +68,9 @@ use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::ConnectParams;
 use wchble::ll::link::{self, Control, Session, X1Snapshot};
-use wchble::rf::family::ch573::{link_done_lag_ticks, Ch573Radio, RxPoll};
+use wchble::rf::family::ch573::{
+    link_done_lag_ticks, link_stop_max_us, link_stop_timeout_cmd, Ch573Radio, RxPoll,
+};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::{LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
@@ -193,7 +195,9 @@ fn stat_add(slot: usize) {
 }
 
 /// Shared-link engine counters, separate from the example's own stage slots.
-/// Keep through RX backpressure (31). Slot 0 is local to this example.
+/// Keep through RX backpressure (31). Local slots 0..5 record skipped events,
+/// max successful stop (µs), timed-out CMD bits, last RX event/channel/header,
+/// recent SN/NESN pairs and the close event counter.
 #[no_mangle]
 #[used]
 pub static LINKSTATS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
@@ -230,13 +234,27 @@ impl LinkExtras for Extras {
         now_us: u32,
         kind: u32,
         event: u16,
-        _channel: u8,
-        _header: u8,
+        channel: u8,
+        header: u8,
         _len: u8,
         a: u32,
         b: u32,
     ) {
-        // Kind 8 is the missed first exchange: `a` is the receive entry time
+        // Kind 3 runs after the timed reply. Save the last eight exchanges
+        // so a sniffer losing the channel map does not erase all ACK history.
+        if kind == 3 {
+            LINKSTATS[3].store(
+                u32::from(event) | (u32::from(channel) << 16) | (u32::from(header) << 24),
+                Ordering::Relaxed,
+            );
+            let history = LINKSTATS[4].load(Ordering::Relaxed);
+            let pair = u32::from((header >> 2) & 3) | (b & 0x0c);
+            LINKSTATS[4].store((history << 4) | pair, Ordering::Relaxed);
+        } else if kind == 6 {
+            LINKSTATS[1].store(link_stop_max_us(), Ordering::Relaxed);
+            LINKSTATS[5].store(u32::from(event), Ordering::Relaxed);
+        }
+        // Kind 8 reports the first exchange. `a` is the receive entry time
         // and `b` the post-arm time. Offsets from the predicted anchor show
         // whether the event window opened on time.
         if kind == 8 {
@@ -570,7 +588,7 @@ async fn controller_task(
                 stat_add(5);
                 // The failed arm may have left TX/RX DMA active.
                 if !radio.stop(clock) {
-                    stat(31, 0xfffc);
+                    record_unconfirmed_stop();
                     core::future::pending::<()>().await
                 }
                 radio.shut();
@@ -680,7 +698,7 @@ async fn controller_task(
             }
             // SCAN_RSP or the listen window may still own the DMA.
             if !radio.stop(clock) {
-                stat(31, 0xfffc);
+                record_unconfirmed_stop();
                 core::future::pending::<()>().await
             }
             radio.shut();
@@ -692,6 +710,9 @@ async fn controller_task(
 
         if let Some((params, end)) = connected {
             stat(40, 7);
+            for slot in &LINKSTATS[3..6] {
+                slot.store(0, Ordering::Relaxed);
+            }
             let chsel = soft.ll.adv.chsel;
             // `end` is already poll_stamp − CONNECT_IND_POLL_LAG_US.
             // Budget starts at acceptance, not at task startup.
@@ -913,9 +934,15 @@ const fn parse_budget_secs(value: Option<&str>) -> u32 {
     secs
 }
 
+fn record_unconfirmed_stop() {
+    LINKSTATS[1].store(link_stop_max_us(), Ordering::Relaxed);
+    LINKSTATS[2].store(link_stop_timeout_cmd(), Ordering::Relaxed);
+    stat(31, 0xfffc);
+}
+
 /// Queues Disconnection Complete. The controller loop pumps it out, then parks.
 fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u16 {
-    stat(31, 0xfffc);
+    record_unconfirmed_stop();
     // A pending or later HCI_Reset fails while the radio may still run.
     soft.unconfirmed_stop(UNCONFIRMED_STOP_REASON, HCI_HARDWARE_FAILURE);
     FLUSH_TICKS
