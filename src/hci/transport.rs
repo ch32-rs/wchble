@@ -541,10 +541,10 @@ impl Iterator for CompletedHandles<'_> {
 }
 
 /// Drop one handle's entry from a completed-packets event, rewriting the list.
-/// Returns `None` when no entry remains.
-fn remove_completed_handle(mut packet: Packet, handle: u16) -> Option<Packet> {
-    if completed_handles(&packet).next().is_none() {
-        return Some(packet);
+/// Returns `false` when no entry remains.
+fn remove_completed_handle(packet: &mut Packet, handle: u16) -> bool {
+    if completed_handles(packet).next().is_none() {
+        return true;
     }
     let count = usize::from(packet.bytes[2]);
     let mut kept = 0usize;
@@ -565,12 +565,12 @@ fn remove_completed_handle(mut packet: Packet, handle: u16) -> Option<Packet> {
         kept += 1;
     }
     if kept == 0 {
-        return None;
+        return false;
     }
     packet.bytes[2] = kept as u8;
     packet.bytes[1] = (1 + 4 * kept) as u8;
     packet.len = 3 + 4 * kept;
-    Some(packet)
+    true
 }
 
 /// Remove only the closing link's data without discarding command replies,
@@ -581,16 +581,12 @@ pub(crate) fn discard_connection_data(handle: u16, key: LinkKey) {
         if matches!(entry.scope, PacketScope::Connection { handle: scoped, key: tagged }
             if scoped == handle && tagged == key)
         {
-            return None;
+            return false;
         }
         if acl_handle(&entry.packet) == Some(handle) {
-            return None;
+            return false;
         }
-        let packet = remove_completed_handle(entry.packet, handle)?;
-        Some(ControllerPacket {
-            packet,
-            scope: entry.scope,
-        })
+        remove_completed_handle(&mut entry.packet, handle)
     });
     // Connection-scoped commands keep their producer-time scope, so they are
     // answered as stale instead of being applied to the next link.
@@ -604,9 +600,8 @@ pub(crate) fn discard_connection_data(handle: u16, key: LinkKey) {
 /// Reset-only cleanup: every link and its pending data are retired.
 pub(crate) fn discard_all_connection_data() {
     retain_output(|entry| {
-        (entry.packet.kind != PacketKind::AclData
-            && completed_handles(&entry.packet).next().is_none())
-        .then_some(entry)
+        entry.packet.kind != PacketKind::AclData
+            && completed_handles(&entry.packet).next().is_none()
     });
     if let Ok(host) = HOST_TO_CONTROLLER.try_receive() {
         if host.packet.kind != PacketKind::AclData {
@@ -615,16 +610,19 @@ pub(crate) fn discard_all_connection_data() {
     }
 }
 
-fn retain_output(mut rewrite: impl FnMut(ControllerPacket) -> Option<ControllerPacket>) {
+// Rewrite one packet at a time and iterate the retained prefix by reference.
+// Passing packets through Option and consuming the array iterator materialized
+// extra packet and queue copies on the CH573 reset/disconnect stack.
+fn retain_output(mut rewrite: impl FnMut(&mut ControllerPacket) -> bool) {
     let mut retained = [None; CONTROLLER_TO_HOST_CAPACITY];
     let mut count = 0;
-    while let Ok(entry) = CONTROLLER_TO_HOST.try_receive() {
-        if let Some(entry) = rewrite(entry) {
+    while let Ok(mut entry) = CONTROLLER_TO_HOST.try_receive() {
+        if rewrite(&mut entry) {
             retained[count] = Some(entry);
             count += 1;
         }
     }
-    for entry in retained.into_iter().flatten() {
+    for &entry in retained[..count].iter().flatten() {
         let _ = CONTROLLER_TO_HOST.try_send(entry);
     }
 }
@@ -731,7 +729,6 @@ mod tests {
             .all(|&b| b == 0x11));
     }
 
-    #[cfg(not(feature = "small-ram"))]
     fn acl(handle: u16, byte: u8) -> Packet {
         Packet::from_bytes(
             PacketKind::AclData,
@@ -745,7 +742,6 @@ mod tests {
         super::super::connection::event_packet(0x13, &[1, handle as u8, (handle >> 8) as u8, 1, 0])
     }
 
-    #[cfg(not(feature = "small-ram"))]
     fn completed_multi(entries: &[(u16, u16)]) -> Packet {
         let mut parameters = [0u8; 1 + 8];
         parameters[0] = entries.len() as u8;
@@ -756,7 +752,6 @@ mod tests {
         super::super::connection::event_packet(0x13, &parameters[..1 + 4 * entries.len()])
     }
 
-    #[cfg(not(feature = "small-ram"))]
     fn disconnect_complete() -> Packet {
         super::super::connection::event_packet(0x05, &[0, 1, 0, 0x13])
     }
@@ -764,6 +759,42 @@ mod tests {
     #[cfg(not(feature = "small-ram"))]
     fn connection_complete() -> Packet {
         super::super::connection::event_packet(0x3e, &[0x01; 19])
+    }
+
+    #[test]
+    fn close_then_reset_preserves_replies_in_a_full_output_queue() {
+        let _guard = crate::hci::test_lock::lock();
+        drain_channels_for_test();
+        let key = LinkKey {
+            slot: 0,
+            generation: 3,
+        };
+        set_link(0, Some((1, key)));
+
+        // Even the two-slot transport must keep the rewritten completion
+        // ahead of the lifecycle event when every output slot survives.
+        try_send_controller_packet(completed_multi(&[(1, 2), (2, 3)])).unwrap();
+        try_send_controller_packet(disconnect_complete()).unwrap();
+        for i in 2..CONTROLLER_TO_HOST_CAPACITY {
+            try_send_controller_packet(command_complete_packet(0x0c03, 0, &[i as u8])).unwrap();
+        }
+        discard_connection_data(1, key);
+        let completion = try_receive_controller_packet().unwrap();
+        assert_eq!(completion.payload(), &[0x13, 5, 1, 2, 0, 3, 0]);
+
+        try_send_controller_packet(acl(1, 0xaa)).unwrap();
+        discard_all_connection_data();
+        assert_eq!(
+            try_receive_controller_packet().unwrap().payload(),
+            disconnect_complete().payload()
+        );
+        for i in 2..CONTROLLER_TO_HOST_CAPACITY {
+            assert_eq!(
+                try_receive_controller_packet().unwrap().payload()[6],
+                i as u8
+            );
+        }
+        assert!(try_receive_controller_packet().is_none());
     }
 
     #[test]
