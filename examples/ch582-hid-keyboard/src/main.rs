@@ -727,11 +727,13 @@ struct HidIdle<'a, 'b, F: Future> {
     clock: &'a Clock,
     stores: &'a mut Stores,
     led: &'a mut StatusLed<'b>,
+    led_state: LedState,
     chsel: bool,
 }
 
 impl<F: Future> IdleHook for HidIdle<'_, '_, F> {
     fn on_idle(&mut self, soft: &mut SoftRunner, until_us: u32, deadline_us: Option<u32>) {
+        self.led.update(self.clock.now_us(), self.led_state);
         if let Some(deadline) = deadline_us {
             flush_bonds(self.stores, self.clock, Some(deadline));
         }
@@ -765,12 +767,14 @@ impl<F: Future> IdleHook for HidIdle<'_, '_, F> {
         match event {
             PeripheralEvent::State(PeripheralState::Advertising) => {
                 put(2, 2);
-                self.led.update(now, LedState::Advertising);
+                self.led_state = LedState::Advertising;
+                self.led.update(now, self.led_state);
             }
             PeripheralEvent::State(PeripheralState::Connected) => {
                 put(2, 3);
                 put(37, 0);
-                self.led.update(now, LedState::Connected);
+                self.led_state = LedState::Connected;
+                self.led.update(now, self.led_state);
             }
             PeripheralEvent::State(PeripheralState::Stopped) => {}
             PeripheralEvent::RadioReset => put(2, 2),
@@ -1118,6 +1122,7 @@ fn run_radio(
             clock,
             stores,
             led,
+            led_state: LedState::Advertising,
             chsel,
         };
         runner.run(

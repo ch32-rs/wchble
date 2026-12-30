@@ -1,14 +1,17 @@
 # CH582 HID-over-GATT (HOGP) Keyboard Example
 
-Peripheral BLE HID-over-GATT (HOGP) keyboard on CH582 (`ch583` backend, `small-ram`, `hci-packet-128`), ported from `examples/ch585-hid-keyboard` with the `ch582-trouble-gatt` `p256-min` + `Ch583Aes` + `Ch583DataFlash` stack.
+Peripheral BLE HID-over-GATT (HOGP) keyboard on CH582 (`ch583` backend, `small-ram`, `small-ram-highcode`, `hci-packet-128`), ported from `examples/ch585-hid-keyboard` with the `ch582-trouble-gatt` `p256-min` + `Ch583Aes` + `Ch583DataFlash` stack.
 
 ## Features
 - `default = ["privacy"]`: LE 2M PHY, CSA #2, DLE, LESC Just Works pairing, DataFlash bond & client-ATT (CCCD) persistence (`Ch583DataFlash::BOND_SLOTS` and `CLIENT_ATT_SLOTS`), and RPA privacy.
 - `--no-default-features`: Unencrypted HID keyboard (`0x1812` HID service, Report Map `0x2A4B`, Input/Output Reports `0x2A4D`, Boot Keyboard reports `0x2A22`/`0x2A32`, Battery `0x180F`, DIS + PnP ID `0x180A`).
 
-## Measured SRAM Budget (32 KiB SRAM, `_stack_start = 0x20008000`)
-- `--no-default-features`: `_ebss = 0x20002f7d` (`20,611 B` stack gap)
-- Default (`privacy`): `_ebss = 0x20004019` (`16,359 B` stack gap; `ram-mem.x` asserts `>= 14,500 B`)
+## Link-Time Static Stack Gap (32 KiB SRAM, `_stack_start = 0x20008000`)
+
+The figures below are link-time static stack gaps (`0x20008000 - _ebss`), not measured runtime peak stack usage:
+
+- `--no-default-features`: `_ebss = 0x200035c8` (`18,992 B` link-time static stack gap)
+- Default (`privacy`): `_ebss = 0x200045c0` (`14,912 B` link-time static stack gap; `ram-mem.x` asserts `>= 14,500 B`)
 
 ## Build
 ```bash
