@@ -527,7 +527,8 @@ impl<F: Future> IdleHook for HidIdle<'_, F> {
             PeripheralEvent::ScanReqAllowed => inc(10),
             PeripheralEvent::ScanRspSent(Response::Completed) => inc(11),
             PeripheralEvent::ScanRspSent(Response::Unconfirmed) => {}
-            PeripheralEvent::ScanRspErr => inc(12),
+            PeripheralEvent::ScanRspLate => inc(12),
+            PeripheralEvent::ScanRspErr => inc(5),
             PeripheralEvent::ConnectIndSeen => inc(13),
             PeripheralEvent::ConnectRejected { admit_us } => {
                 #[cfg(feature = "privacy")]
@@ -538,7 +539,7 @@ impl<F: Future> IdleHook for HidIdle<'_, F> {
             PeripheralEvent::ConnectAdmitted {
                 channel,
                 header,
-                len: _,
+                len,
                 params,
                 end_us,
                 admit_us,
@@ -559,7 +560,7 @@ impl<F: Future> IdleHook for HidIdle<'_, F> {
                 put(49, conn.event_start_us());
                 put(50, u32::from(params.win_size) * 1250);
                 put(53, u32::from(conn.channel()));
-                trace(now, 1, 0, channel, header, 34, params.access_addr, end_us);
+                trace(now, 1, 0, channel, header, len, params.access_addr, end_us);
                 trace(
                     now,
                     7,
@@ -1136,7 +1137,10 @@ fn main() -> ! {
             &clock,
             &mut idle_hook,
             &mut extras,
-            PeripheralConfig::new(LOCAL_FEATURES).with_duration_us(budget),
+            PeripheralConfig::new(LOCAL_FEATURES)
+                .with_duration_us(budget)
+                .with_terminate_before_budget(false)
+                .with_adv_jitter_us(0),
         )
     };
     if outcome == PeripheralOutcome::RadioFault {
