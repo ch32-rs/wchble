@@ -350,6 +350,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         self.bridge_mut().take_tx_acl_into(out)
     }
     #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(feature = "small-ram-highcode", inline(never))]
     fn has_tx_acl(&self) -> bool {
         self.live() && self.bridge().has_tx_acl()
     }

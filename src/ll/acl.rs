@@ -229,6 +229,7 @@ impl LinkSequence {
     /// Header RFU bits 6 and 7 are ignored. CP=1 (a third CTEInfo header byte)
     /// is not supported by this two-byte-header legacy path.
     #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(feature = "small-ram-highcode", inline(never))]
     pub fn on_rx(&mut self, header: u8, payload: &[u8], crc_ok: bool, accept: bool) -> RxOutcome {
         let llid = header & 3;
         if !crc_ok
