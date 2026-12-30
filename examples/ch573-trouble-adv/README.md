@@ -11,9 +11,10 @@ events. The Trouble `Runner` is `split()` into separate control/rx/tx tasks:
 a single `Runner::run` (`select3`) overflowed the CH573 executor stack during
 HCI init. Timing uses a direct SysTick clock. `CONNECT_IND_POLL_LAG` defaults
 to 0 µs; a Mac A/B on 2026-12-17 held ~8 s with both 0 and 30.
-`SCAN_RSP_IFS_OFFSET` is separate (110 µs): Android's LE scan reassembler
-often waits for a T_IFS SCAN_RSP on `ADV_IND`, and a 16-byte response
-buffer silently dropped any non-empty scan data. Under `small-ram`,
+After the advertising window reloads at payload capture, an SRAM loop
+timestamps RX_DONE before `rx_poll` collects metadata. This gives
+`SCAN_RSP_IFS_OFFSET` its own 120 µs command offset. Recheck both scan
+and data-channel timing when changing clocks or code placement. Under `small-ram`,
 `link::transmit` and `Ch573Radio::tx_window` still go in `.highcode` (same
 carve-out pattern as CH32V208): without them Android CPH2411 repeatedly hit
 HCI `0x3E` / `FAILED_ESTABLISHMENT` while the board accepted the link. Do not
@@ -37,8 +38,8 @@ The advertiser uses two disjoint regions in the link TX buffer. The
 controller confirms a radio stop before handing that storage to the
 connection. The GATT table has ten entries for the three services,
 three characteristic declarations, their values and one CCCD. With the
-CI dependencies the default build leaves 4,536 bytes between static RAM
-and the stack top. The self-test leaves 4,416 bytes. These are linker
+CI dependencies the default build leaves 4,424 bytes between static RAM
+and the stack top. The self-test leaves 4,352 bytes. These are linker
 budgets. Runtime stack depth depends on the call path. The linker checks
 the actual stack top, reserving at least 4,352 bytes when DMA storage is
 in BSS. An empty `.dma_buffer` section can have address zero.
@@ -101,7 +102,7 @@ as resume only, which can leave the previous program's SRAM intact.
   `scan_match` runs). With TX `.highcode` image `d4c838c2…`, the same phone
   completed discover / read / write / notify (`GATTSTATS` 1/1/1, last
   `0x44332211`, close 0x13).
-- Re-advertise after disconnect is coded but not yet a formal acceptance gate.
+- The example resumes advertising after a confirmed disconnect.
   On the 2026-12-22 `23fd1c5` image (`06eb5a5b…`), one macOS and one Android
   pass each completed discover / read / write / notify and the board returned
   to advertising (`P5STATS[16]=2`). On the `c74c3a1` default image
@@ -134,9 +135,8 @@ as resume only, which can leave the previous program's SRAM intact.
   (schedulers pass the ticket end), so a T_terminate never carries an event
   into the next RF user's slot. A Reset accepted just as the link closes is answered when the close
   lands (Command Complete `0x00`), not dropped.
-  The budget only matters
-  when the peer's supervision timeout outlasts it; macOS and CPH2411 default
-  to 5 s, which closes the link with `0x08` first.
+  The budget limits a healthy connection too. Receiving packets refreshes
+  supervision while the budget continues to count down.
 - One supervision window (peer timeout plus four connection intervals)
   before the budget ends, the controller requests `LL_TERMINATE_IND` through
   `Session::request_owner_terminate`: `0x13` goes on air and the local Host
@@ -157,8 +157,7 @@ as resume only, which can leave the previous program's SRAM intact.
   first names the close, and a tie goes to T_terminate (Core Vol 1 Part F
   §2.8). A supervision timeout that is strictly earlier keeps `0x08`, so a
   refreshed supervision timer cannot move the close either way. Only a cap reached before the
-  PDU was queued closes locally with `0x16`. The runs
-  below predate this change and sent `0x16` on air. On the 20 s image of
+  PDU was queued closes locally with `0x16`. Some older images below sent `0x16` on air. On the 20 s image of
   `e329d19` (`7c0259e7…`, 2026-12-22 18:15) CPH2411 reported status 19 and
   the board closed with `0x16`; that capture does not contain the PDU, so
   `0x13` on air is inferred from the phone status, not seen. A 20 s diagnostic image
@@ -230,25 +229,76 @@ python3 tools/reconnect.py --cycles 5 --hold 2
 Each cycle scans for the example, checks the service and characteristic,
 reads the previous cycle's value, subscribes, writes a new value, checks
 the notification and reads back before disconnecting. For a separate
-deadline run, rebuild with `P5_BUDGET_SECS=20 cargo build --locked --release`,
-flash and run `python3 tools/reconnect.py --cycles 3 --wait-close 25`.
+deadline run, rebuild with `P5_BUDGET_SECS=12 cargo build --locked --release`,
+flash and run `python3 tools/reconnect.py --cycles 3 --wait-close 18`.
 The script only observes that the link ended. Match the board's local
 `0x16` and the peer's `0x13` against a trace to verify the deadline path.
-A supervision timeout also ends the link.
+A supervision timeout also ends the link. Measure from the sniffer's
+`CONNECT_IND` to the first peripheral `LL_TERMINATE_IND`. The Bleak timer
+also includes connection setup on the central.
 
 ## 2026-12-30 bench results
 
 - Five fresh boots of the CH573 self-test each passed four synthetic
   connections with the expected disconnect history `0x0813161f` and a
   drained queue. The snapshots were taken five seconds after reset.
-- With the default image, four nRF sniffer captures contained 838
+- Before the timing change, four nRF sniffer captures contained 838
   CRC-valid `ADV_IND` packets on channels 38 and 39. In 163 complete
   exchanges the `SCAN_REQ` end to `SCAN_RSP` start gap was 148–150 µs
   (median 149 µs). The sniffer saw almost no traffic from any source on
   channel 37. That channel remains unconfirmed in this round.
-- On the earlier `70ed723` baseline two Linux BlueZ service discovery
-  attempts ended in supervision timeout. No live reconnect result was
-  obtained for this build.
+
+### Linux BlueZ verification
+
+- The default image (flash SHA-256 prefix `23be0adb`) passed five
+  GATT cycles in one boot with `--hold 2`. BlueZ checked the prior
+  value, write response, notification, immediate read-back and another
+  read after the hold. The board recorded 15 reads, five writes, five
+  subscribed notifications, five attaches and five disconnects. It
+  acknowledged five peer terminations and resumed advertising.
+- The 12 s image (`b6041baa`) differed only in `CONNECTION_BUDGET_US`.
+  All three cycles completed GATT and waited for the peripheral to close.
+  With a 420 ms supervision timeout and 48.75 ms interval, termination
+  becomes due at 11.385 s. The sniffer captured peripheral
+  `LL_TERMINATE_IND` with reason `0x13` at 11.434, 11.434 and 11.421 s
+  after `CONNECT_IND`, each followed by an ACK in the next event.
+  Trouble recorded `0x161616`. The board counted 780 completed sends
+  and 57 retransmissions.
+- Both runs had zero `TX_LATE`, TX errors, supervision timeouts, missed
+  establishments, skipped events and panics. The sniffer captured 53
+  complete scan exchanges on the 12 s image at 149–152 µs.
+
+### Linux BlueZ timing diagnosis
+
+The earlier `70ed723` runs closed with supervision timeout (`0x08`).
+One had 15 late responses. On `4f7ecb9` the failure repeated with 16.
+The sniffer saw CRC-valid replies to repeated ATT reads, but the central
+kept its NESN unchanged. For consecutive exchanges with valid CRC and a
+matching access address, the next central NESN acknowledged 23/23 replies
+at 150–152 µs, 14/20 at 153 µs and 0/47 at 154–156 µs. These are
+observations for one central. A local TX completion cannot establish
+reception by the central.
+
+`TX_LATE` counts a separate failure before transmission. Advancing the
+command by 4 µs allowed three GATT cycles but left 45 late responses.
+In a diagnostic build, empty central packets with new Host data waiting
+reached TX preparation at 204–222 µs after RX completion. Staging a
+Host ACL copies the full 268-byte `TxAcl` even for a short ATT reply.
+Moving `memcpy` into SRAM at the same offset gave 0 late responses in
+352 transmissions. The example supplies this routine only in its own ELF.
+
+The P5 build keeps the shared 120 µs data command offset and the
+existing late rejection threshold. It timestamps RX completion with the
+poll loop and SysTick clock in SRAM. This reduces polling jitter without
+moving the entire receive path into RAM.
+
+In the first five-cycle BlueZ run on the updated default image, all
+five notifications arrived at the central. The sniffer captured four of
+them and 79 complete scan exchanges at 149–152 µs on channels 38 and 39.
+Of 561 data responses at 149–152 µs with a comparable following central
+packet, all were acknowledged. At 153–155 µs only 8/60 were acknowledged.
+The controller counted 68 retransmissions in 785 completed sends. A zero
+`TX_LATE` counter does not rule out a late over-the-air response.
 
 ## Limits
 
@@ -265,5 +315,4 @@ A supervision timeout also ends the link.
 - Some earlier runs panicked after a board-side disconnect when consuming
   `Connection::next()` without an attribute server. The cause is still
   unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution
-  open. The GATT path uses `GattConnection::next()`. Repeatable over-the-air
-  reconnect and deadline expiry remain open.
+  open. The BlueZ runs exercised `GattConnection::next()` only.
