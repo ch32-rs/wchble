@@ -26,20 +26,11 @@ pub const ACL_CREDITS: usize = 1;
 #[cfg(not(feature = "small-ram"))]
 pub const ACL_CREDITS: usize = 5;
 /// Scan reports share this queue with lifecycle events. Two slots stay
-/// reserved for Connection/Disconnection Complete. The CH582 highcode image
-/// keeps two slots to recover SRAM for the RAM-resident RF path.
-#[cfg(all(feature = "small-ram-highcode", target_arch = "riscv32"))]
-pub(crate) const EVENT_CAPACITY: usize = 2;
-#[cfg(all(
-    feature = "small-ram",
-    not(all(feature = "small-ram-highcode", target_arch = "riscv32"))
-))]
+/// reserved for Connection/Disconnection Complete.
+#[cfg(feature = "small-ram")]
 pub(crate) const EVENT_CAPACITY: usize = 4;
 #[cfg(not(feature = "small-ram"))]
 pub(crate) const EVENT_CAPACITY: usize = 16;
-#[cfg(all(feature = "small-ram-highcode", target_arch = "riscv32"))]
-const LIFECYCLE_RESERVE: usize = 1;
-#[cfg(not(all(feature = "small-ram-highcode", target_arch = "riscv32")))]
 const LIFECYCLE_RESERVE: usize = 2;
 #[cfg(feature = "small-ram")]
 const RX_CAPACITY: usize = 1;

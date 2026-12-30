@@ -82,7 +82,7 @@ pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run-1800") {
 const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
 
 const STAT_ADV_CRC_ERR: usize = 64;
-const TRACE_ROWS: usize = 4;
+const TRACE_ROWS: usize = 2;
 const TRACE_WORDS: usize = 5;
 const SEC_MAGIC: u32 = 0x5332_3538;
 

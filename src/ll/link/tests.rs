@@ -4451,3 +4451,43 @@ fn second_control_pdu_queues_without_backpressure() {
     );
     assert!(h.session.pop_control().is_none());
 }
+
+#[test]
+fn deferrable_control_guards_past_and_blocked_instants() {
+    let counter = 100u16;
+    let make_conn_update = |instant: u16| {
+        let mut pdu = [0u8; 12];
+        pdu[0] = 0x00;
+        pdu[10..12].copy_from_slice(&instant.to_le_bytes());
+        pdu
+    };
+    let conn_update_future = make_conn_update(counter.wrapping_add(2));
+    assert!(super::deferrable_control(
+        &conn_update_future,
+        counter,
+        true
+    ));
+    assert!(!super::deferrable_control(
+        &conn_update_future,
+        counter,
+        false
+    ));
+    assert!(!super::deferrable_control(
+        &make_conn_update(counter.wrapping_add(1)),
+        counter,
+        true
+    ));
+    assert!(!super::deferrable_control(
+        &make_conn_update(counter.wrapping_sub(1)),
+        counter,
+        true
+    ));
+
+    let mut chan_map = [0u8; 8];
+    chan_map[0] = 0x01;
+    chan_map[6..8].copy_from_slice(&counter.wrapping_add(2).to_le_bytes());
+    assert!(super::deferrable_control(&chan_map, counter, true));
+    assert!(!super::deferrable_control(&chan_map, counter, false));
+    chan_map[6..8].copy_from_slice(&counter.wrapping_sub(2).to_le_bytes());
+    assert!(!super::deferrable_control(&chan_map, counter, true));
+}

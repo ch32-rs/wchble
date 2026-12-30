@@ -538,18 +538,19 @@ fn acknowledges_rx(tx_header: u8, rx_header: u8) -> bool {
 }
 
 /// Control PDUs that may be parsed in the post-event idle gap.
-fn deferrable_control(payload: &[u8], event_counter: u16) -> bool {
+fn deferrable_control(payload: &[u8], event_counter: u16, can_defer_instant: bool) -> bool {
     match payload.first() {
         // Channel map / connection update only move out of the response
-        // window when their Instant is at least one full event ahead; an
-        // Instant of the current or next event keeps its immediate handling.
+        // window when their Instant is at least two events ahead (and not
+        // already passed), and only when encryption/control queue will let
+        // `finish_deferred_control` drain them in the upcoming idle gap.
         Some(0x00) if payload.len() == 12 => {
             let instant = u16::from_le_bytes([payload[10], payload[11]]);
-            instant.wrapping_sub(event_counter) > 1
+            can_defer_instant && (2..0x8000).contains(&instant.wrapping_sub(event_counter))
         }
         Some(0x01) if payload.len() == 8 => {
             let instant = u16::from_le_bytes([payload[6], payload[7]]);
-            instant.wrapping_sub(event_counter) > 1
+            can_defer_instant && (2..0x8000).contains(&instant.wrapping_sub(event_counter))
         }
         Some(0x08 | 0x09 | 0x0c | 0x0e | 0x14 | 0x15 | 0x16 | 0x17) => true,
         _ => false,
@@ -1745,8 +1746,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                             // reply one event later, so parse them in the
                             // post-event idle gap rather than inside the
                             // window.
-                            if deferrable_control(payload, s.conn.event_counter())
-                                && s.deferred_control.len == 0
+                            if deferrable_control(
+                                payload,
+                                s.conn.event_counter(),
+                                s.encryption_idle() && s.has_control_room(),
+                            ) && s.deferred_control.len == 0
                                 && payload.len() <= 27
                             {
                                 s.deferred_control.store(payload);

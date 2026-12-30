@@ -38,8 +38,8 @@ pub struct BleResources<A: AesFromKey = crate::crypto::Aes128> {
     session: MaybeUninit<link::Session<A>>,
     rx: DmaBuf<RX_DMA_MIN>,
     tx: DmaBuf<MAX_PDU>,
-    adv: DmaBuf<64>,
-    rsp: DmaBuf<64>,
+    adv: DmaBuf<40>,
+    rsp: DmaBuf<40>,
 }
 
 impl<A: AesFromKey> BleResources<A> {
