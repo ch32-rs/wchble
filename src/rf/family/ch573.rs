@@ -1368,6 +1368,7 @@ unsafe fn mask_ble_lines() {
         regs::write(PFIC_BASE, PFIC_ITHRESDR, 0x10);
         regs::write(PFIC_BASE, PFIC_IRER, (1 << 21) | (1 << 20));
         regs::write(PFIC_BASE, PFIC_ITHRESDR, thr);
+        #[cfg(target_arch = "riscv32")]
         core::arch::asm!("fence.i", options(nostack, preserves_flags));
     }
 }
@@ -1447,6 +1448,7 @@ pub fn ble_isr() {
 // Fast-interrupt entry installed by `install_ble_irq`. The VTF path does no
 // hardware register stacking (see `LLE_IRQLibFunction` in `lle.o`), so this
 // saves every caller-saved register before calling `ble_isr` and `mret`s.
+#[cfg(target_arch = "riscv32")]
 core::arch::global_asm!(
     r#"
     .section .highcode, "ax"
@@ -1493,11 +1495,13 @@ __wchble_ch573_ble_vtf:
 "#
 );
 
+#[cfg(target_arch = "riscv32")]
 #[unsafe(no_mangle)]
 extern "C" fn __wchble_ch573_ble_vtf_body() {
     ble_isr();
 }
 
+#[cfg(target_arch = "riscv32")]
 extern "C" {
     fn __wchble_ch573_ble_vtf();
 }
@@ -1511,6 +1515,7 @@ extern "C" {
 ///
 /// # Safety
 /// Call once per boot, before enabling the BLE interrupts.
+#[cfg(target_arch = "riscv32")]
 pub unsafe fn install_ble_irq() {
     let addr = __wchble_ch573_ble_vtf as *const () as usize as u32;
     unsafe {

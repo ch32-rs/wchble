@@ -27,6 +27,8 @@ jobs:
             features: controller,small-ram
           - profile: small-ram with 128-byte HCI packets
             features: controller,small-ram,hci-packet-128
+          - profile: CH573 controller small-ram
+            features: ch573,controller,small-ram
           - profile: CH592 controller small-ram
             features: ch592,controller,small-ram
     steps:
