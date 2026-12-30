@@ -35,7 +35,9 @@ Resolvable Private Address (RPA) privacy. LESC P-256 ECDH uses the low-stack
 | `accept-control` | Exposes the unauthenticated up-to-160-byte bond-control/diagnostic characteristic (implies `secure`) |
 | `bond-fault` | Enables truncated-write fault injection for dual-copy recovery testing (implies `accept-control`) |
 | `phy-peer` | Leaves LE 2M PHY initiation to the central instead of requesting it after connect |
-| `long-run` | Extends the finite run from 120 s to 360 s |
+| `short-run` | Shortens the finite run from 120 s to 30 s (for iterative acceptance runs; mutually exclusive with `long-run` and `long-run-1800`) |
+| `long-run` | Extends the finite run from 120 s to 360 s (mutually exclusive with `short-run` and `long-run-1800`) |
+| `long-run-1800` | Extends the finite run from 120 s to 1800 s for the >=30-minute stability gate (mutually exclusive with `short-run` and `long-run`) |
 
 Build with `--no-default-features` for an unencrypted LE 2M / DLE / CSA #2
 image.

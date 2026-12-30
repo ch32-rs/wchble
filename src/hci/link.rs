@@ -343,11 +343,10 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         self.bridge_mut().take_tx_acl()
     }
     #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
-    fn take_tx_acl_into(&mut self, out: &mut core::mem::MaybeUninit<TxAcl>) -> Option<TxTag> {
-        if !self.live() {
-            return None;
+    fn take_tx_acl_into(&mut self, out: &mut crate::hci::connection::TxAclSlot<'_>) {
+        if self.live() {
+            self.bridge_mut().take_tx_acl_into(out);
         }
-        self.bridge_mut().take_tx_acl_into(out)
     }
     #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     #[cfg_attr(feature = "small-ram-highcode", inline(never))]

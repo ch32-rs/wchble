@@ -1201,17 +1201,28 @@ mod dataflash {
         }
     }
 
-    /// Open the flash safe-access window; the caller must call [`leave`].
+    pub(super) struct Guard {
+        saved: usize,
+    }
+
+    impl Drop for Guard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            unsafe { leave(self.saved) };
+        }
+    }
+
+    /// Open the flash safe-access window; dropping the returned guard closes it.
     #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
     #[inline(never)]
-    pub(super) unsafe fn enter() -> Result<usize, crate::storage::FlashError> {
+    pub(super) unsafe fn enter() -> Result<Guard, crate::storage::FlashError> {
         unsafe {
             let saved = disable_interrupts();
             if let Err(error) = unlock_and_reset() {
                 leave(saved);
                 return Err(error);
             }
-            Ok(saved)
+            Ok(Guard { saved })
         }
     }
 
@@ -1254,25 +1265,20 @@ impl crate::storage::FlashRegion for Ch583DataFlash {
             return Ok(());
         }
         unsafe {
-            let saved = dataflash::enter()?;
-            let result = (|| {
-                let mut read = 0usize;
-                while read < out.len() {
-                    let at = dataflash::engine_addr(offset + read as u32);
-                    let to_boundary =
-                        dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
-                    let chunk = core::cmp::min(out.len() - read, to_boundary);
-                    dataflash::send_addr(dataflash::CMD_READ, at, true)?;
-                    for byte in &mut out[read..read + chunk] {
-                        *byte = dataflash::read_byte()?;
-                    }
-                    dataflash::end()?;
-                    read += chunk;
+            let _guard = dataflash::enter()?;
+            let mut read = 0usize;
+            while read < out.len() {
+                let at = dataflash::engine_addr(offset + read as u32);
+                let to_boundary = dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
+                let chunk = core::cmp::min(out.len() - read, to_boundary);
+                dataflash::send_addr(dataflash::CMD_READ, at, true)?;
+                for byte in &mut out[read..read + chunk] {
+                    *byte = dataflash::read_byte()?;
                 }
-                Ok(())
-            })();
-            dataflash::leave(saved);
-            result
+                dataflash::end()?;
+                read += chunk;
+            }
+            Ok(())
         }
     }
 
@@ -1285,12 +1291,10 @@ impl crate::storage::FlashRegion for Ch583DataFlash {
         }
         let target = dataflash::engine_addr(aligned);
         unsafe {
-            let saved = dataflash::enter()?;
-            let result = dataflash::run_checked(|| {
+            let _guard = dataflash::enter()?;
+            dataflash::run_checked(|| {
                 dataflash::send_addr(dataflash::CMD_ERASE_SECTOR, target, false)
-            });
-            dataflash::leave(saved);
-            result
+            })
         }
     }
 
@@ -1308,28 +1312,23 @@ impl crate::storage::FlashRegion for Ch583DataFlash {
             return Ok(());
         }
         unsafe {
-            let saved = dataflash::enter()?;
-            let result = (|| {
-                let mut written = 0usize;
-                while written < data.len() {
-                    let at = dataflash::engine_addr(offset + written as u32);
-                    let to_boundary =
-                        dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
-                    let chunk = core::cmp::min(data.len() - written, to_boundary);
-                    let slice = &data[written..written + chunk];
-                    dataflash::run_checked(|| {
-                        dataflash::send_addr(dataflash::CMD_PROGRAM, at, false)?;
-                        for &byte in slice {
-                            dataflash::out(byte)?;
-                        }
-                        Ok(())
-                    })?;
-                    written += chunk;
-                }
-                Ok(())
-            })();
-            dataflash::leave(saved);
-            result
+            let _guard = dataflash::enter()?;
+            let mut written = 0usize;
+            while written < data.len() {
+                let at = dataflash::engine_addr(offset + written as u32);
+                let to_boundary = dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
+                let chunk = core::cmp::min(data.len() - written, to_boundary);
+                let slice = &data[written..written + chunk];
+                dataflash::run_checked(|| {
+                    dataflash::send_addr(dataflash::CMD_PROGRAM, at, false)?;
+                    for &byte in slice {
+                        dataflash::out(byte)?;
+                    }
+                    Ok(())
+                })?;
+                written += chunk;
+            }
+            Ok(())
         }
     }
 }

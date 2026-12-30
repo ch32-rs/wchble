@@ -66,6 +66,13 @@ type BondStore = ();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RESOURCES: StaticCell<BleResources> = StaticCell::new();
 
+#[cfg(any(
+    all(feature = "short-run", feature = "long-run"),
+    all(feature = "short-run", feature = "long-run-1800"),
+    all(feature = "long-run", feature = "long-run-1800"),
+))]
+compile_error!("enable at most one of `short-run`, `long-run`, `long-run-1800`");
+
 #[no_mangle]
 #[used]
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run-1800") {

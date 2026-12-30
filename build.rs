@@ -19,10 +19,11 @@ fn main() {
     let feature = |name: &str| std::env::var_os(name).is_some();
     let riscv32 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv32");
     let small_ram = feature("CARGO_FEATURE_SMALL_RAM");
-    let small_ram_highcode = feature("CARGO_FEATURE_SMALL_RAM_HIGHCODE");
     let ch32v208 = feature("CARGO_FEATURE_CH32V208");
     let ch573 = feature("CARGO_FEATURE_CH573");
+    let ch583 = feature("CARGO_FEATURE_CH583");
     let ch592 = feature("CARGO_FEATURE_CH592");
+    let small_ram_highcode = feature("CARGO_FEATURE_SMALL_RAM_HIGHCODE") && ch583;
 
     // CH573 `small-ram` on device, or an explicit opt-in.
     if (small_ram && ch573) || feature("CARGO_FEATURE_HCI_PACKET_128") {

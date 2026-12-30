@@ -84,7 +84,7 @@ controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:emb
 small-ram = []
 # Keep the small HCI rings while placing the LL/RF/HCI response path in
 # `.highcode` RAM. CH582/CH583 only; other small-RAM builds stay unchanged.
-small-ram-highcode = []
+small-ram-highcode = ["small-ram"]
 # Opt into 128-byte HCI packets. CH573 with `small-ram` selects this ceiling
 # automatically; other small-RAM builds retain the 255-byte default.
 hci-packet-128 = []

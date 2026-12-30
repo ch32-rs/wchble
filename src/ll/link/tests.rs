@@ -4482,6 +4482,16 @@ fn deferrable_control_guards_past_and_blocked_instants() {
         counter,
         true
     ));
+    assert!(super::deferrable_control(
+        &make_conn_update(counter.wrapping_add(0x7ffe)),
+        counter,
+        true
+    ));
+    assert!(!super::deferrable_control(
+        &make_conn_update(counter.wrapping_add(0x7fff)),
+        counter,
+        true
+    ));
 
     let mut chan_map = [0u8; 8];
     chan_map[0] = 0x01;
@@ -4490,4 +4500,214 @@ fn deferrable_control_guards_past_and_blocked_instants() {
     assert!(!super::deferrable_control(&chan_map, counter, false));
     chan_map[6..8].copy_from_slice(&counter.wrapping_sub(2).to_le_bytes());
     assert!(!super::deferrable_control(&chan_map, counter, true));
+    chan_map[6..8].copy_from_slice(&counter.wrapping_add(0x7ffe).to_le_bytes());
+    assert!(super::deferrable_control(&chan_map, counter, true));
+    chan_map[6..8].copy_from_slice(&counter.wrapping_add(0x7fff).to_le_bytes());
+    assert!(!super::deferrable_control(&chan_map, counter, true));
+}
+
+#[test]
+fn review92_update_reaches_host() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 0, 0, 32, 0, 0, 0, 200, 0, 6, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..200 {
+        assert_eq!(h.step(FINISH), Control::Continue);
+        if h.session.conn.event_counter() >= 7 {
+            break;
+        }
+    }
+    assert!(h.session.conn.event_counter() >= 7);
+    assert_eq!(h.session.conn.params.interval, 32);
+    assert_eq!(h.host.updates, std::vec![(0, 32, 0, 200)]);
+}
+
+#[test]
+fn review92_invalid_map_instant() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 8, 1, 3, 0, 0, 0, 0, 255, 127
+    ]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.session.conn.event_counter(), 1);
+    let now = h.clock.now();
+    let _ = service_control(&mut h.host, &mut h.session, now);
+    assert_eq!(
+        h.session.terminate_requested.or(h.session.terminating),
+        Some(0x28)
+    );
+}
+
+#[test]
+fn deferred_connection_update_commits_when_control_occupied_and_event_skipped() {
+    let mut h = Harness::new();
+    // Occupy pending_control with a DLE/unknown reply so `can_defer_instant`
+    // is still true (second slot is free), and push an LL_CONNECTION_UPDATE_IND
+    // for Instant 6.
+    h.session.pending_control = Some(ControlPdu::unknown(0xfe));
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 0, 0, 32, 0, 0, 0, 200, 0, 6, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.session.conn.event_counter(), 1);
+
+    // Jump the clock across Instant 6 so `step_inner`'s missed-event catch-up
+    // advances over the update Instant without running `run_event`.
+    let jump = h.session.conn.rx_start_us().wrapping_add(6 * 30_000);
+    h.clock.now.set(jump);
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(jump.wrapping_add(100_000)), Control::Continue);
+    assert!(h.session.conn.event_counter() >= 7);
+    assert_eq!(h.session.conn.params.interval, 32);
+    assert_eq!(h.host.updates, std::vec![(0, 32, 0, 200)]);
+}
+
+#[test]
+fn unwritten_tx_acl_slot_leaves_pending_host_inactive() {
+    struct NoopTxHost(RecHost);
+    impl LinkHost for NoopTxHost {
+        type Aes = crate::crypto::aes::Aes128;
+        fn local_features(&self) -> [u8; 8] {
+            self.0.local_features()
+        }
+        fn new_aes(&mut self, key: &[u8; 16]) -> Self::Aes {
+            self.0.new_aes(key)
+        }
+        fn fill_random(&mut self, out: &mut [u8]) {
+            self.0.fill_random(out);
+        }
+        fn take_encryption_request(&mut self) -> Option<crate::hci::runner::EnableEncryption> {
+            self.0.take_encryption_request()
+        }
+        fn take_connection_update(&mut self) -> Option<(u16, u16, u16, u16)> {
+            self.0.take_connection_update()
+        }
+        fn stat_inc(&mut self, slot: usize) {
+            self.0.stat_inc(slot);
+        }
+        fn stat_put(&mut self, slot: usize, value: u32) {
+            self.0.stat_put(slot, value);
+        }
+        fn stat_get(&self, slot: usize) -> u32 {
+            self.0.stat_get(slot)
+        }
+        fn sec_inc(&mut self, slot: usize) {
+            self.0.sec_inc(slot);
+        }
+        fn sec_put(&mut self, slot: usize, value: u32) {
+            self.0.sec_put(slot, value);
+        }
+        fn sec_error(&mut self, reason: u8) {
+            self.0.sec_error(reason);
+        }
+        fn trace(&mut self, n: u32, k: u32, e: u16, c: u8, h: u8, l: u8, a: u32, b: u32) {
+            self.0.trace(n, k, e, c, h, l, a, b);
+        }
+        fn diag_acl_raw(&mut self, llid: u8, payload: &[u8], ciphertext: bool) {
+            self.0.diag_acl_raw(llid, payload, ciphertext);
+        }
+        fn diag_acl_plain(&mut self, llid: u8, payload: &[u8]) {
+            self.0.diag_acl_plain(llid, payload);
+        }
+        fn diag_control_opcode(&mut self, opcode: u8) {
+            self.0.diag_control_opcode(opcode);
+        }
+        fn note_bad_pdu(&mut self, header: u8, len: usize) {
+            self.0.note_bad_pdu(header, len);
+        }
+        fn note_rx_frame(&mut self, len: usize) {
+            self.0.note_rx_frame(len);
+        }
+        fn note_rx_oversize(&mut self) {
+            self.0.note_rx_oversize();
+        }
+        fn note_start_req_queued(&mut self) {
+            self.0.note_start_req_queued();
+        }
+        fn note_start_rsp_queued(&mut self) {
+            self.0.note_start_rsp_queued();
+        }
+        fn diag_skipped_event(&mut self) {
+            self.0.diag_skipped_event();
+        }
+        fn can_receive_acl(&mut self, llid: u8, len: usize) -> bool {
+            self.0.can_receive_acl(llid, len)
+        }
+        fn receive_acl(&mut self, llid: u8, payload: &[u8]) -> bool {
+            self.0.receive_acl(llid, payload)
+        }
+        fn take_tx_acl(&mut self) -> Option<TxAcl> {
+            None
+        }
+        fn take_tx_acl_into(&mut self, _out: &mut crate::hci::connection::TxAclSlot<'_>) {
+            // Intentionally leave `out` unwritten.
+        }
+        fn ack_tx(&mut self, tag: crate::hci::connection::TxTag) -> bool {
+            self.0.ack_tx(tag)
+        }
+        fn is_connected(&self) -> bool {
+            self.0.is_connected()
+        }
+        fn publish_connection(&mut self, info: &mut ConnectionInfo) -> bool {
+            self.0.publish_connection(info)
+        }
+        fn disable_adv(&mut self) {
+            self.0.disable_adv();
+        }
+        fn connection_closed(&mut self, reason: u8) {
+            self.0.connection_closed(reason);
+        }
+        fn encryption_change(&mut self, handle: u16, status: u8, enabled: u8) {
+            self.0.encryption_change(handle, status, enabled);
+        }
+        fn connection_updated(&mut self, s: u8, i: u16, l: u16, t: u16) -> bool {
+            self.0.connection_updated(s, i, l, t)
+        }
+        fn data_length_change(&mut self, tx_o: u16, tx_t: u16, rx_o: u16, rx_t: u16) -> bool {
+            self.0.data_length_change(tx_o, tx_t, rx_o, rx_t)
+        }
+        fn take_data_length_request(&mut self) -> Option<(u16, u16)> {
+            self.0.take_data_length_request()
+        }
+        fn take_phy_request(&mut self) -> Option<(u8, u8)> {
+            self.0.take_phy_request()
+        }
+        fn take_radio_request(&mut self) -> Option<crate::hci::connection::RadioRequest> {
+            self.0.take_radio_request()
+        }
+        fn publish_x1(&mut self, snapshot: &X1Snapshot) {
+            self.0.publish_x1(snapshot);
+        }
+        fn idle_gap(&mut self, deadline: u32, until: u32) {
+            self.0.idle_gap(deadline, until);
+        }
+        fn after_close(&mut self) {
+            self.0.after_close();
+        }
+        fn on_reset(&mut self) {
+            self.0.on_reset();
+        }
+        fn on_disconnect_request(&mut self, reason: u8) {
+            self.0.on_disconnect_request(reason);
+        }
+        fn take_ltk_reply(&mut self) -> Option<crate::hci::runner::LtkReply> {
+            self.0.take_ltk_reply()
+        }
+        fn push_ltk_request(&mut self, rand: [u8; 8], ediv: u16) -> bool {
+            self.0.push_ltk_request(rand, ediv)
+        }
+        fn pre_iteration(&mut self) {
+            self.0.pre_iteration();
+        }
+    }
+
+    let mut host = NoopTxHost(RecHost::new(Rc::new(Cell::new(0))));
+    let mut slot = super::PendingHostSlot::empty();
+    assert!(!slot.stage(&mut host));
+    assert!(!slot.is_active());
+    assert!(slot.as_mut().is_none());
 }
