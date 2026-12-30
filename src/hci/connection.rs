@@ -668,7 +668,7 @@ impl ConnectionBridge {
 
     /// Check this before advancing NESN for a new, CRC-valid data PDU. The
     /// caller must not interleave another producer between this and receive_acl.
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     pub fn can_receive_acl(&self, llid: u8, len: usize) -> bool {
         if self.info.is_none()
             || self.disconnecting
@@ -738,7 +738,7 @@ impl ConnectionBridge {
     }
 
     /// Whether [`Self::take_tx_acl`] would return a packet.
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     #[cfg_attr(feature = "small-ram-highcode", inline(never))]
     pub fn has_tx_acl(&self) -> bool {
         if self.disconnecting || self.resetting {
@@ -758,7 +758,7 @@ impl ConnectionBridge {
 
     /// Moving a packet to LL does not release its HCI credit. The caller owns
     /// retransmission and must retain this tag until the LL acknowledges it.
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     pub fn take_tx_acl(&mut self) -> Option<TxAcl> {
         let mut slot = core::mem::MaybeUninit::<TxAcl>::uninit();
         let _tag = self.take_tx_acl_into(&mut slot)?;
@@ -769,7 +769,7 @@ impl ConnectionBridge {
     /// Move the oldest waiting ACL packet directly into `out` without the
     /// extra full-packet copies of returning `TxAcl` through intermediate
     /// return slots (the on-air ACL staging copy is 251 bytes).
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     pub fn take_tx_acl_into(&mut self, out: &mut core::mem::MaybeUninit<TxAcl>) -> Option<TxTag> {
         if self.disconnecting || self.resetting {
             return None;

@@ -2045,7 +2045,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
 }
 
 /// Queue the next plaintext LL fragment of the Host ACL packet.
-#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+#[cfg_attr(highcode_tifs, link_section = ".highcode")]
 fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {
     if !s.pending_host.is_active() {
         if host.take_tx_acl_into(s.pending_host.acl_slot()).is_none() {

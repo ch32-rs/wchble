@@ -7,6 +7,8 @@ fn main() {
         "hci_packet_128",
         "highcode_hot_ll",
         "highcode_non_ch573",
+        "highcode_tifs",
+        "highcode_tifs_non_ch573",
         "highcode_tx_carveout",
         "control_fifo_2",
         "ll_extended_trace",
@@ -27,10 +29,17 @@ fn main() {
         println!("cargo::rustc-cfg=hci_packet_128");
     }
 
-    if riscv32 && (!small_ram || ch32v208 || small_ram_highcode) {
+    if riscv32 && (!small_ram || ch32v208) {
         println!("cargo::rustc-cfg=highcode_hot_ll");
         if !ch573 {
             println!("cargo::rustc-cfg=highcode_non_ch573");
+        }
+    }
+
+    if riscv32 && (!small_ram || ch32v208 || small_ram_highcode) {
+        println!("cargo::rustc-cfg=highcode_tifs");
+        if !ch573 {
+            println!("cargo::rustc-cfg=highcode_tifs_non_ch573");
         }
     }
 

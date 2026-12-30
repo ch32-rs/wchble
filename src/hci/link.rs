@@ -228,7 +228,7 @@ impl<'a, X: LinkExtras> RunnerHost<'a, X> {
     }
 
     /// True while the slot still holds the identity this host was built for.
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     fn live(&self) -> bool {
         self.bridge().link_key() == self.key
     }
@@ -327,29 +327,29 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         self.extras.diag_skipped_event();
     }
 
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     fn can_receive_acl(&mut self, llid: u8, len: usize) -> bool {
         self.live() && self.bridge().can_receive_acl(llid, len)
     }
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     fn receive_acl(&mut self, llid: u8, payload: &[u8]) -> bool {
         self.live() && self.bridge_mut().receive_acl(llid, payload).is_ok()
     }
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     fn take_tx_acl(&mut self) -> Option<TxAcl> {
         if !self.live() {
             return None;
         }
         self.bridge_mut().take_tx_acl()
     }
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     fn take_tx_acl_into(&mut self, out: &mut core::mem::MaybeUninit<TxAcl>) -> Option<TxTag> {
         if !self.live() {
             return None;
         }
         self.bridge_mut().take_tx_acl_into(out)
     }
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs_non_ch573, link_section = ".highcode")]
     #[cfg_attr(feature = "small-ram-highcode", inline(never))]
     fn has_tx_acl(&self) -> bool {
         self.live() && self.bridge().has_tx_acl()

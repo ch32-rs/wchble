@@ -153,7 +153,7 @@ impl LinkSequence {
         self.outstanding_valid
     }
 
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     pub fn queue(&mut self, llid: u8, payload: &[u8]) -> Result<(), TxError> {
         if self.outstanding_valid {
             return Err(TxError::Busy);
@@ -197,7 +197,7 @@ impl LinkSequence {
     }
 
     /// Stage a PDU without making a first attempt eligible for peer ACK.
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     #[inline(never)]
     pub(crate) fn prepare_tx_pdu(&mut self, out: &mut [u8]) -> usize {
         if !self.outstanding_valid {
@@ -228,7 +228,7 @@ impl LinkSequence {
     /// delivered twice. The caller delivers payload only on `Accepted`.
     /// Header RFU bits 6 and 7 are ignored. CP=1 (a third CTEInfo header byte)
     /// is not supported by this two-byte-header legacy path.
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     #[cfg_attr(feature = "small-ram-highcode", inline(never))]
     pub fn on_rx(&mut self, header: u8, payload: &[u8], crc_ok: bool, accept: bool) -> RxOutcome {
         let llid = header & 3;
