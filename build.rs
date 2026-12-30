@@ -6,6 +6,7 @@ fn main() {
     for name in [
         "hci_packet_128",
         "highcode_hot_ll",
+        "ch573_poll_ram",
         "highcode_non_ch573",
         "highcode_tifs",
         "highcode_tifs_non_ch573",
@@ -30,6 +31,15 @@ fn main() {
     // CH573 `small-ram` on device, or an explicit opt-in.
     if (small_ram && ch573) || feature("CARGO_FEATURE_HCI_PACKET_128") {
         println!("cargo::rustc-cfg=hci_packet_128");
+    }
+
+    if riscv32
+        && small_ram
+        && ch573
+        && !feature("CARGO_FEATURE_CH573_MISS_SNAPSHOT")
+        && !feature("CARGO_FEATURE_CH573_WINDOW_DIAG")
+    {
+        println!("cargo::rustc-cfg=ch573_poll_ram");
     }
 
     if riscv32 && (!small_ram || ch32v208) {

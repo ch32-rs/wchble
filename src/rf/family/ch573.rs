@@ -927,6 +927,13 @@ impl Ch573Radio {
         state
     }
 
+    /// The current counted polling window has serviced the payload event.
+    /// Once reloaded, the caller can timestamp RX_DONE before `rx_poll`
+    /// consumes the status and publishes the packet metadata.
+    pub fn rx_payload_reloaded(&self) -> bool {
+        self.rx_reloaded && !isr::FREE_RUN.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// TX one PDU and arm a free-running listen immediately after it ends.
     ///
     /// The listen opens right after the TX count window, before the SCAN_REQ
@@ -2021,7 +2028,8 @@ impl LinkRadio for Ch573Radio {
         all(target_arch = "riscv32", not(feature = "small-ram")),
         link_section = ".highcode"
     )]
-    #[inline(never)]
+    #[cfg_attr(ch573_poll_ram, inline(always))]
+    #[cfg_attr(not(ch573_poll_ram), inline(never))]
     fn rx_state(&mut self) -> RxState {
         let st = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
         let done = st & (lle_irq::RX_DONE | lle_irq::RX_PKT) != 0;

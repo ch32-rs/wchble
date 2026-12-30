@@ -9,6 +9,48 @@
 #[cfg(feature = "host-self-test")]
 mod self_test;
 
+// Local to this firmware. Staging a Host ACL copies a whole TxAcl, even
+// for a short ATT reply. The flash memcpy pushed response preparation
+// past 200 us at 60 MHz. Keep both aligned and byte copies in SRAM.
+// SAFETY: RV32 C memcpy ABI. a0 returns the original destination. Only
+// caller-saved registers are clobbered. Word accesses require both
+// pointers aligned and four bytes remaining. No reads beyond the source.
+core::arch::global_asm!(
+    r#"
+    .pushsection .highcode, "ax"
+    .balign 4
+    .global memcpy
+    .type memcpy, @function
+memcpy:
+    mv   t0, a0
+    or   t1, a0, a1
+    andi t1, t1, 3
+    bnez t1, 3f
+    li   t1, 4
+    bltu a2, t1, 3f
+2:
+    lw   t2, 0(a1)
+    sw   t2, 0(t0)
+    addi a2, a2, -4
+    addi a1, a1, 4
+    addi t0, t0, 4
+    bgeu a2, t1, 2b
+3:
+    beqz a2, 5f
+4:
+    lbu  t2, 0(a1)
+    sb   t2, 0(t0)
+    addi a2, a2, -1
+    addi a1, a1, 1
+    addi t0, t0, 1
+    bnez a2, 4b
+5:
+    ret
+    .size memcpy, . - memcpy
+    .popsection
+"#
+);
+
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -51,9 +93,8 @@ const CONNECT_IND_POLL_LAG_US: u32 = 0;
 /// Kept at 0: the measured T_IFS correction lives entirely in that offset.
 const SCAN_RSP_POLL_LAG_US: u32 = 0;
 /// SCAN_RSP software deadline from the poll stamp less `SCAN_RSP_POLL_LAG_US`.
-/// Offset 100 gave ~141–144 µs on air (Android-blind per P4); 110 aims for the
-/// 148–151 µs band. Android's scan reassembly waits for this T_IFS response.
-const SCAN_RSP_IFS_OFFSET_US: u32 = 110;
+/// Like data responses, timestamp RX_DONE in SRAM before reading metadata.
+const SCAN_RSP_IFS_OFFSET_US: u32 = 120;
 
 /// Readable so a halted dump shows which lag this image used.
 #[no_mangle]
@@ -283,6 +324,10 @@ impl EmbassyClock {
 }
 
 impl InstantUs for EmbassyClock {
+    // Keep the RX polling loop and the TX deadline on the same SRAM clock
+    // path. Inlining duplicates it into both flash and SRAM.
+    #[link_section = ".highcode"]
+    #[inline(never)]
     fn now_us(&self) -> u32 {
         // SAFETY: same single-threaded contract as `start`.
         let st = unsafe { &mut *self.state.get() };
@@ -314,6 +359,21 @@ fn adv_delay_us() -> u32 {
     x ^= x << 5;
     ADV_RAND.store(x, Ordering::Relaxed);
     (x >> 8) % 10_001
+}
+
+// Only enter after rx_poll has serviced the payload event and reloaded
+// the counted window. Keep the final RX_DONE poll in SRAM so flash layout
+// and bookkeeping in rx_poll do not shift the scan response.
+#[link_section = ".highcode"]
+#[inline(never)]
+fn wait_rx_done(radio: &mut Ch573Radio, clock: &EmbassyClock, deadline: u32) -> u32 {
+    loop {
+        let done = radio.rx_state().done;
+        let now = clock.now_us();
+        if done || now.wrapping_sub(deadline) as i32 >= 0 {
+            return now;
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -523,12 +583,17 @@ async fn controller_task(
             let poll_deadline = clock.now_us().wrapping_add(3_000);
             let mut hit = None;
             let mut timed_out = false;
+            let mut done_at = None;
             while (clock.now_us().wrapping_sub(poll_deadline) as i32) < 0 {
                 // SAFETY: the window was armed above and is serviced here.
                 match unsafe { radio.rx_poll() } {
+                    RxPoll::Armed if radio.rx_payload_reloaded() => {
+                        done_at = Some(wait_rx_done(radio, clock, poll_deadline));
+                    }
                     RxPoll::Armed => {}
                     RxPoll::Done { len, crc_ok, .. } => {
-                        hit = Some((usize::from(len) + 2, crc_ok, clock.now_us()));
+                        let end = done_at.unwrap_or_else(|| clock.now_us());
+                        hit = Some((usize::from(len) + 2, crc_ok, end));
                         break;
                     }
                     RxPoll::Timeout => {
@@ -635,7 +700,9 @@ async fn controller_task(
             // handshake is never cut off by the hard cap.
             (terminate_at, finish) = link::budget_schedule(
                 clock.now_us(),
-                CONNECTION_BUDGET_US,
+                // Keep the diagnostic budget a data-only change. Folding
+                // the value here changes the flash polling loop layout.
+                *core::hint::black_box(&CONNECTION_BUDGET_US),
                 params.timeout,
                 params.interval,
             );

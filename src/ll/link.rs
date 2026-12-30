@@ -1219,6 +1219,54 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     }
 }
 
+// RX_DONE is timestamped in software. On CH573 P5, running this loop
+// from flash makes the poll phase visible in the on-air T_IFS.
+// Return the completion stamp and CRC verdict. The caller owns stop.
+#[cfg_attr(ch573_poll_ram, link_section = ".highcode", inline(never))]
+#[cfg_attr(not(ch573_poll_ram), inline(always))]
+fn poll_rx<R: LinkRadio, C: InstantUs>(
+    radio: &mut R,
+    clock: &C,
+    until: u32,
+    expires: u32,
+    capture_timeout_us: u32,
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))] gap: &mut (u32, u32),
+) -> Option<(u32, bool)> {
+    let mut capture = None;
+    #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+    let mut poll_last = radio.diag_raw_ticks();
+    loop {
+        #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
+        if radio.diag_snapshot_active() {
+            let current = radio.diag_raw_ticks();
+            gap.0 = gap.0.max(poll_last.wrapping_sub(current));
+            poll_last = current;
+            gap.1 = gap.1.saturating_add(1);
+        }
+        let status = radio.rx_state();
+        let now = clock.now_us();
+        if reached(now, expires) {
+            return None;
+        }
+        if status.done {
+            return Some((now, status.crc_ok));
+        }
+        if capture.is_none() && status.captured {
+            radio.note_capture(now);
+            capture = Some(now);
+        }
+        let expired = match capture {
+            Some(at) => now.wrapping_sub(at) >= capture_timeout_us,
+            None => reached(now, until),
+        };
+        if expired {
+            #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
+            radio.diag_snapshot(true);
+            return None;
+        }
+    }
+}
+
 // A peripheral exchange may leave the receiver active for an immediate
 // response. The caller then owns the stop and the DMA lifetime.
 #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
@@ -1257,60 +1305,31 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
     #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
     radio.diag_snapshot(false);
     host.stat_inc(STAT_RX_ARM);
-    let mut capture = None;
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-    let (mut poll_last, mut poll_max, mut poll_samples) = (radio.diag_raw_ticks(), 0u32, 0u32);
-    let (end, crc_ok) = loop {
+    let mut gap = (0, 0);
+    let packet = poll_rx(
+        radio,
+        clock,
+        until,
+        expires,
+        capture_timeout_us,
         #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-        if radio.diag_snapshot_active() {
-            let current = radio.diag_raw_ticks();
-            poll_max = poll_max.max(poll_last.wrapping_sub(current));
-            poll_last = current;
-            poll_samples = poll_samples.saturating_add(1);
-        }
-        let status = radio.rx_state();
-        let now = clock.now_us();
-        if reached(now, expires) {
-            let stopped = radio.stop(clock);
-            #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-            radio.diag_save_poll_gap(poll_max, poll_samples);
-            return if stopped {
-                RxResult::Missed
-            } else {
-                RxResult::Stopped
-            };
-        }
-        if status.done {
-            break (now, status.crc_ok);
-        }
-        if capture.is_none() && status.captured {
-            radio.note_capture(now);
-            capture = Some(now);
-        }
-        let expired = match capture {
-            Some(at) => now.wrapping_sub(at) >= capture_timeout_us,
-            None => reached(now, until),
-        };
-        if expired {
-            #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
-            radio.diag_snapshot(true);
-            let stopped = radio.stop(clock);
-            #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-            radio.diag_save_poll_gap(poll_max, poll_samples);
-            return if stopped {
-                RxResult::Missed
-            } else {
-                RxResult::Stopped
-            };
-        }
-    };
+        &mut gap,
+    );
     // A backend can keep running for the response until the caller stops.
-    let stopped = radio.finish_rx(clock, for_response);
+    let stopped = if packet.is_some() {
+        radio.finish_rx(clock, for_response)
+    } else {
+        radio.stop(clock)
+    };
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
-    radio.diag_save_poll_gap(poll_max, poll_samples);
+    radio.diag_save_poll_gap(gap.0, gap.1);
     if !stopped {
         return RxResult::Stopped;
     }
+    let Some((end, crc_ok)) = packet else {
+        return RxResult::Missed;
+    };
     host.stat_put(STAT_RX_COMPLETE_LATENCY, clock.now_us().wrapping_sub(end));
     host.stat_inc(STAT_RX_DONE);
     let len = usize::from(rx.0[1]) + 2;
