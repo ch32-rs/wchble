@@ -65,23 +65,25 @@ wlink reset --chip CH582
   `HOST_STATS`, `X1_STATS`, `PHY_STATS`, `SECURE_STATS`, and
   `PRIVACY_STATS` over SWD.
 
-## Board verification record (PR #92 pre-merge)
+## Board verification record (main `70ed723` & PR #92)
 
-- **10/10 encrypted bonded reconnect vs Linux BlueZ** (PR #92 pre-merge commit
-  `1d67663`, `--features privacy,long-run`, CH582M board vs Linux BlueZ):
-  `_ebss = 0x200046a4`, `14,684 B` link-time static stack gap, `12,240 B`
-  measured peak stack (`2,444 B` headroom); `HOST_STATS` `connections=10,
-  disconnects=10, reads=10, writes=1, value=0xddccbbaa, errors=0`, `TX_LATE=0`,
-  `SUPV=0`, `BRIDGE_FAIL=0`.
+- **10/10 encrypted bonded reconnect vs Linux BlueZ** (`main` `70ed723`,
+  `--features privacy,long-run`, ELF SHA-256
+  `89b2ce2b5804ba77b951d9b2362e7dd0eadc015bab34ddfbd89241b0dc8763fd`, CH582M
+  board vs Linux BlueZ): `_ebss = 0x2000468c`, `14,708 B` link-time static
+  stack gap, `12,272 B` measured peak stack (`2,436 B` headroom);
+  `HOST_STATS` `connections=10, disconnects=10, reads=10, writes=1,
+  value=0xddccbbaa, errors=0`, `TX_LATE=1`, `SUPV=0`, `BRIDGE_FAIL=0`,
+  `RX_BACKPRESSURE=747`, `DUP=818`, `RETX=830`, `events=1514`.
 - **30-minute sustained encrypted run vs Linux BlueZ** (PR #92 pre-merge commit
   `8117daa`, `--features privacy,long-run-1800`, CH582M board vs Linux BlueZ):
   `_ebss = 0x20004734`, `14,540 B` link-time static stack gap, `12,240 B`
   measured peak stack (`2,300 B` headroom); `1,800.0 s`
   (`STATS[32]=1,800,001,808 us`), `44,348` events, `45,871` TX/RX PDUs,
   `SUPV=0`, `BRIDGE_FAIL=0`, `errors=0`, `max_steady_poll=1,057 us` (`TX_LATE`
-  was not separately recorded on this run).
-- **Dual-board supervision-timeout recovery** (dual CH582M boards, plus Linux
-  BlueZ GATT reconnect check): both peripheral walk-away (central halted
-  mid-link -> peripheral recovered advertising and served BlueZ GATT R/W) and
-  central peer-vanish (peripheral halted -> central recorded
+  and ELF SHA-256 were not separately recorded on this pre-merge run).
+- **Dual-board supervision-timeout recovery** (PR #92 pre-merge, dual CH582M
+  boards, plus Linux BlueZ GATT reconnect check): both peripheral walk-away
+  (central halted mid-link -> peripheral recovered advertising and served BlueZ
+  GATT R/W) and central peer-vanish (peripheral halted -> central recorded
   `HCI_ERROR_CONNECTION_TIMEOUT` `0x08` without fault) passed.

@@ -78,17 +78,20 @@ that probe now maps to CH585.
     by 50% (`280 -> 140`, `284 -> 142`) and eliminating `LLID=3` `RX_BACKPRESSURE`.
     PR #92 ported the `T_IFS` hot-path and SRAM optimizations (`pending_enc` merge,
     direct ACL staging, `small-ram-highcode`, DataFlash outlining + RAII guard) and
-    passed on `ch582-trouble-gatt` (PR #92 pre-merge commits): against Linux
-    BlueZ, 10/10 encrypted bonded reconnects (`1d67663`, `privacy,long-run`,
-    `_ebss = 0x200046a4`, `14,684 B` static stack gap, `12,240 B` peak stack,
-    `2,444 B` headroom, `TX_LATE = 0`, `SUPV = 0`, `errors = 0`) and a 30-minute
-    sustained encrypted run (`8117daa`, `privacy,long-run-1800`,
+    passed on `ch582-trouble-gatt`: against Linux BlueZ on `main` (`70ed723`,
+    `privacy,long-run`, ELF SHA-256
+    `89b2ce2b5804ba77b951d9b2362e7dd0eadc015bab34ddfbd89241b0dc8763fd`), 10/10
+    encrypted bonded reconnects (`_ebss = 0x2000468c`, `14,708 B` static stack
+    gap, `12,272 B` peak stack, `2,436 B` headroom, `TX_LATE = 1`, `SUPV = 0`,
+    `BRIDGE_FAIL = 0`, `errors = 0`, `1,514` events); and on PR #92 pre-merge
+    commits, a 30-minute sustained encrypted run (`8117daa`, `privacy,long-run-1800`,
     `_ebss = 0x20004734`, `14,540 B` static stack gap, `12,240 B` peak stack,
-    `2,300 B` headroom, `1,800.0 s`, 44,348 events, `SUPV = 0`, `errors = 0`); on
-    dual CH582 boards (with BlueZ GATT reconnect verifying peripheral recovery),
-    supervision-timeout recovery (peripheral walk-away and central peer-vanish). Remaining for CH582M `prod-ready`: a
+    `2,300 B` headroom, `1,800.0 s`, 44,348 events, `SUPV = 0`, `errors = 0`;
+    `TX_LATE` and ELF hash not separately recorded) plus dual-CH582 supervision-timeout
+    recovery (peripheral walk-away and central peer-vanish, with BlueZ GATT
+    reconnect verifying peripheral recovery). Remaining for CH582M `prod-ready`: a
     second peer device (macOS/Android/iOS), the library-wide Issue #9 TX timeout
-    quiescence audit, and optional 1M/2M air `T_IFS` calibration.
+    quiescence audit, and optional `TX_LATE = 0` / 1M & 2M air `T_IFS` calibration.
   - **CH583M:** Shares the `ch583` backend and identical `LIBCH58xBLE.a`;
     separate CH583M board validation is deferred. Remaining CH582M gates are
     below.
@@ -208,13 +211,14 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 
 ### CH582M (CH583M deferred)
 
-- [ ] **CH582M second peer type and optional air `T_IFS` calibration.** PR #92
-  pre-merge runs verified `TX_LATE = 0` on 10/10 bonded reconnects (`1d67663`),
-  the 30-minute (`1,800.0 s`, `SUPV = 0`, `errors = 0`) sustained encrypted run
-  against Linux BlueZ (`8117daa`), and dual-board supervision-timeout recovery.
-  Remaining CH582M-specific items: a second peer type (macOS/Android/iOS),
-  optional nRF Sniffer 1M/2M air `T_IFS` calibration, and final-`main`
-  re-verification record if needed (Issue #9 TX timeout quiescence is tracked
+- [ ] **CH582M second peer type and optional `TX_LATE = 0` / air `T_IFS`
+  calibration.** `main` (`70ed723`, ELF SHA-256 `89b2ce2b...`) verified 10/10
+  bonded reconnects (`TX_LATE = 1`, `SUPV = 0`, `errors = 0`, `1,514` events),
+  and PR #92 pre-merge runs verified the 30-minute (`1,800.0 s`, `SUPV = 0`,
+  `errors = 0`) sustained encrypted run against Linux BlueZ (`8117daa`) and
+  dual-board supervision-timeout recovery. Remaining CH582M-specific items: a
+  second peer type (macOS/Android/iOS) and optional `TX_LATE = 0` / nRF Sniffer
+  1M & 2M air `T_IFS` calibration (Issue #9 TX timeout quiescence is tracked
   library-wide; separate CH583M board validation is deferred as it shares the
   `ch583` backend).
 - [x] **CH582M Stage 3B (Peripheral HID & 1P+1C/HOGP evaluation).** Peripheral
