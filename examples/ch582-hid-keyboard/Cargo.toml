@@ -48,7 +48,7 @@ wchble = { path = "../..", features = [
     "ch583",
     "controller",
     "small-ram",
-    "small-ram-highcode",
+    "small-ram-highcode-adv",
     "hci-packet-128",
 ] }
 wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver"] }

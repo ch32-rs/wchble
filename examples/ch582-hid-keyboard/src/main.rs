@@ -795,7 +795,8 @@ impl<F: Future> IdleHook for HidIdle<'_, '_, F> {
             PeripheralEvent::ScanReqAllowed => inc(10),
             PeripheralEvent::ScanRspSent(Response::Completed) => inc(11),
             PeripheralEvent::ScanRspSent(Response::Unconfirmed) => inc(62),
-            PeripheralEvent::ScanRspErr => inc(12),
+            PeripheralEvent::ScanRspLate => inc(12),
+            PeripheralEvent::ScanRspErr => inc(5),
             PeripheralEvent::ConnectIndSeen => inc(13),
             PeripheralEvent::ConnectRejected { admit_us } => {
                 #[cfg(feature = "privacy")]
