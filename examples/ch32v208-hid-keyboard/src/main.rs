@@ -577,6 +577,7 @@ impl<F: Future> IdleHook for HidIdle<'_, F> {
         flush_bonds(self.store, self.att_store, self.clock, None);
     }
 
+    #[link_section = ".highcode"]
     fn on_event(&mut self, event: PeripheralEvent) {
         let now = self.clock.now_us();
         match event {
