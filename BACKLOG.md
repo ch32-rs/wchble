@@ -233,7 +233,11 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   [Trouble GATT client](examples/ch573-central/README.md) scanned,
   connected to a CH582 peripheral, discovered the service and characteristic,
   read, wrote and verified the value across two reconnects per run.
-- [ ] Verify 1M DTM on hardware, then bring up Peripheral HID. Measure
+- [x] **LE 1M Direct Test Mode (2026-12-31).** Verified
+  [CH573 RX and TX](examples/ch573-dtm/README.md) against CH582.
+  Receiver Test End matched the CRC-valid count in both directions.
+  CH573 rejected 2M and Coded before accepting the 1M command.
+- [ ] Bring up Peripheral HID. Measure
   SRAM and stack headroom for DLE, security and privacy separately.
 - [x] **P5 reconnect and budget expiry on Linux BlueZ (2026-12-30).**
   nRF Sniffer showed unacknowledged late replies preceding supervision
@@ -559,7 +563,7 @@ advertiser list on air / duplicate filtering; Sync Lost / Create Sync
 deadline edges; RX window vs SCA / miss drift; PAwR.
 
 **DTM remaining scope:** UART/USB H4 HCI transport; vendor `0xFFxx`
-extensions; Coded PHY DTM; CH573 1M DTM board gate.
+extensions and Coded PHY DTM on capable hardware.
 
 **OTA / DFU:** secure image 345,384 B exceeds the 216 KiB slot — BLE DFU
 deferred until a size scheme (feature-dieted carrier or vendor fixed-LIB

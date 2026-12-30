@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "ch573-dtm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+# RX by default. Both roles use LE 1M only.
+role-tx = []
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch573", "rt", "memory-x", "highcode"], default-features = false }
+wchble = { path = "../..", features = ["ch573", "controller", "small-ram", "hci-packet-128"] }
+qingke-rt = "0.8"
+static_cell = "2.1"
+panic-halt = "1.0"
+
+[profile.release]
+strip = false
+lto = true
+opt-level = "s"

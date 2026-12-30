@@ -1,0 +1,23 @@
+use std::path::PathBuf;
+
+fn main() {
+    let script = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("dtm.x");
+    // CH573 DMA decodes only the last 16 KiB of the 18 KiB SRAM.
+    std::fs::write(
+        &script,
+        r#"
+SECTIONS {
+    .dma_buffer ORIGIN(RAM) + LENGTH(RAM) - 0x220 (NOLOAD) :
+        { KEEP(*(.dma_buffer)) } >RAM
+}
+_stack_start = ADDR(.dma_buffer);
+ASSERT(SIZEOF(.dma_buffer) > 0 && SIZEOF(.dma_buffer) <= 0x220, "CH573 DTM DMA size")
+ASSERT(_stack_start >= 0x20004000, "CH573 DTM DMA outside hardware window")
+ASSERT(_stack_end + 0x1100 <= _stack_start, "CH573 DTM needs at least 4352 bytes of stack")
+"#,
+    )
+    .unwrap();
+    println!("cargo:rustc-link-arg-bins=-Tlink.x");
+    println!("cargo:rustc-link-arg-bins=-T{}", script.display());
+    println!("cargo:rerun-if-changed=build.rs");
+}

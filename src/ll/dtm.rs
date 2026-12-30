@@ -22,9 +22,10 @@ pub fn rf_channel_to_ble(cch: u8) -> Option<u8> {
     })
 }
 
-/// PHY values accepted by Enhanced DTM V2 (1M / 2M).
+/// Enhanced DTM PHY gate. CH573 only implements LE 1M. Reject a 2M
+/// request before it can reach the radio or reserve the test slot.
 pub fn phy_supported(phy: u8) -> bool {
-    matches!(phy, 1 | 2)
+    phy == 1 || (phy == 2 && !cfg!(feature = "ch573"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +163,7 @@ mod tests {
     #[test]
     fn phy_gate() {
         assert!(phy_supported(1));
-        assert!(phy_supported(2));
+        assert_eq!(phy_supported(2), !cfg!(feature = "ch573"));
         assert!(!phy_supported(0));
         assert!(!phy_supported(3));
         assert!(!phy_supported(4));

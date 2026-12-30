@@ -5468,10 +5468,25 @@ fn dtm_v2_phy_gate_and_busy_roles() {
         runner.serve_one().await;
         expect_command_complete(0x2034, HCI_UNSUPPORTED_FEATURE, &[]);
 
-        inject_cmd(0x2034, &[0, 20, 0, 2]);
+        if cfg!(feature = "ch573") {
+            // Unsupported commands must leave the radio free for a 1M test.
+            for (opcode, params) in [
+                (0x2033, &[19, 2, 0][..]),
+                (0x2034, &[19, 37, 0, 2][..]),
+                (0x2034, &[19, 37, 0, 3][..]),
+            ] {
+                inject_cmd(opcode, params);
+                runner.serve_one().await;
+                expect_command_complete(opcode, HCI_UNSUPPORTED_FEATURE, &[]);
+                assert!(!runner.dtm_active());
+            }
+        }
+
+        let phy = if cfg!(feature = "ch573") { 1 } else { 2 };
+        inject_cmd(0x2034, &[0, 20, 0, phy]);
         runner.serve_one().await;
         expect_command_complete(0x2034, HCI_SUCCESS, &[]);
-        assert_eq!(runner.dtm_config().unwrap().phy, 2);
+        assert_eq!(runner.dtm_config().unwrap().phy, phy);
 
         // While DTM is live, legacy scan enable is refused.
         inject_cmd(0x200b, &[0, 0x10, 0, 0x10, 0, 0, 0]);
