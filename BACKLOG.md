@@ -72,10 +72,20 @@ that probe now maps to CH585.
     Trouble-Host 1P+1C / Central HOGP was measured at `16,329 B` static
     `.data+.bss` + `>16,976 B` stack (`>33.3 KiB > 32 KiB` SRAM) and is gated
     off as `SRAM-limited` on CH582.
-  - **Backpressure & RF timing (PR #81):** Added a 2-slot `Session::pending_control`
+  - **Backpressure & RF timing (PR #81, PR #92):** Added a 2-slot `Session::pending_control`
     FIFO (for `small-ram` and larger chips) plus `.highcode` zero-copy `respond()`
     and `wchble opt-level = 3` in `ch582-trouble-gatt`, cutting BlueZ `DUP`/`RETX`
     by 50% (`280 -> 140`, `284 -> 142`) and eliminating `LLID=3` `RX_BACKPRESSURE`.
+    PR #92 ported the `T_IFS` hot-path and SRAM optimizations (`pending_enc` merge,
+    direct ACL staging, `small-ram-highcode`, DataFlash outlining + RAII guard) and
+    passed against BlueZ on `ch582-trouble-gatt`: 10/10 encrypted bonded reconnects
+    (`TX_LATE = 0`, `SUPV = 0`, `errors = 0`, `12,240 B` peak stack / `2,444 B`
+    headroom), dual-board supervision-timeout recovery (peripheral walk-away and
+    central peer-vanish), and a 30-minute (`long-run-1800`, `1,800.0 s`, 44,348
+    events, `SUPV = 0`, `errors = 0`, `12,240 B` peak stack / `2,300 B` headroom)
+    sustained encrypted run. Remaining for CH582M `prod-ready`: a second peer
+    device (macOS/Android/iOS), the library-wide Issue #9 TX timeout quiescence
+    audit, and optional 1M/2M air `T_IFS` calibration.
   - **CH583M:** Shares the `ch583` backend and identical `LIBCH58xBLE.a`;
     separate CH583M board validation is deferred. Remaining CH582M gates are
     below.
@@ -112,12 +122,12 @@ CH32V208.
   unit tests. Record a controlled silent-peer (or withheld-ACK) run that
   expires supervision, reports the Host reason, recovers advertising, and
   restores a subsequent connection. Evidence of terminate-path closes does
-  not close this gate.
+  not close this gate. (CH582M verified both peripheral walk-away and central
+  peer-vanish in PR #92; still open for CH585 and CH32V208.)
 - [ ] **≥30-minute sustained long-run stability.** Longest recorded CH585 hold
-  in backlog evidence is 360 s; CH582M longest hold is 275.6 s. Need a finite
-  long-run image (≥30 minutes suggested) with measured client hold/traffic,
-  firmware timing, supervision/late/error counters, reconnect and safe
-  recovery. Building a long-budget image is not on-device acceptance.
+  in backlog evidence is 360 s; CH582M passed `1,800.0 s` (`long-run-1800`,
+  44,348 events, `SUPV = 0`, `errors = 0`, `12,240 B` peak stack) against
+  BlueZ in PR #92; still open for CH585 and CH32V208.
 
 ### CH585 Central & Dual-role (HOGP)
 
