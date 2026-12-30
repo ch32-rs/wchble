@@ -14,12 +14,14 @@ to 0 µs; a Mac A/B on 2026-12-17 held ~8 s with both 0 and 30.
 After the advertising window reloads at payload capture, an SRAM loop
 timestamps RX_DONE before `rx_poll` collects metadata. This gives
 `SCAN_RSP_IFS_OFFSET` its own 120 µs command offset. Recheck both scan
-and data-channel timing when changing clocks or code placement. Under `small-ram`,
-`link::transmit` and `Ch573Radio::tx_window` still go in `.highcode` (same
-carve-out pattern as CH32V208): without them Android CPH2411 repeatedly hit
-HCI `0x3E` / `FAILED_ESTABLISHMENT` while the board accepted the link. Do not
-pull the full RF hot set into `.highcode` on this 18 KiB part — stack collapses
-and advertising stops.
+and data-channel timing when changing clocks or code placement.
+
+On the normal CH573 `small-ram` build, `finish_rx` calls `Ch573Radio::stop`
+**before** the LL can inspect the packet. The stop now runs in
+`.highcode` along with RX polling and `Ch573Radio::tx_window`. Inlining
+`link::transmit` frees the SRAM previously used by that wrapper. The
+window and miss diagnostic builds keep their previous placement.
+The full RF hot set would leave too little stack on this 18 KiB part.
 
 CH573 `small-ram` HCI packets are capped at 128 bytes so the 18 KiB SRAM
 still leaves enough system stack for Trouble's `gatt` feature during Host
@@ -38,8 +40,8 @@ The advertiser uses two disjoint regions in the link TX buffer. The
 controller confirms a radio stop before handing that storage to the
 connection. The GATT table has ten entries for the three services,
 three characteristic declarations, their values and one CCCD. With the
-CI dependencies the default build leaves 4,424 bytes between static RAM
-and the stack top. The self-test leaves 4,352 bytes. These are linker
+CI dependencies the default build leaves 4,384 bytes between static RAM
+and the stack top. The self-test leaves 4,408 bytes. These are linker
 budgets. Runtime stack depth depends on the call path. The linker checks
 the actual stack top, reserving at least 4,352 bytes when DMA storage is
 in BSS. An empty `.dma_buffer` section can have address zero.
@@ -125,7 +127,7 @@ as resume only, which can leave the previous program's SRAM intact.
   needs a reset. The self-test below exercises notification and parking
   on the board with an injected controller decision.
 - The per-connection budget defaults to 30 minutes. Build with
-  `P5_BUDGET_SECS=<1..1800>` for a diagnostic deadline image; the value in µs
+  `P5_BUDGET_SECS=<1..1860>` for a diagnostic deadline image; the value in µs
   is readable from the `CONNECTION_BUDGET_US` symbol. A budget shorter than
   one T_terminate (supervision timeout plus four intervals) is stretched to
   it (`link::budget_schedule`). Even then `link::step_budget` holds the cap off
@@ -194,9 +196,26 @@ Host disconnect reasons (7, newest in the low byte). A queued notification
 still needs confirmation at the peer.
 
 `LINKSTATS` records skipped events (0), CRC errors (8), TX completions
-and late responses (18/19), retransmissions (25), termination ACKs (28),
+and late responses (18/19), empty events (23), duplicates (24),
+retransmissions (25), termination ACKs (28),
 supervision timeouts (29), failed establishment (30) and RX backpressure
 (31). Counters accumulate across connections until reset.
+
+The example uses five slots for diagnosing lost connections. Slots
+3–5 are cleared at the next connection. Read them before reconnecting.
+
+| `LINKSTATS` | Contents |
+| --- | --- |
+| 1 | Maximum successful stop time in µs since boot, sampled at close or park |
+| 2 | Last pending CMD bits on stop timeout, BUSY in bits 0–1 and FORCE_STOP in bit 3 |
+| 3 | Last post-response trace, with event counter in bits 0–15, channel in 16–23 and RX header in 24–31 |
+| 4 | Last eight traced exchanges, newest nibble low. Bits 0–3 of each nibble are RX NESN, RX SN, TX NESN and TX SN respectively |
+| 5 | Event counter at confirmed close |
+
+Slot 4 describes the headers handed to the LL. Compare one TX SN to
+the next RX NESN for an ACK. This history cannot establish the actual
+transmit time or replace a capture. An unconfirmed stop skips the normal
+close trace.
 
 ## Reconnect checks
 
@@ -237,18 +256,36 @@ A supervision timeout also ends the link. Measure from the sniffer's
 `CONNECT_IND` to the first peripheral `LL_TERMINATE_IND`. The Bleak timer
 also includes connection setup on the central.
 
-## 2026-12-30 bench results
+For a 30-minute hold, build with one extra minute of connection budget.
+The budget starts before service discovery and the LL starts termination
+before expiry. Flash the resulting ELF, start the sniffer before connecting
+and run the client from a fresh boot.
+
+```sh
+P5_BUDGET_SECS=1860 cargo build --locked --release
+# After flashing and resetting the board
+python3 tools/reconnect.py --cycles 1 --hold 1800 --check-every 60
+```
+
+The hold starts after the notification and immediate read-back. Expect
+30 more reads including one at the end, 32 total. Without `--check-every`
+the client only reads at the end of the hold. The example's default
+budget stays at 1,800 seconds.
+
+## Bench results, 2026-12-30 to 2026-12-31
 
 - Five fresh boots of the CH573 self-test each passed four synthetic
   connections with the expected disconnect history `0x0813161f` and a
-  drained queue. The snapshots were taken five seconds after reset.
+  drained queue. The snapshots were taken five seconds after reset. Five resets of
+  the final self-test image (`32fac139`) also passed all 20 connections.
+  Slot 2 was zero for the synthetic stop.
 - Before the timing change, four nRF sniffer captures contained 838
   CRC-valid `ADV_IND` packets on channels 38 and 39. In 163 complete
   exchanges the `SCAN_REQ` end to `SCAN_RSP` start gap was 148–150 µs
   (median 149 µs). The sniffer saw almost no traffic from any source on
   channel 37. That channel remains unconfirmed in this round.
 
-### Linux BlueZ verification
+### Linux BlueZ verification before the RX stop change
 
 - The default image (flash SHA-256 prefix `23be0adb`) passed five
   GATT cycles in one boot with `--hold 2`. BlueZ checked the prior
@@ -300,6 +337,127 @@ packet, all were acknowledged. At 153–155 µs only 8/60 were acknowledged.
 The controller counted 68 retransmissions in 785 completed sends. A zero
 `TX_LATE` counter does not rule out a late over-the-air response.
 
+### RX stop timing and long hold
+
+The earlier five-cycle run had 60 comparable responses at 153–155 µs.
+A breakdown by LL packet type pointed to new data and control traffic.
+Moving the 204-byte stop into SRAM and inlining the 180-byte transmit
+wrapper cost 24 bytes of static RAM in the timing-only image. With the
+timeout diagnostics, static RAM grew by 40 bytes total. The 120 µs
+command offset and late rejection threshold stayed unchanged.
+
+For the timing-only build, BlueZ completed five more two-second holds.
+Retransmissions fell from 68 in 785 completed sends to 2 in 750.
+The sniffer followed four connections. All 551 comparable responses
+were at 149–152 µs and all were acknowledged. Compare CRC-valid
+central, peripheral and central packets on the same access address.
+Require the response in the same event with the expected SN and the
+following central packet in that event or the next. Its NESN shows
+whether the central acknowledged the response. Missing packets limit
+this sample. Controller counts cover the whole run.
+
+Two 30-minute holds passed on Linux BlueZ. The nRF Sniffer followed
+only part of each run. Both passes used one connection with 32 reads,
+one write and one notification. Each ended with a central disconnect
+(`0x13`), a termination ACK and a return to advertising. Neither had
+late TX, skipped events, supervision timeouts or panics.
+
+| Image with 1,860 s budget | Last read | Retransmissions / completed TX | CRC errors | Sniffer coverage from CONNECT_IND |
+| --- | ---: | ---: | ---: | --- |
+| Timing only | 1,800.21 s | 143 / 38,777 | 62 | First 436 s |
+| With stack fix and diagnostics (`fd20286e`) | 1,800.16 s | 120 / 39,035 | 11 | First six central packets only |
+
+In the first capture, all 9,134 comparable responses were at 149–152 µs
+and 9,128 were acknowledged. On the final image, the last eight header
+pairs in slot 4 were `0xb4b4b4b4`. Both the last traced response and
+close were in event 37,001. Board counters and BlueZ read-backs cover the full duration.
+
+Two intermediate runs with the HCI stack fix ended early. One stopped
+at 983 s with an unaligned load in the executor during a bench
+configuration change. The cause of the bad task pointer is unknown.
+A repeat with the same verified flash image closed after 916.81 s with
+`0x08`, 1,303 retransmissions in 19,957 sends, 1,274 duplicates and
+zero `TX_LATE`. The probe was first opened after disconnect. The sniffer
+lost tracking at setup, leaving the final exchanges unknown.
+
+In the next five short cycles the board counted 30 retransmissions
+in 725 sends. All 417 comparable responses were at 149–152 µs, including
+18 without an ACK at 150–151 µs. A +4 dBm trial recorded 37 retries
+in 744 sends. These runs give no reason to increase the default 0 dBm
+setting. RF conditions varied between trials.
+
+The final default image (`2324553d`) passed five GATT cycles in one
+boot, with 15 reads, five writes, five notifications, five termination
+ACKs and two retransmissions in 703 completed sends. The sniffer
+followed four connections. All 560 comparable responses were at
+149–151 µs and all were acknowledged. There were 49 complete scan
+exchanges at 149–152 µs on channels 38 and 39.
+
+The final 12 s image (`9f6274c6`) passed three deadline cycles. Trouble
+recorded `0x161616` and the controller counted three termination ACKs
+and two retransmissions in 752 sends. The sniffer captured two of the
+three links. The peripheral sent `LL_TERMINATE_IND` with reason `0x13`
+at 11.402 s and 11.426 s after `CONNECT_IND`.
+
+### Historical disconnect panic
+
+The December 5 no-server failures pointed to the first mutable borrow in
+Trouble's disconnect handlers. The Host tests on a desktop could not
+explain why. A reconstruction used `e30fc68`, Trouble `3aa6fd2`, the
+255-byte HCI packets and the original unsplit Host task, waiting on
+`Connection::next()`. The BSS end and controller stack pointer matched
+the two channel-manager failures. The exact diagnostic ELF was unavailable.
+
+In RV32 emulation with modeled timers and peripherals, **the initial HCI
+Reset** called `ConnectionBridge::retire` with only 1,560 bytes above
+BSS. Its own stack frame needed 2,544 bytes. Copying the retained packet
+array into the consuming iterator wrote the value 2 over the channel
+table's `RefCell` borrow flag. Calling `ChannelManager::disconnected`
+after startup reproduced the panic at line 226, column 38. Clearing just
+that flag in the emulator allowed the same call to return. The instrumented
+run failed on a different table. Its recorded stack offset is compatible
+with another overwrite during close, but that build remains unconfirmed.
+
+Rewriting packets in place and iterating the retained prefix by reference
+reduced the reconstructed frame to 1,152 bytes. The same startup no
+longer wrote into the Host resources from the stack and disconnect
+returned normally. On the current split-task, 128-byte P5 build the frame
+fell from 1,440 to 656 bytes. The lowest stack pointer sampled on memory
+writes during modeled startup went from 80 to 416 bytes above BSS.
+That measurement excludes other paths and real interrupt nesting.
+
+A separate board diagnostic omitted Trouble's `gatt` feature, the
+attribute table and server attachment. It waited on `Connection::next()`
+with the current split runner, smaller transport frames and a 6 s budget.
+Three BlueZ Device1 connections in one boot delivered three local
+disconnects (`0x161616`), three termination ACKs and no panic. The board
+returned to advertising. This checks event delivery without a server.
+
+### Testing an unconfirmed stop
+
+`Ch573Radio::stop` clears the direction, requests FORCE_STOP and polls
+BUSY and FORCE_STOP for up to 100 µs. The driver saves pending bits from
+the poll that timed out. A register read after halting can miss them.
+Both long holds measured a 2 µs maximum successful stop.
+
+For a fault-injection run on an established BlueZ link, a diagnostic
+build kept the **observed** stop condition pending after two GATT reads
+and twelve more stop calls. The normal hardware stop request still ran.
+At 100 µs the hardware bits read zero. The resulting LL `StopTimeout`
+delivered `0x1f` to Trouble and the controller parked with
+`P5STATS[31] == 0xfffc` and `P5STATS[38] == 1`. A second diagnostic
+forced only the observed FORCE_STOP bit after 80 TX completions. The
+pending read failed as the link stopped. Slot 2 latched `0x08` (CMD bit
+3), the Host again got `0x1f`, and the queue drained. This CMD mask and
+the HCI reason `0x08` (supervision timeout) are independent. Neither
+injection is included in the example.
+
+For a physical result, use an unmodified radio build. Require a nonzero
+slot 2 at the park marker. On an established link also verify the Host
+reason, drained queue, no radio re-arm or buffer reuse and recovery
+after reset. Save the snapshot before resetting. A lost central, an
+overdue GATT read or `0x08` alone does not show a stop timeout.
+
 ## Limits
 
 - No SMP/bonding, no 2M, no DLE, no multiple connections.
@@ -312,7 +470,6 @@ The controller counted 68 retransmissions in 785 completed sends. A zero
   board close `0x08` and no usable capture, cause unknown; two later runs
   closed with `0x16`. The `c74c3a1` image also served one macOS pass and two
   macOS passes in one boot. A physical `StopTimeout` is still unverified.
-- Some earlier runs panicked after a board-side disconnect when consuming
-  `Connection::next()` without an attribute server. The cause is still
-  unconfirmed; `BACKLOG.md` and local pitfalls notes keep that attribution
-  open. The BlueZ runs exercised `GattConnection::next()` only.
+- The reconstructed stack overwrite explains the channel-manager panic.
+  The separate instrumented failure remains open. The normal P5 firmware
+  exercises `GattConnection::next()` only.

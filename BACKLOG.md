@@ -235,17 +235,28 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   completed repeated read, subscribe, write, notify and read-back cycles.
   With a 12 s budget the peripheral sent `0x13` on air and the Host saw
   `0x16`. See the [P5 reconnect checks](examples/ch573-trouble-adv/README.md#reconnect-checks).
-- [ ] **Historical disconnect panics and longer runs.** The 2026-12-22
-  Trouble `3aa6fd2` tests covered `Connection::next()` and
-  `GattConnection::next()` across disconnect without panic. The earlier
-  panic without an attribute server still lacks a confirmed cause.
-  Longer holds and other centrals need separate coverage.
+- [x] **P5 30-minute hold on Linux BlueZ.** Two runs each passed
+  30 periodic read-backs after read, write and notify. Moving RX stop into
+  SRAM reduced retransmissions on the five-cycle test. The sniffer only
+  followed part of each hold. See [timing and coverage](examples/ch573-trouble-adv/README.md#rx-stop-timing-and-long-hold).
+- [ ] **Sustained reliability.** A repeat closed with `0x08` after 916.81 s
+  and the sniffer lost the link before the end. Check for successive missing
+  ACKs or empty events with the new post-response history. An interrupted
+  bench trial also trapped in the executor, with cause unconfirmed.
+- [ ] **Disconnect panics and additional peers.** A no-server reconstruction
+  reproduced the channel-manager panic after the initial HCI Reset
+  overwrote the borrow flag. Smaller transport stack frames removed that
+  overwrite. The separate instrumented connection-manager failure and a
+  long hold with another central remain open. See the
+  [stack investigation](examples/ch573-trouble-adv/README.md#historical-disconnect-panic).
 - [ ] **Host notification after an unconfirmed stop (`StopTimeout`).** Since
   `91387c3` the example parks on an unconfirmed stop (shared stop-confirm
   rule). The 2026-12-30 `host-self-test` image on CH573 delivered
   Disconnection Complete `0x1f` to Trouble and parked after flushing the
-  queue. The test injected the controller decision at the bridge. An actual
-  RF stop timeout remains unobserved. See
+  queue. A separate live GATT run injected a pending stop at the radio
+  poll and verified the LL timeout, Host notice and park. The hardware
+  bits cleared normally. [Check the latched bits](examples/ch573-trouble-adv/README.md#testing-an-unconfirmed-stop)
+  on an unmodified build to verify a physical timeout. See
   [CH573 P4 / P5 notes](#ch573-p4--experimental-delivery-and-remaining-acceptance).
 
 ---
