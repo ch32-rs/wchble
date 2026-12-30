@@ -120,6 +120,8 @@ jobs:
           - example: ch592-ext-scan
             features: sync
           - example: ch573-peripheral
+          - example: ch573-central
+            trouble: true
           - example: ch573-trouble-adv
             trouble: true
           - example: ch573-trouble-adv

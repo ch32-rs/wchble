@@ -229,6 +229,12 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 
 ### CH573
 
+- [x] **Single-link Central on LE 1M (2026-12-31).** The
+  [Trouble GATT client](examples/ch573-central/README.md) scanned,
+  connected to a CH582 peripheral, discovered the service and characteristic,
+  read, wrote and verified the value across two reconnects per run.
+- [ ] Verify 1M DTM on hardware, then bring up Peripheral HID. Measure
+  SRAM and stack headroom for DLE, security and privacy separately.
 - [x] **P5 reconnect and budget expiry on Linux BlueZ (2026-12-30).**
   nRF Sniffer showed unacknowledged late replies preceding supervision
   timeout. SRAM polling and copying reduced the response delay. BlueZ
