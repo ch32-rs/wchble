@@ -2141,7 +2141,7 @@ fn an_encrypted_owner_terminate_freezes_its_reason_when_the_pdu_is_built() {
     // Building the ciphertext advances the CCM counter: the reason is final.
     assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
     assert_eq!(
-        h.session.pending_enc_control.as_ref().unwrap().terminate,
+        h.session.pending_enc.as_ref().unwrap().terminate,
         Some(0x14)
     );
     h.session.request_host_terminate(&mut h.host, 0x15, 0);
@@ -2640,12 +2640,12 @@ fn an_encrypted_remote_terminate_waits_for_a_late_ack() {
     // Queued traffic must wait: only the ACK continuation may go out. The
     // empty ACK staged by the terminate event is consumed first, so this is
     // the state where a fresh prefetch would otherwise take the ACL.
-    h.session.pending_enc_control = None;
+    h.session.pending_enc = None;
     h.host
         .acl_tx
         .push_back(queued_data_acl(crate::hci::connection::test_tag(0, 1, 7)));
     assert!(super::prefetch_encrypted(&mut h.host, &mut h.session).is_none());
-    assert!(h.session.pending_enc_acl.is_none());
+    assert!(h.session.pending_enc.is_none());
     assert!(h.session.pending_host.is_none());
     assert_eq!(h.host.acl_tx.len(), 1, "the ACL was not taken");
 

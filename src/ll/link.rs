@@ -468,9 +468,23 @@ fn acknowledges_rx(tx_header: u8, rx_header: u8) -> bool {
     (tx_header & 0x04 != 0) != (rx_header & 0x08 != 0)
 }
 
-/// Control PDUs that carry no Instant and may be answered one event later.
-fn deferrable_control(opcode: u8) -> bool {
-    matches!(opcode, 0x08 | 0x09 | 0x0c | 0x14 | 0x15 | 0x16 | 0x17)
+/// Control PDUs that may be parsed in the post-event idle gap.
+fn deferrable_control(payload: &[u8], event_counter: u16) -> bool {
+    match payload.first() {
+        // Channel map / connection update only move out of the response
+        // window when their Instant is at least one full event ahead; an
+        // Instant of the current or next event keeps its immediate handling.
+        Some(0x00) if payload.len() == 12 => {
+            let instant = u16::from_le_bytes([payload[10], payload[11]]);
+            instant.wrapping_sub(event_counter) > 1
+        }
+        Some(0x01) if payload.len() == 8 => {
+            let instant = u16::from_le_bytes([payload[6], payload[7]]);
+            instant.wrapping_sub(event_counter) > 1
+        }
+        Some(0x08 | 0x09 | 0x0c | 0x0e | 0x14 | 0x15 | 0x16 | 0x17) => true,
+        _ => false,
+    }
 }
 
 fn reached(now: u32, deadline: u32) -> bool {
@@ -633,10 +647,11 @@ pub struct Session<E: AesEngine> {
     rx_encrypted: bool,
     enc_rsp_queued: bool,
     enc_rsp_sent: bool,
-    pending_start_rsp: Option<EncTx>,
+    /// Pre-built ciphertext PDU: LL_START_ENC_RSP while `enc_active` is false,
+    /// otherwise one encrypted control or ACL PDU prepared in the idle gap.
+    /// All three uses are mutually exclusive.
+    pending_enc: Option<EncTx>,
     enc_change_pending: bool,
-    pending_enc_control: Option<EncTx>,
-    pending_enc_acl: Option<EncTx>,
     pending_host: Option<PendingHost>,
     /// X1 telemetry: (our ADV ChSel, the CONNECT_IND ChSel).
     chsel: (bool, bool),
@@ -712,10 +727,8 @@ impl<E: AesEngine> Session<E> {
             rx_encrypted: false,
             enc_rsp_queued: false,
             enc_rsp_sent: false,
-            pending_start_rsp: None,
+            pending_enc: None,
             enc_change_pending: false,
-            pending_enc_control: None,
-            pending_enc_acl: None,
             pending_host: None,
             chsel: (advertiser_chsel, initiator_chsel),
             max_tx_pdu: 0,
@@ -985,9 +998,7 @@ impl<E: AesEngine> Session<E> {
             && !self.enc_rsp_queued
             && !self.enc_change_pending
             && self.pending_control.is_none()
-            && self.pending_enc_control.is_none()
-            && self.pending_enc_acl.is_none()
-            && self.pending_start_rsp.is_none()
+            && self.pending_enc.is_none()
     }
 
     fn x1_snapshot(&self) -> X1Snapshot {
@@ -1665,7 +1676,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                             // reply one event later, so parse them in the
                             // post-event idle gap rather than inside the
                             // window.
-                            if deferrable_control(payload[0])
+                            if deferrable_control(payload, s.conn.event_counter())
                                 && s.deferred_control.len == 0
                                 && payload.len() <= 27
                             {
@@ -1756,42 +1767,28 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             } else if s.enc_active {
                 // The IFS budget only covers copying the prepared PDU into the
                 // link layer, so borrow its slot in place instead of moving it.
-                let mut queued = 0u8;
-                let mut terminate = None;
-                if let Some(tx) = s.pending_enc_control.as_ref() {
+                if let Some(tx) = s.pending_enc.as_ref() {
+                    let terminate = tx.terminate;
                     s.link
                         .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
                         .unwrap();
                     s.acl_tag = tx.tag;
-                    terminate = tx.terminate;
-                    queued = 1;
-                } else if let Some(tx) = s.pending_enc_acl.as_ref() {
-                    s.link
-                        .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
-                        .unwrap();
-                    s.acl_tag = tx.tag;
-                    queued = 2;
-                }
-                if queued != 0 {
-                    match queued {
-                        1 => s.pending_enc_control = None,
-                        _ => s.pending_enc_acl = None,
-                    }
+                    s.pending_enc = None;
                     if let Some(reason) = terminate {
                         s.terminate_queued(reason, packet.end);
                     }
                     host.sec_inc(SEC_ENCRYPTED_TX);
                 }
-            } else if s.pending_start_rsp.is_some() {
+            } else if s.pending_enc.is_some() {
                 // The Central's encrypted LL_START_ENC_RSP was the previous
                 // event's PDU: answer with our precomputed encrypted response.
-                if let Some(tx) = s.pending_start_rsp.as_ref() {
+                if let Some(tx) = s.pending_enc.as_ref() {
                     s.link
                         .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
                         .unwrap();
                     s.acl_tag = tx.tag;
                 }
-                s.pending_start_rsp = None;
+                s.pending_enc = None;
                 s.enc_active = true;
                 s.enc_change_pending = true;
                 // TX grows by the MIC now that our PDUs are encrypted.
@@ -2322,11 +2319,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
 ) -> Option<u8> {
     // The peer's terminate is waiting for an ACK event: only the empty
     // continuation may go out, matching the plaintext rule.
-    if !s.enc_active
-        || s.remote_terminate.is_some()
-        || s.pending_enc_control.is_some()
-        || s.pending_enc_acl.is_some()
-    {
+    if !s.enc_active || s.remote_terminate.is_some() || s.pending_enc.is_some() {
         return None;
     }
     s.absorb_host_disconnect(host, 0);
@@ -2355,7 +2348,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         if let Some((result, terminate)) = prepared {
             match result {
                 Ok(len) => {
-                    s.pending_enc_control = Some(EncTx {
+                    s.pending_enc = Some(EncTx {
                         llid: 3,
                         bytes: out,
                         len: len as u8,
@@ -2370,7 +2363,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             }
         }
     }
-    if s.pending_enc_control.is_none() && s.pending_enc_acl.is_none() {
+    if s.pending_enc.is_none() {
         if s.pending_host.is_none() {
             if let Some(acl) = host.take_tx_acl() {
                 if acl.len == 0 {
@@ -2420,7 +2413,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             None
         };
         if let Some((llid, out, len, tag, offset, fragments)) = prepared {
-            s.pending_enc_acl = Some(EncTx {
+            s.pending_enc = Some(EncTx {
                 llid,
                 bytes: out,
                 len: len as u8,
@@ -2483,7 +2476,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                 Ok(bytes) => {
                     let mut out = [0u8; MAX_ENCRYPTED];
                     out[..bytes.len()].copy_from_slice(bytes);
-                    s.pending_start_rsp = Some(EncTx {
+                    s.pending_enc = Some(EncTx {
                         llid: 3,
                         bytes: out,
                         len: bytes.len() as u8,
