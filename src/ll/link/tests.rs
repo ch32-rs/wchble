@@ -4618,6 +4618,62 @@ fn anchor_point_move_does_not_notify_host() {
 }
 
 #[test]
+fn host_initiated_unchanged_connection_update_still_notifies_host() {
+    let mut h = Harness::new();
+    h.session.control.local_features[0] |= 1 << crate::ll::ctrl::FEATURE_LE_CONNECTION_PARAM_REQ;
+    h.session
+        .control
+        .start_conn_param_request(
+            crate::ll::ctrl::ConnParamParams {
+                interval_min: 24,
+                interval_max: 40,
+                latency: 0,
+                timeout: 200,
+            },
+            h.clock.now(),
+        )
+        .unwrap();
+    assert!(h.session.control.conn_param_busy());
+
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 2, 0, 24, 0, 0, 0, 200, 0, 6, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..200 {
+        assert_eq!(h.step(FINISH), Control::Continue);
+        if h.session.conn.event_counter() >= 7 && !h.host.updates.is_empty() {
+            break;
+        }
+    }
+    assert!(h.session.conn.event_counter() >= 7);
+    assert_eq!(h.session.conn.params.interval, 24);
+    assert!(h.session.update_instant.is_none());
+    assert_eq!(h.host.updates, std::vec![(0, 24, 0, 200)]);
+}
+
+#[test]
+fn skipped_update_instant_after_supervision_expiry_does_not_notify_host() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(std::vec![
+        3, 12, 0, 1, 0, 0, 32, 0, 0, 0, 200, 0, 6, 0
+    ]));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.session.update_instant, Some(6));
+
+    // Jump past both supervision timeout (200 * 10 ms = 2s) and Instant 6.
+    let expired = h
+        .session
+        .conn
+        .supervision_deadline_us()
+        .wrapping_add(100_000);
+    h.clock.now.set(expired);
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.step(expired.wrapping_add(100_000)), Control::Closed(0x08));
+    assert!(h.host.updates.is_empty());
+}
+
+#[test]
 fn unwritten_tx_acl_slot_leaves_pending_host_inactive() {
     struct NoopTxHost(RecHost);
     impl LinkHost for NoopTxHost {

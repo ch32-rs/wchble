@@ -868,11 +868,14 @@ impl<E: AesEngine> Session<E> {
     ///
     /// When `instant == conn.event_counter()`, `ControlState::on_pdu` has
     /// already applied the new parameters, so queue `update_report` right away.
-    /// Per Core Vol 6, Part B, §5.1.1, anchor-point moves that leave interval,
-    /// latency and timeout unchanged do not notify the Host.
+    /// Per Core Vol 6, Part B, §5.1.1, unsolicited anchor-point moves that
+    /// leave interval, latency and timeout unchanged do not notify the Host,
+    /// whereas Host-initiated `HCI_LE_Connection_Update` always completes per
+    /// Core Vol 4, Part E, §7.7.65.3.
     fn record_update_instant(
         conn: &PeripheralConnection,
         prev: ConnectParams,
+        host_initiated: bool,
         update_instant: &mut Option<u16>,
         update_report: &mut Option<(u8, u16, u16, u16)>,
         payload: &[u8],
@@ -884,7 +887,9 @@ impl<E: AesEngine> Session<E> {
         let latency = u16::from_le_bytes([payload[6], payload[7]]);
         let timeout = u16::from_le_bytes([payload[8], payload[9]]);
         let instant = u16::from_le_bytes([payload[10], payload[11]]);
-        if (interval, latency, timeout) == (prev.interval, prev.latency, prev.timeout) {
+        if !host_initiated
+            && (interval, latency, timeout) == (prev.interval, prev.latency, prev.timeout)
+        {
             return;
         }
         if instant == conn.event_counter() {
@@ -1816,6 +1821,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                 s.deferred_control.store(payload);
                             } else {
                                 let prev_params = s.conn.params;
+                                let host_initiated = s.control.conn_param_busy();
                                 match s.control.on_pdu(&mut s.conn, payload, LOCAL_VERSION) {
                                     Ok(action) => {
                                         // DLE takes effect once the request or
@@ -1844,6 +1850,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                                 Session::<E>::record_update_instant(
                                                     &s.conn,
                                                     prev_params,
+                                                    host_initiated,
                                                     &mut s.update_instant,
                                                     &mut s.update_report,
                                                     payload,
@@ -2274,6 +2281,7 @@ fn drain_deferred_instant_control<E: AesEngine, H: LinkHost<Aes = E>>(
     let deferred_len = usize::from(s.deferred_control.len);
     s.deferred_control.len = 0;
     let prev_params = s.conn.params;
+    let host_initiated = s.control.conn_param_busy();
     match s.control.on_pdu(
         &mut s.conn,
         &s.deferred_control.bytes[..deferred_len],
@@ -2285,6 +2293,7 @@ fn drain_deferred_instant_control<E: AesEngine, H: LinkHost<Aes = E>>(
                 Session::<E>::record_update_instant(
                     &s.conn,
                     prev_params,
+                    host_initiated,
                     &mut s.update_instant,
                     &mut s.update_report,
                     &s.deferred_control.bytes[..deferred_len],
@@ -2312,6 +2321,7 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     let deferred_len = usize::from(s.deferred_control.len);
     let prev_params = s.conn.params;
+    let host_initiated = s.control.conn_param_busy();
     let result = s.control.on_pdu(
         &mut s.conn,
         &s.deferred_control.bytes[..deferred_len],
@@ -2334,6 +2344,7 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
                     Session::<E>::record_update_instant(
                         &s.conn,
                         prev_params,
+                        host_initiated,
                         &mut s.update_instant,
                         &mut s.update_report,
                         &s.deferred_control.bytes[..deferred_len],
@@ -2680,6 +2691,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
             host.diag_control_opcode(plain[0]);
             note_control_rx(s, &plain);
             let prev_params = s.conn.params;
+            let host_initiated = s.control.conn_param_busy();
             match s.control.on_pdu(&mut s.conn, &plain[..len], LOCAL_VERSION) {
                 Ok(action) => {
                     // DLE takes effect once the request or response has been
@@ -2714,6 +2726,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             Session::<E>::record_update_instant(
                                 &s.conn,
                                 prev_params,
+                                host_initiated,
                                 &mut s.update_instant,
                                 &mut s.update_report,
                                 &plain[..len],
@@ -2925,11 +2938,13 @@ unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Instan
         if s.conn.next_event().is_err() {
             break;
         }
-        s.report_update_instant();
         host.diag_skipped_event();
         prepare = s.conn.rx_start_us().wrapping_sub(100);
         if reason.is_none() {
             reason = s.expiration(host, clock.now_us());
+        }
+        if reason.is_none() {
+            s.report_update_instant();
         }
     }
     // AES-CCM runs only while at least 3 ms remain before RX arming.
