@@ -48,6 +48,15 @@ jobs:
           FEATURES: ${{ matrix.features }}
         run: cargo test --locked --lib --features "$FEATURES"
 
+      - name: Test CH592 connect-only ATT replies and hold client
+        if: matrix.features == 'ch592,controller,small-ram'
+        working-directory: examples/ch592-peripheral
+        run: |
+          rustc --edition 2021 --test src/upper.rs -o "$RUNNER_TEMP/test-upper"
+          "$RUNNER_TEMP/test-upper"
+          cd tools
+          python3 -m unittest test_hold
+
   wchble-trouble:
     name: Host crate (wchble-trouble)
     runs-on: ubuntu-24.04
