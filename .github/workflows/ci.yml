@@ -64,7 +64,7 @@ jobs:
       - name: Test CH592 GATT discovery, notifications and reconnects
         if: matrix.features == 'ch592,controller,small-ram'
         working-directory: examples/ch592-trouble-adv/tools
-        run: python3 -m unittest test_att test_reconnect test_load
+        run: python3 -m unittest test_att test_reconnect test_load test_polls
 
   wchble-trouble:
     name: Host crate (wchble-trouble)

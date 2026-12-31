@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T21:32:48+08:00"
+updated_at: "2026-12-31T21:49:09+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -227,9 +227,12 @@ Completed checks apply to the named image and peer. The
   completed discovery, reads, writes and notifications across three
   links after a supervision timeout. Reconcile the repeated losses and
   capture a CRC-valid CONNECT_IND through GATT before closing this gate.
-- [ ] **Interrupted Linux hold.** Determine why three links reached
-  supervision timeout on the scan response build. Two subsequent GATT
-  exchanges demonstrated recovery within the same run.
+- [ ] **Interrupted Linux hold.** Identify why the Central failed to
+  acknowledge [on-air replies](examples/ch592-trouble-adv/README.md#interrupted-linux-hold).
+  All three links ended with eight unchanged polls. Controlled reply
+  loss reproduced the timeout boundary. Capture Central RX/CRC status
+  during a natural failure, especially on channels 21–23. Separately
+  confirm the termination ACK path after a repeat with local `0x22`.
 - [ ] **Hardware faults.** The [CH592 radio audit](examples/ch592-trouble-adv/README.md#hardware-fault-checks)
   counted 4,821 completed data responses and 42,664 confirmed stops,
   including 32,768 stops with RX armed. Neither fault reproduced. Still

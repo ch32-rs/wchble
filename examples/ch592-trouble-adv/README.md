@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2026-12-31T21:32:48+08:00"
+updated_at: "2026-12-31T22:00:36+08:00"
 ---
 
 # ch592-trouble-adv
@@ -289,8 +289,8 @@ this section shared one Linux controller. The macOS runs follow separately.
   injection. After each of the first two it resumed advertising. Direct
   ATT read back 1 and wrote 2, then Bleak read back 2 and wrote 3. All
   three links delivered notifications. The third timeout ended that
-  attempt. Its cause remains unknown. This run demonstrates recovery
-  only and is excluded from the deadline check.
+  attempt. See the [poll analysis](#interrupted-linux-hold). This run
+  demonstrates recovery only and is excluded from the deadline check.
 - A fresh single-link Bleak run passed reads at 30.08, 60.11 and 90.10 s
   after the initial exchange. The board counted 2,401 events, five reads,
   one write, one notification, 88 duplicates and 90 retransmissions.
@@ -299,6 +299,140 @@ this section shared one Linux controller. The macOS runs follow separately.
   2400. Both packets passed CRC. The parked snapshot showed local
   `0x16` in both Host and link counters, one termination ACK, no
   supervision timeout and zero late TX, TX errors or bridge failures.
+
+### Interrupted Linux hold
+
+The three natural losses above share a failure pattern on LE 1M. After
+a visible ACK, the Central repeated **both SN and NESN for eight empty
+polls** at 48.75 ms intervals. It stopped polling in the capture. All
+three CONNECT_IND packets specified a 420 ms supervision timeout. The
+board reported three `0x08` closes, 417 duplicates, 422 retransmissions
+and zero late, failed or unconfirmed responses.
+
+| Last poll events | CRC-valid replies | Unchanged NESN on next poll / observable replies in tail | Time to next ADV_IND (ms) |
+| --- | ---: | ---: | ---: |
+| 371–378 | 8 | 7/7 | 522.8 |
+| 418–425 | 7 | 6/6 | 522.8 |
+| 357–364 | 8 | 7/7 | 474.0 |
+
+All 23 replies had the expected SN, acknowledged the poll and started
+149–150 µs after it. The sniffer saw no reply at event 422 of link two.
+There is no next poll to assess the last reply of each link. Times to
+advertising start at the last observed data packet. A valid CRC at the
+sniffer does not imply successful reception at the Central.
+
+Run [polls.py](tools/polls.py) with Python 3.10+ and TShark (tested with 4.7.4)
+on an unfiltered single-sniffer capture. Start before CONNECT_IND and
+continue through re-advertising or the deadline. Capture LE connection complete
+and disconnection complete HCI events concurrently. Match the target and
+connection handle locally, then compare the reason with the parked snapshot.
+
+```sh
+python3 tools/polls.py --address "$ADDRESS" capture.pcap
+```
+
+For fixed-interval, unencrypted 1M holds the tool counts adjacent empty
+poll/reply pairs followed by a single empty poll in the next event (which
+can itself have a reply). It requires valid CRCs, matching sequence bits
+on the reply, continuous frame and sniffer counters, and a poll interval
+within 100 µs of nominal. It groups unchanged NESN by **reply** channel.
+The terminal pattern also requires a preceding ACK transition and allows
+missing replies. A truncated trace alone cannot establish timeout.
+
+| Same release | Unchanged NESN / eligible pairs | On channels 21–23 |
+| --- | ---: | ---: |
+| Three interrupted links | 369/955 | 296/302 |
+| Original successful deadline check | 72/2,229 | 41/731 |
+| Repeat with simultaneous Linux HCI | 35/2,150 | 9/734 |
+
+In all three samples each unchanged NESN also had unchanged Central SN.
+The repeat recorded a Peripheral termination at event 2386, ACK at 2387,
+Central HCI reason `0x13`, local `0x16` and no supervision loss. Two other
+repeat attempts lack full air coverage. One had Central `0x13` but **local
+`0x22`** (termination timer expired, no ACK recorded, sniffer lost tracking
+at event 1399). The other closed locally with `0x16` and one ACK while
+the sniffer was unavailable. Neither had `0x08`.
+
+#### Controlled reply loss
+
+A separate 30 s diagnostic on `c6e3d66` used
+`short-run,scan-rsp,phy-peer`. For reproduction in a disposable build,
+insert this delay just before the Peripheral's good-CRC `transmit` call
+in `src/ll/link.rs`, after computing `tx_end`. It deliberately misses
+the radio deadline while leaving RX, sequence processing and both
+supervision timers running. No delay is present in the release.
+
+```rust
+if matches!(event, 100..=106 | 200..=207) {
+    while !reached(clock.now_us(), tx_end.wrapping_add(160)) {}
+}
+```
+
+Use `reconnect.py --address "$ADDRESS" --scan-rsp --wait-close 35`.
+In two resets the sniffer saw no replies at events 100–106, a reply at
+107 and an ACK at 108. The eighth opportunity is 390 ms after the last
+successful exchange. Both links then showed eight polls at events
+200–207 with unchanged SN and NESN and no captured reply.
+The ninth opportunity would fall at 438.75 ms, beyond 420 ms. Linux
+reported HCI reason `0x08` about 53 ms after the last observed poll in
+both runs. This includes delivery of the event to the host. The board also reported one `0x08` each time
+and resumed advertising. It counted 14 and 15 late TX attempts
+respectively (15 selected events per run). The first run cannot establish that
+all 15 polls reached the transmit path.
+
+The diagnostic ELF (`a78e12072b45`) had `_ebss = 0x200037dc`, a 12,324 B
+gap (11,264 B minimum), 8,832 B painted peak and 3,492 B left in both
+parked snapshots. On the sampled dispatch path `-Zemit-stack-sizes`
+gave 9,312 B and disassembly gave 9,328 B.
+
+#### TX power controls
+
+Use a separate, empty Cargo target directory for each diagnostic build.
+Keep the 30 s features and client above. With the delay removed, call
+`radio.set_tx_power(code)` just before `radio.init` in the example.
+The default code is `0x15`. No calibrated power measurement was made.
+
+- At `0x05` (ELF `2b8a749f2d3c`) the connection failed during feature
+  exchange. In events 2–10, starting immediately after a visible ACK,
+  the Central sent LL control opcode `0x08` nine times with SN/NESN 1/1.
+  The sniffer saw eight CRC-valid replies (opcode `0x0e`, SN/NESN 1/0,
+  149–150 µs) and none at event 3. The last observed reply
+  preceded the Central HCI disconnect reason `0x08` by about 53 ms.
+  The board reported 12 received PDUs, 12 completed responses, ten
+  retransmissions, no late, failed or unconfirmed TX and one `0x08`.
+- At `0x0b` (ELF `433527f2f745`) discovery, read, write and notification
+  passed. The sniffer captured termination at event 546 and the ACK at
+  547. Linux reported `0x13`. The board counted 570 completed responses,
+  one termination ACK, local `0x16` and no supervision timeout. The next
+  poll repeated NESN in 19/462 eligible exchanges.
+
+Both fresh builds had the same stack figures as the delay diagnostic.
+Each setting was tested once. This reproduces stalled ACK progress with
+normal software timing under reduced transmit power. It does not establish
+a power threshold. In the original three losses, Central per-packet RX/CRC
+status and simultaneous HCI are unavailable. Check reception at the Central
+on the affected channels before attributing a physical cause or extending
+the result to LE 2M or macOS.
+
+An earlier sweep reused a cached library with the event delay when source
+files were restored with old timestamps. Exclude it from the power-only
+comparison. At `0x01` the client failed to discover the target. Two runs at
+`0x0b` recorded late responses and timed out after events 206 and 207.
+The `0x05` run (ELF `3afa069aa6f6`) ended **before** the first programmed
+delay, during discovery. It provides a separate example of unacknowledged
+on-air data with simultaneous HCI and board observations.
+
+The board counted 35 completed responses, 25 retransmissions and zero
+late, failed or unconfirmed TX. The sniffer captured 35 CRC-valid polls
+and 35 CRC-valid replies. After acknowledging an empty response in event
+17, the Central sent 14 empty polls through event 25 with SN/NESN 1/1.
+Each elicited an 18-byte LL payload carrying an ATT Read By Group Type
+Response (`0x11`), with SN/NESN 1/0 and a 149–150 µs gap. All 13 follow-up
+polls still requested SN 1. Linux reported HCI `0x08` about 53 ms after
+the last reply. The board reported `0x08` and advertising was visible
+again after 523 ms. Inspect `btatt.opcode`, the sequence bits and the
+nRF event counter directly in TShark for this case. The empty-poll tool
+excludes nonempty replies and multiple exchanges in an event.
 
 ### CoreBluetooth on the same release
 
@@ -339,6 +473,19 @@ Check the initial values separately in the client log.
   None of the six captures followed a CRC-valid CONNECT_IND for the
   target into GATT. The repeated losses remain unexplained. Keep the
   cross-peer gate open pending air confirmation and a reliable repeat.
+- A further reset during the hold investigation produced six unexpected
+  client disconnects. The seventh app invocation completed all three
+  discovery cycles, 15 reads, 39 acknowledged writes and 30 notifications
+  without another reset. It initially read 105, 110 and 110. The board
+  counted 11 accepts, eight supervision timeouts and three termination
+  ACKs. The last three closes were `0x13`. The nine client connection
+  callbacks cannot account for every board admission. Again no CRC-valid
+  target CONNECT_IND was captured. The last link used LE 2M, a 30 ms
+  interval and a 720 ms timeout. The Linux 1M poll counts do not apply.
+- In the final repeat with the sniffer fixed to advertising channel 39,
+  the first invocation timed out connecting and the second scanning.
+  The sniffer saw 1,089 CRC-valid target ADV_IND packets over 119.95 s.
+  Neither the sniffer nor the board recorded a target CONNECT_IND.
 
 All six snapshots reached stage 3 with the same 8,832 B painted peak
 and 3,492 B remaining as the Linux runs.

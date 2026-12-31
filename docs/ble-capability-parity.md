@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T21:32:48+08:00"
+updated_at: "2026-12-31T21:49:09+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -222,6 +222,9 @@ returned the GATT service UUID in 34 captured SCAN_RSP pairs at 149–150 µs.
 It passed 10/10 Bleak reconnects and a separate single-link deadline
 check (`0x16`, one termination ACK, zero supervision loss). An interrupted
 hold recorded three supervision timeouts and two successful recoveries.
+[Air traces and reply-loss controls](../examples/ch592-trouble-adv/README.md#interrupted-linux-hold)
+showed eight polls without ACK progress before each timeout. The cause
+of the unacknowledged replies in the original run remains open.
 Direct ATT and Bleak shared one Linux controller. On the same release
 [macOS CoreBluetooth](../examples/ch592-trouble-adv/README.md#corebluetooth-on-the-same-release)
 recovered from a timeout and received 30 notifications across three
