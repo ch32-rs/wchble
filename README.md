@@ -1,6 +1,6 @@
 ---
 created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2026-12-31T17:54:15+08:00"
+updated_at: "2026-12-31T18:42:45+08:00"
 ---
 
 # wchble
@@ -46,7 +46,7 @@ RF backends (cfg-per-family under `src/rf/family/`):
 | `ch573` | LE 1M with 18 KiB SRAM and DMA at `0x20004000..0x20008000`. Verified [advertising](examples/ch573-adv), [passive scanning](examples/ch573-observer), [Peripheral GATT and reconnect](examples/ch573-trouble-adv/README.md#reconnect-checks), [single-link Central](examples/ch573-central/README.md), [1M DTM](examples/ch573-dtm/README.md) and [unencrypted HID keyboard](examples/ch573-hid-keyboard/README.md). Separate P5 images verify [124-octet DLE](examples/ch573-trouble-adv/README.md#dle-response-timing) and [volatile RPA/FAL](examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering). [Trouble SMP and bonding](examples/ch573-trouble-adv/README.md#smp-stack-audit) are `SRAM-limited`. |
 | `ch583` | iSLER-based polling RF init/cal + LE 1M/2M TX/RX — **verified on CH582M** ([RF smoke](examples/ch582-rf-smoke)); LE 1M/2M, LESC bonding, RPA/FAL privacy, 251-byte DLE, CSA #2, 10/10 bonded reconnect (`TX_LATE = 1` / `1,514` events, `SUPV = 0`, `errors = 0`), and a 1,800 s sustained encrypted run verified on CH582M against Linux BlueZ ([Trouble GATT](examples/ch582-trouble-gatt/README.md)), plus dual-board DTM, extended/periodic adv & scan/sync, central GATT, and supervision-timeout recovery ([support matrix](docs/support-matrix.md)) |
 | `ch585` | DevInit/cal + channel/shut/tx_basic/rx_basic (carved CH585EVT lib) — **verified on air** (`examples/ch585-rf-smoke`) |
-| `ch592` | DevInit/cal + channel/shut/tx_basic/rx_basic — **RF smoke verified on air** 2026-12-22 (`examples/ch592-rf-smoke`). Connect-only peripheral [`examples/ch592-peripheral`](examples/ch592-peripheral/README.md): SCAN_RSP T_IFS 147–148 us on air; connection close seen in firmware counters on 2026-12-25. [`examples/ch592-trouble-adv`](examples/ch592-trouble-adv/README.md) runs a Trouble Host GATT server on the `small-ram` path; LE 1M connections and GATT reads/writes were board-verified with a CH585 central and an Android peer (PR #67, merged 2026-12-27). [`examples/ch592-ext-scan`](examples/ch592-ext-scan/README.md) adds passive extended scanning, AUX follow and periodic sync, board-verified on 1M/2M secondary (2026-12-28). [Linux BlueZ validation](examples/ch592-trouble-adv/README.md#peripheral-measurements) covers LE 1M/2M, 251-octet DLE, CSA #2, 10/10 reconnects, a 1,800 s hold and supervision timeout recovery after injected RX loss. [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers LESC, DataFlash, local RPA rotation and 10/10 encrypted reconnects with a static advertiser, peer RPA resolution and FAL. [HID keyboard](examples/ch592-hid-keyboard/README.md) verified Report and Boot reconnects over encrypted and plain ATT with Linux BlueZ. [Single-link Central](examples/ch592-central/README.md), [DTM](examples/ch592-dtm/README.md) and [extended and periodic advertising](examples/ch592-ext-adv/README.md) were verified with a CH582M peer. The tested 1P+1C build is SRAM-limited. Bonded reconnect to a local RPA, active extended scan and AUX chains remain open on CH592 |
+| `ch592` | [CH592 on 26 KiB](#ch592-on-26-kib) · RF, Peripheral GATT and HID, single-link Central, DTM, extended advertising and passive sync. Separate board-tested images. |
 | `ch595` | Near-CH585 tables without `nCO2522` (`0x84` highs); MMIO TBD |
 
 CH573 RF checks cover [TX](examples/ch573-rf-smoke) and
@@ -71,6 +71,25 @@ This repository used to wrap closed WCH `.a` BLE libraries via bindgen. That
 path is gone; the open register-level work continues from the CH32V208 NimBLE
 RF bring-up (`wch_rf`).
 
+## CH592 on 26 KiB
+
+The [CH592 backend](src/rf/family/ch592.rs) supports LE 1M and LE 2M.
+Choose an image by role. The BLE 5.4 hardware label does not imply
+qualification or support for every optional procedure.
+
+| Image | What ran on hardware | Boundary |
+| --- | --- | --- |
+| [Peripheral GATT](examples/ch592-trouble-adv/README.md#peripheral-measurements) | LE 1M/2M, 251-octet DLE, CSA #2, 10/10 reconnects, a 30-minute hold and recovery from injected RX loss | Unencrypted. Short 2M time grants remain [open](https://github.com/ch32-rs/wchble/issues/107). |
+| [Secure Peripheral](examples/ch592-secure/README.md#board-checks) | LESC Just Works, one DataFlash bond, peer RPA resolution and FAL, 10/10 encrypted reconnects with a static advertiser | Local RPA rotation worked separately. Bonded reconnect to that rotating address timed out. |
+| [HID keyboard](examples/ch592-hid-keyboard/README.md) | Report and Boot reconnects with Linux BlueZ over encrypted and plain ATT | Direct ATT tests with released keys. Desktop input remains unverified. |
+| [Central](examples/ch592-central/README.md) and [DTM](examples/ch592-dtm/README.md) | One LE 1M GATT client link and separate bidirectional 1M/2M radio tests with a CH582M peer | The tested concurrent 1P+1C layout is `SRAM-limited`. |
+| [Advertiser](examples/ch592-ext-adv/README.md) and [scanner](examples/ch592-ext-scan/) | Single AUX and periodic packets with 1M/2M secondary PHYs | Passive scan only. The finite advertiser can announce a final anchor beyond its budget. |
+
+See the [image and build guide](FAMILIES.md#ch592-builds),
+[measurements by revision](docs/ble-capability-parity.md#ch592-evidence),
+[readiness criteria](docs/support-matrix.md#product-readiness-tiers) and
+[remaining work](BACKLOG.md#ch592). No CH592 tier is `prod-ready`.
+
 ## Workspace
 
 | Path | Role |
@@ -78,7 +97,7 @@ RF bring-up (`wch_rf`).
 | `src/rf` | L0 radio HAL |
 | `src/ll` | L2 link layer |
 | `src/hci` | L3 soft HCI (`bt-hci` Controller) |
-| `examples/` | Flashable RF smoke + Trouble ADV examples |
+| `examples/` | Board examples for RF, controller procedures and Trouble applications |
 
 On-target bring-up examples live in this repo while the HAL integration is in
 flight; production firmware still belongs in the HAL repos.
@@ -87,10 +106,13 @@ flight; production firmware still belongs in the HAL repos.
 
 ```bash
 # Radio / family only (HAL RF bring-up)
-cargo check --features ch32v208
+cargo check --locked --features ch32v208
 
 # Soft HCI + LL surface for Trouble
-cargo check --features ch32v208,controller,phy
+cargo check --locked --features ch32v208,controller
+
+# CH592 Peripheral controller tests on the host
+cargo test --locked --lib --features ch592,controller,small-ram-highcode
 ```
 
 Enable **at most one** chip feature (`ch32v208`, `ch572`, `ch573`, `ch583`,

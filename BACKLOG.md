@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T18:24:59+08:00"
+updated_at: "2026-12-31T18:45:48+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -43,23 +43,15 @@ each session.
 A CH572 backend stub or historical plan does not identify the connected board
 or authorize CH572 hardware work.
 
-The CH592 board was re-checked on 2026-12-22 with `probe-rs info`
-(family CH59X, Chip ID `0x92000000`, detected CH592). The package variant
-and LED/button pins are not yet recorded. An older probe assignment
-now maps to CH585.
+CH592 identification was rechecked on 2026-12-22. The older 2026-11-08
+assignment was unreliable. The package variant and LED/button pins remain
+unrecorded.
 
-- **CH592 support status (2026-12-31):** LE 1M Trouble Host GATT in
-  `examples/ch592-trouble-adv` is board-verified with a CH585 central and
-  Android (PR #67, `b317f58`). Passive extended scan, AUX follow and periodic
-  sync on 1M/2M secondary are board-verified (PR #70). RF smoke and the
-  connect-only peripheral remain board-verified with the residuals below.
-  Linux BlueZ verified 1M/2M GATT, 251-octet DLE, CSA #2 and 10/10
-  reconnects, a 1,800 s connected hold and recovery from injected RX loss.
-  The connect-only example has separate residuals below. Natural TX
-  completion loss and failed stops remain unverified.
-  [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers LESC, DataFlash,
-  local RPA rotation and peer filtering with the reconnect gap below. The measured dual-role port is SRAM-limited. See `examples/ch592-trouble-adv/README.md` and
-  `examples/ch592-ext-scan/README.md`.
+- **CH592 through PR #110.** The [nine examples](FAMILIES.md#ch592-builds)
+  cover separate roles on 26 KiB SRAM. See the [M1–M4 results and stack
+  audits](docs/ble-capability-parity.md#ch592-evidence), [open gates](#ch592)
+  and [review follow-ups](#ch592-review-follow-ups). No readiness tier
+  has passed all its criteria.
 - **CH582M / CH583 status (2026-12-30).**
   - **Stage 0/1 (PR #68, PR #74):** `examples/ch582-peripheral` and
     `examples/ch582-trouble-gatt` passed BlueZ GATT discovery, read/write,
@@ -202,39 +194,52 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 
 ### CH592
 
-- [ ] **Connect-only peripheral residuals.** `examples/ch592-peripheral`
-  advertises, answers `SCAN_REQ`, and has closed connections in firmware
-  counters. Connection-event T_IFS still has only two 148 µs air samples
-  from an earlier image; most events were empty in the 2026-12-25 run; the
-  run-limit terminate has not closed a board connection. See
-  `examples/ch592-peripheral/README.md`.
-- [x] **Trouble Host peripheral.** [CH592 measurements](examples/ch592-trouble-adv/README.md#peripheral-measurements)
-  cover LE 1M/2M, 251-octet DLE, CSA #2, ten consecutive reconnects,
-  a 1,800 s hold and supervision timeout recovery after injected RX loss.
-- [x] **Secure peripheral.** [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers
-  LESC Just Works, reboot persistence, local RPA rotation and 10/10
-  encrypted reconnects with a static advertiser and peer RPA filtering.
-- [x] **Peripheral HID keyboard.** [CH592 keyboard](examples/ch592-hid-keyboard/README.md)
-  covers Linux BlueZ Report and Boot reconnects, LED writes, suspend and
-  resume on plain and encrypted links. Bonded CCCDs survive disconnect in
-  RAM. After reset the client subscribes again.
-- [x] **CH582M interoperability.** [Single-link Central](examples/ch592-central/README.md)
-  exercised LE 1M Trouble GATT. [DTM](examples/ch592-dtm/README.md) ran in
-  both directions on 1M and 2M. [Extended and periodic advertising](examples/ch592-ext-adv/README.md)
-  used both secondary PHYs with one common AUX packet for all three
-  primaries, variable event spacing and independent periodic anchors.
-- [ ] **Central termination reliability.** One [CH592 Central run](examples/ch592-central/README.md#board-results)
-  closed through supervision after the second GATT exchange. Two more
-  runs passed. Capture a failing termination and check the return ACK.
-- [ ] **Concurrent 1P+1C.** The [sizing build](examples/ch592-central/README.md#concurrent-1p1c)
-  leaves 8,380 B for a 15,296 B main frame. Reduce initialization stack
-  use and repeat the audit before attempting a board run.
-- [ ] **Bonded reconnect to local RPA.** After reset the Linux BlueZ scan
-  found a device by name. Identity resolution remains unconfirmed. The
-  connection timed out with no addressed CONNECT_IND observed. Recheck
-  with another central and capture the initiator HCI trace.
-- [ ] **Hardware fault coverage.** Peer receipt after a naturally lost TX
-  completion and recovery from a physical stop failure remain unverified.
+Completed checks apply to the named image and peer. The
+[readiness tiers](docs/support-matrix.md#product-readiness-tiers) are cumulative.
+
+- [x] **Baseline.** RF smoke, connect-only MTU exchange, LE 1M Trouble GATT
+  with CH585 and Android (#67), and passive single-AUX scanning and periodic
+  sync from CH585 on both secondary PHYs (#70).
+- [x] **M1 · Plain Peripheral (#106).** [BlueZ](examples/ch592-trouble-adv/README.md#peripheral-measurements)
+  exercised 1M/2M, 251-octet DLE, CSA #2, 10/10 reconnects, a separate
+  1,800 s hold and recovery from injected RX loss.
+- [x] **M2 · Secure Peripheral (#108).** [Just Works and DataFlash](examples/ch592-secure/README.md#board-checks),
+  local RPA rotation and a separate 10/10 encrypted reconnect run with a
+  static advertiser, peer RPA resolution and FAL.
+- [x] **M3 · Peripheral HID (#109).** [BlueZ direct ATT](examples/ch592-hid-keyboard/README.md#board-checks)
+  exercised encrypted and plain Report/Boot reconnects, LEDs and suspend/resume.
+  Bonded CCCDs survived disconnect in RAM. Reset required resubscription.
+- [x] **M4 · CH582M peer (#110).** [Single-link Central](examples/ch592-central/)
+  by address on LE 1M, bidirectional [1M/2M DTM](examples/ch592-dtm/),
+  [extended and periodic TX](examples/ch592-ext-adv/) on both secondary PHYs.
+  Completed the [1P+1C sizing audit](examples/ch592-central/README.md#concurrent-1p1c).
+- [ ] **Connect-only Peripheral.** Measure connection T_IFS, peak stack,
+  full `long-run` duration and run-limit termination on the [32-row build](examples/ch592-peripheral/).
+  The two 148 µs samples belong to an older image. Most events were empty
+  in the 2026-12-25 run.
+- [ ] **Basic Peripheral.** On one release, record discovery, read, write,
+  notify and recovery across two peer types. Check local deadline closure
+  with `0x16`, termination ACK and no supervision loss. Include an allowed
+  SCAN_RSP path. The M1 GATT configuration filters all scan requests.
+- [ ] **Hardware faults.** Verify peer receipt after naturally lost TX
+  completion and recovery from a physical stop failure. Injected LL results
+  do not establish these cases.
+- [ ] **Secure enrollment and reconnect.** Repeat pairing, reboot, encrypted
+  reconnects and deliberate bond deletion/re-enrollment on the strict store.
+  Capture connection parameter updates and the actual negotiated PHY and
+  lengths. Keep the M1 full-packet results separate.
+- [ ] **Bonded reconnect to a local RPA.** BlueZ found a name match after
+  reset, then timed out without an observed addressed CONNECT_IND. Capture
+  initiator HCI and air traces with another Central. Require proof of
+  identity resolution and encrypted GATT without pairing.
+- [ ] **Central termination.** One [earlier run](examples/ch592-central/README.md#board-results)
+  closed through supervision after the second exchange. Later passes did
+  not explain the missing ACK. Capture a failure from both sides.
+- [ ] **Central security and HOGP.** Verify Central pairing, encrypted GATT
+  and HID client operation. The M3 keyboard is the Peripheral.
+- [ ] **Concurrent 1P+1C.** The tested layout is `SRAM-limited`. Its
+  15,296 B main frame exceeds the 8,380 B gap. Reduce stack use and
+  repeat the static audit before any board run.
 
 ### CH582M (CH583M deferred)
 
@@ -464,7 +469,7 @@ gates:
 | Unexplained short-run freeze (2026-11-11) | 25 s one-off; five later runs clean |
 | Bond records keyed only by peer identity | Superseded by local-identity bond/ATT store (see completed X4b / S3 work) |
 | Host poll budget in security windows | Phase 1 A3 on the hogp matrix already PASS; historical HID figure is not current status |
-| “Periodic advertising / SYNC / PAwR untouched” | Periodic adv + sync board-verified on CH585 and CH32V208; CH592 sync in PR #70; only PAwR remains (Deferred) |
+| “Periodic advertising / SYNC / PAwR untouched” | Periodic TX and sync verified in separate fixtures on CH585, CH32V208, CH582M and CH592 (#70, #110). PAwR and coexistence remain open. |
 
 Also removed: the superseded CH592 status paragraph that still said “Host and
 GATT are not started”, and the status line that listed extended scanning as
@@ -509,11 +514,8 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
 - **CH32V208:** LinkRadio + NUS GATT; LESC/bonding/privacy/FAL; LE 2M/DLE;
   central short-run; CP dual-role (pre-split); extended scan/sync/adv; DTM;
   encrypted HID keyboard.
-- **CH592:** RF smoke; connect-only peripheral (with residuals); LE 1M Trouble
-  GATT (PR #67), 2M, DLE, CSA #2, LESC, DataFlash, local RPA rotation,
-  bonded reconnects with a static advertiser and peer RPA filtering, extended
-  scan + periodic sync (PR #70), HID keyboard, single-link Central, 1M/2M DTM,
-  extended and periodic advertising.
+- **CH592** · [RF, Peripheral, Central, DTM and extended procedures](docs/ble-capability-parity.md#ch592-evidence)
+  through #110. [Remaining gates](#ch592) include local RPA reconnect and 1P+1C.
 - **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
   251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);
   Central GATT (PR #76); Peripheral HID keyboard (PR #78); 2-slot control FIFO
@@ -532,9 +534,8 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
 
 Merged in PR #57. SoftRunner extended scanning is `board-verified` on CH585
 (2026-12-12), CH32V208 (2026-12-16) and CH592 (PR #70, 2026-12-28) for the
-fixture's passive AUX / periodic-sync envelope. Active CH592 connect-only /
-Basic Peripheral residuals are under
-[Active product-readiness gates](#ch592). Remaining extended-scan scope
+fixture's passive AUX / periodic-sync envelope. CH592 transmission used a
+separate CH582M receiver in #110. Remaining extended-scan scope
 (AUX chain on air, active `AUX_SCAN_REQ`, CH573 code-only, etc.) is Deferred.
 
 ---
@@ -544,6 +545,37 @@ Basic Peripheral residuals are under
 No open checkboxes in this section. These items are explicitly deferred,
 hardware-blocked, optional, or non-blocking. Revisit only when a product
 need, hardware or size scheme unblocks them.
+
+### CH592 review follow-ups
+
+These checks are non-blocking for the documentation milestone.
+
+- **M1.** [Issue #107](https://github.com/ch32-rs/wchble/issues/107)
+  tracks direction-specific DLE time limits across PHY changes. Add full
+  4-byte and 244-byte inverted Write Commands to the existing short-command
+  tests. Require unchanged read-back and success counts, no notification
+  and no ATT response on air.
+- **M2.** Exercise the application loop with a mismatched Host key and
+  no BondLost delivery. Check disconnect, blocked GATT while closing,
+  restoration of the original identity with `FilterConn` and enrollment
+  disabled, and no advertising on failed recovery. Distinguish premature
+  radio stops from explicit cleanup in the advertising-channel test.
+- **M3.** Drive `exercise()` offline through the actual command sequence.
+  Inject a notification between suspend and the mode read. Require both
+  CCCD reads before registration. Keep emitted-frame and disassembly
+  inputs independent in local stack audits.
+- **M4 · Final SyncInfo (#110).** Both periodic snapshots ended with an
+  AUX pointing to event 187 at 30,001,010 µs. The 30 s fixture transmits
+  only events 0–186. Omit SyncInfo when the next anchor falls outside
+  the budget or finish the announced event. Test anchors just before,
+  exactly at and just after the exclusive cutoff, including timer wrap.
+- **M4 · Central initiation (#110).** Drive an unconfirmed `Submitted`
+  result through the firmware's consumption path. Assert that it takes
+  the pending request, stops scanning and enters establishment using the
+  expected end time. Current tests construct the link after testing the
+  radio window separately.
+
+### Other deferred items
 
 **CH573 P4 historical quality follow-ups (non-blocking since 2026-12-05
 P4 accept):** first-window misses / late TX vs vendor baseline; RAM/Flash

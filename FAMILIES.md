@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-05T11:53:58+08:00"
-updated_at: "2026-12-31T17:54:15+08:00"
+updated_at: "2026-12-31T18:47:44+08:00"
 ---
 
 # Chip and family navigation
@@ -27,7 +27,7 @@ families, capability grades, and product-readiness tiers.
 | CH573 / `ch573` | [ch573.rs](src/rf/family/ch573.rs) | [RF smoke](examples/ch573-rf-smoke/README.md), [observer](examples/ch573-observer/README.md), [peripheral](examples/ch573-peripheral/README.md), [Trouble advertising / Host connection](examples/ch573-trouble-adv/README.md), [124-octet DLE and volatile RPA/FAL](examples/ch573-trouble-adv/README.md#dle-and-privacy-on-18-kib); [Central / GATT client](examples/ch573-central/README.md), [1M DTM](examples/ch573-dtm/README.md), [unencrypted HID keyboard](examples/ch573-hid-keyboard/README.md); [P4 status / P5](BACKLOG.md#ch573-p4--experimental-delivery-and-remaining-acceptance) | [18 KiB SMP stack audit](examples/ch573-trouble-adv/README.md#smp-stack-audit) and [open gates](BACKLOG.md#ch573) |
 | CH582M / `ch583` | [ch583.rs](src/rf/family/ch583.rs) | [CH582M RF smoke](examples/ch582-rf-smoke/README.md); [unencrypted peripheral](examples/ch582-peripheral/README.md) (BlueZ GATT verified); [secure Trouble GATT peripheral](examples/ch582-trouble-gatt/README.md) (LE 2M, LESC bonding, RPA privacy, 251 B DLE, CSA #2, PR #74); [DTM 1M/2M](examples/ch582-dtm/src/main.rs), [extended/periodic adv](examples/ch582-ext-adv/src/main.rs), [extended scan/sync](examples/ch582-ext-scan/src/main.rs) (dual-board verified, PR #75); [central GATT client](examples/ch582-central/src/main.rs) (dual-board verified, PR #76); [HID keyboard](examples/ch582-hid-keyboard/README.md) (BlueZ verified, PR #78); 1P+1C/HOGP `SRAM-limited` on 32 KiB (#79); CH583M separate board run deferred (shares `ch583` backend) | `local-docs/ch582-ch583-ble-roadmap.md` |
 | CH585 / `ch585` | [ch585.rs](src/rf/family/ch585.rs) | [RF smoke](examples/ch585-rf-smoke/README.md), [Trouble GATT](examples/ch585-trouble-gatt/README.md), [central](examples/ch585-central/README.md), [extended scanner](examples/ch585-ext-scan/README.md), [DTM](examples/ch585-dtm/README.md); [BACKLOG](BACKLOG.md) | CH585 local roadmap below |
-| CH592 / `ch592` | [ch592.rs](src/rf/family/ch592.rs) | [RF smoke](examples/ch592-rf-smoke/README.md), [connect-only peripheral](examples/ch592-peripheral/README.md), [Trouble advertising / Host GATT](examples/ch592-trouble-adv/README.md) (LE 1M GATT in PR #67, plus 1M/2M, 251-octet DLE and CSA #2 with Linux BlueZ), [Secure peripheral](examples/ch592-secure/README.md#board-checks) (LESC, DataFlash, RPA and FAL with a local RPA reconnect gap), [HID keyboard](examples/ch592-hid-keyboard/README.md) (encrypted and plain Report/Boot reconnects), [Single-link Central](examples/ch592-central/README.md), [DTM](examples/ch592-dtm/README.md) and [extended and periodic advertising](examples/ch592-ext-adv/README.md), [extended scanner (1M/2M + periodic sync board-verified)](examples/ch592-ext-scan/README.md); [open CH592 gaps](BACKLOG.md#ch592); package variant and LED pins not yet recorded | No dedicated roadmap currently identified |
+| CH592 / `ch592` | [ch592.rs](src/rf/family/ch592.rs) | [CH592 builds](#ch592-builds) and [board evidence](docs/ble-capability-parity.md#ch592-evidence) | [Open gates](BACKLOG.md#ch592). Package variant and LED pins unrecorded. |
 | CH595 / `ch595` | [ch595.rs](src/rf/family/ch595.rs) (stub) | No CH595 on-target example in this repository | No dedicated roadmap currently identified |
 
 The optional, separately managed `local-docs/` contains the CH573 roadmap
@@ -48,3 +48,77 @@ a BLE feature or acceptance matrix. The shared CH58x/CH59x radio runtime is
 currently selected for CH585 and CH592; other backends retain their own paths
 and chip-specific initialization. Do not infer compatible register tables or
 hardware validation from a family name.
+
+## CH592 builds
+
+Use [Rust 1.95.0](rust-toolchain.toml) and the sibling checkouts pinned by
+[firmware CI](.github/workflows/ci.yml). Place [ch5xx-hal](https://github.com/ch32-rs/ch5xx-hal/tree/10b3b5903f71ceaf0d3aee3a8f5d28aaa5679eeb) (`10b3b590`),
+[ch5xx-data](https://github.com/ch32-rs/ch5xx-data/tree/6f98541fdc1cdbabb2285b62ccedb9a4f1238582) (`6f98541f`)
+and, for Host builds, [trouble](https://github.com/embassy-rs/trouble/tree/3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70) (`3aa6fd27`, `bt-hci` 0.11)
+alongside `wchble`. These paths matter even with a Cargo lockfile.
+Run Cargo **inside** the selected example so it reads that directory's
+target and linker configuration.
+
+| Example | Purpose | Build selection |
+| --- | --- | --- |
+| [RF smoke](examples/ch592-rf-smoke/) | Continuous RF bring-up | `cargo build --release` |
+| [Peripheral](examples/ch592-peripheral/) | Connect-only LL fixture | Default or `long-run` |
+| [Extended scanner](examples/ch592-ext-scan/) | Passive single-AUX follow | Add `sync` for periodic reception |
+| [Trouble GATT](examples/ch592-trouble-adv/) | Full-size Peripheral data path | `dle` for 244-byte values, `long-run,dle` for reconnects, `hold-1800,dle` for a sustained link |
+| [Secure](examples/ch592-secure/) | Single bond, local RPA by default | `identity-adv,fal-filter` for static advertising with filtering |
+| [Keyboard](examples/ch592-hid-keyboard/) | Peripheral HID | Secure by default, `--no-default-features` for plain ATT. Use `demo-key` only in isolation. |
+| [Central](examples/ch592-central/) | One peer by address | Default |
+| [DTM](examples/ch592-dtm/) | In-process HCI RX or TX | Default 1M RX. For other pairs use `--no-default-features` and one role and PHY. |
+| [Extended advertiser](examples/ch592-ext-adv/) | Single AUX | Add `periodic` for the train and `phy-2m` for 2M secondary packets |
+
+The first three examples select `riscv32imc-unknown-none-elf`. The other
+six use `riscv32imac-unknown-none-elf`. Use `cargo build --locked --release`
+for the eight examples with tracked lockfiles. For instance, from the
+repository root run one of these commands.
+
+```sh
+(cd examples/ch592-trouble-adv && cargo build --locked --release --features long-run,dle)
+(cd examples/ch592-hid-keyboard && cargo build --locked --release --no-default-features)
+(cd examples/ch592-dtm && cargo build --locked --release --no-default-features --features role-tx,phy-2m)
+```
+
+### CH592 memory profiles
+
+`small-ram` reduces HCI queues. `small-ram-highcode` also places
+time-critical response code in SRAM for T_IFS. Trouble GATT uses this
+profile with full packet buffers. Secure and Central add `hci-packet-128`.
+HID adds `ll-packet-128`, which also selects 128-byte HCI packets and
+limits LL plaintext to 124 octets with space for the MIC. Recheck
+[stack headroom](docs/ble-capability-parity.md#ch592-stack-audits) after
+changing features, dependencies or compiler.
+
+The three Trouble Peripheral applications use `BleResources` and the
+shared `PeripheralRunner` with idle work outside the response path.
+Secure and HID share [CH592 storage](examples/ch592-common/),
+[`p256-min`](crates/p256-min/) and the
+[`BondManager`, `SingleBond` and `BondIdleHook` integration](crates/wchble-trouble/).
+Central, DTM and extended advertising share [fixtures](examples/ch58x-common/)
+with CH582M. Each chip still needs its own timing and stack checks.
+
+### Reproducing CH592 checks
+
+- Use Linux BlueZ and Python 3. The [GATT length checks](examples/ch592-trouble-adv/README.md#build-and-exercise)
+  require Bleak 3.0 or newer and `AcquireNotify`. Reverse the little-endian
+  `RAND_ADDR` bytes for BlueZ. [HID checks](examples/ch592-hid-keyboard/README.md)
+  use `btgatt-client` and GNU `stdbuf`. Use an nRF Sniffer for PHY,
+  CRC, T_IFS and LL lengths. Host output alone cannot establish them.
+- For a two-board run, save the peer firmware first, then restore and
+  verify it by read-back afterward. For finite images reset, wait for
+  the entire budget plus shutdown margin, read parked SRAM once and
+  reset. Verify the stage and elapsed time using the exact ELF and the
+  example's counter map. Central requires `STAGE = 3` and
+  `CENTRAL_STATS[0] = 9`. Never poll or halt a live radio over SWD.
+  RF smoke runs continuously. Keep raw logs, addresses and keys private.
+- Audit the production ELF with `llvm-nm` and check `ram-mem.x`, the RAM
+  copy sections, `.highcode` and copy helpers. For a separate compiler
+  audit use a toolchain permitting the unstable `-Zemit-stack-sizes`
+  flag. Split aliases from `llvm-readelf --stack-sizes` before demangling.
+  Independently inspect `llvm-objdump -d -C` for calls, tail jumps and
+  register-sized stack adjustments. Budget for indirect calls and
+  interrupts. Compare with a painted stack on the matching board build.
+  Paint can miss startup and untouched frame space.
