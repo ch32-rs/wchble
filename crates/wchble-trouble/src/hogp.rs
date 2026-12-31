@@ -13,6 +13,8 @@ const PROTOCOL_MODE: u16 = 0x2A4E;
 const REPORT_REFERENCE: u16 = 0x2908;
 /// HIDP report type for an Input report (Report Reference descriptor).
 const REF_INPUT: u8 = 0x01;
+/// Maximum subscribed Input Report characteristics tracked by handle.
+const MAX_INPUT_REPORTS: usize = 16;
 
 // Generic Desktop / Button usages decoded for the motion gate.
 const PAGE_GENERIC: u16 = 0x01;
@@ -145,6 +147,7 @@ where
     }
 
     let mut listener = client.listen_all().map_err(|_| fail(0x36))?;
+    let mut handles = ReportHandles::new();
     for characteristic in characteristics.iter() {
         if characteristic.uuid != Uuid::new_short(REPORT) {
             continue;
@@ -170,6 +173,7 @@ where
         // One `listen_all` subscriber covers every handle; `subscribe` would
         // take a second subscriber and hit MAX_SUBSCRIBERS=1.
         if client.write_handle(cccd, &[0x01, 0x00]).await.is_ok() {
+            handles.insert(characteristic.handle, value[0]);
             hogp_inc(STAT_SUBSCRIPTIONS);
         }
     }
@@ -188,9 +192,50 @@ where
         let Ok(notification) = with_timeout(remaining, listener.next()).await else {
             break;
         };
-        decode_report(&map, notification.as_ref(), &mut values);
+        decode_report(
+            &map,
+            &handles,
+            notification.handle(),
+            notification.as_ref(),
+            &mut values,
+        );
     }
     Ok(())
+}
+
+/// Maps subscribed Input Report value handles to their Report Reference IDs.
+struct ReportHandles {
+    entries: [(u16, u8); MAX_INPUT_REPORTS],
+    len: usize,
+}
+
+impl ReportHandles {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); MAX_INPUT_REPORTS],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, handle: u16, report_id: u8) {
+        if let Some(entry) = self.entries[..self.len]
+            .iter_mut()
+            .find(|(existing, _)| *existing == handle)
+        {
+            entry.1 = report_id;
+            return;
+        }
+        if self.len < MAX_INPUT_REPORTS {
+            self.entries[self.len] = (handle, report_id);
+            self.len += 1;
+        }
+    }
+
+    fn report_id(&self, handle: u16) -> Option<u8> {
+        self.entries[..self.len]
+            .iter()
+            .find_map(|&(existing, id)| (existing == handle).then_some(id))
+    }
 }
 
 fn find<'a, T: AsGatt + ?Sized>(
@@ -200,40 +245,60 @@ fn find<'a, T: AsGatt + ?Sized>(
     list.iter().find(|c| c.uuid == Uuid::new_short(uuid))
 }
 
-fn decode_report(map: &ReportMap, data: &[u8], values: &mut [i32; MAX_FIELDS]) {
-    let Some((id, payload)) = split_report_id(map, data) else {
+fn decode_report(
+    map: &ReportMap,
+    handles: &ReportHandles,
+    handle: u16,
+    data: &[u8],
+    values: &mut [i32; MAX_FIELDS],
+) {
+    let Some((has_motion, has_buttons)) = decode_payload(map, handles, handle, data, values) else {
         return;
     };
-    let Some(report) = map.report(ReportKind::Input, id) else {
-        return;
-    };
-    values.fill(0);
-    report.decode(payload, values);
     hogp_inc(STAT_REPORTS);
-    if let Some(index) = field_index(report, PAGE_GENERIC, USAGE_X) {
-        if values[index] != 0 || field_value(report, values, PAGE_GENERIC, USAGE_Y) != 0 {
-            hogp_inc(STAT_MOTION);
-        }
+    if has_motion {
+        hogp_inc(STAT_MOTION);
     }
-    if report
-        .fields()
-        .iter()
-        .enumerate()
-        .any(|(i, f)| f.usage_page == PAGE_BUTTON && values.get(i).is_some_and(|v| *v != 0))
-    {
+    if has_buttons {
         hogp_inc(STAT_BUTTONS);
     }
 }
 
-/// Report protocol prefixes every value with its report ID; single-report
-/// devices without a Report ID item send the payload alone.
-fn split_report_id<'a>(map: &ReportMap, data: &'a [u8]) -> Option<(u8, &'a [u8])> {
-    if let Some((&first, rest)) = data.split_first() {
-        if map.report(ReportKind::Input, first).is_some() {
-            return Some((first, rest));
-        }
+fn decode_payload(
+    map: &ReportMap,
+    handles: &ReportHandles,
+    handle: u16,
+    data: &[u8],
+    values: &mut [i32; MAX_FIELDS],
+) -> Option<(bool, bool)> {
+    let report = resolve_report(map, handles, handle)?;
+    values.fill(0);
+    report.decode(data, values);
+    let has_motion = field_index(report, PAGE_GENERIC, USAGE_X)
+        .is_some_and(|i| values[i] != 0 || field_value(report, values, PAGE_GENERIC, USAGE_Y) != 0);
+    let has_buttons = report
+        .fields()
+        .iter()
+        .enumerate()
+        .any(|(i, f)| f.usage_page == PAGE_BUTTON && values.get(i).is_some_and(|v| *v != 0));
+    Some((has_motion, has_buttons))
+}
+
+/// Over GATT, notifications carry only the report payload; the report ID comes
+/// from the characteristic's Report Reference descriptor.
+fn resolve_report<'a>(
+    map: &'a ReportMap,
+    handles: &ReportHandles,
+    handle: u16,
+) -> Option<&'a Report> {
+    let id = handles.report_id(handle)?;
+    if let Some(report) = map.report(ReportKind::Input, id) {
+        return Some(report);
     }
-    map.report(ReportKind::Input, 0).map(|_| (0, data))
+    if map.input_ids().count() == 1 {
+        return map.report(ReportKind::Input, 0);
+    }
+    None
 }
 
 fn field_index(report: &Report, page: u16, usage: u16) -> Option<usize> {
@@ -255,4 +320,109 @@ fn fnv1a(bytes: &[u8]) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Multi-report descriptor shaped like a real mouse (G309-style):
+    // - Report ID 1: 8-bit consumer / system placeholder
+    // - Report ID 21: 16 buttons + 16-bit X/Y + 8-bit wheel (8 bytes total)
+    // - Report ID 17: 19-byte vendor-defined input report
+    const MULTI_REPORT_MAP: &[u8] = &[
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x02, // Usage (Mouse)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x05, 0x0C, //   Usage Page (Consumer)
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x85,
+        21, //   Report ID (21)
+        0x05, 0x09, //   Usage Page (Button)
+        0x19, 0x01, 0x29, 0x10, // Usage Min/Max (1..16)
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 16, 0x81, 0x02, 0x05,
+        0x01, //   Usage Page (Generic Desktop)
+        0x09, 0x30, 0x09, 0x31, // Usage X, Y
+        0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, // Logical Min/Max (-32767..32767)
+        0x75, 16, 0x95, 2, 0x81, 0x06, 0x09, 0x38, //   Usage (Wheel)
+        0x15, 0x81, 0x25, 0x7F, 0x75, 8, 0x95, 1, 0x81, 0x06, 0xC0, // End Collection
+        0x06, 0x00, 0xFF, // Usage Page (Vendor Defined)
+        0x09, 0x01, 0xA1, 0x01, 0x85, 17, //   Report ID (17)
+        0x75, 8, 0x95, 19, 0x81, 0x02, 0xC0,
+    ];
+
+    // Single-report mouse descriptor without any Report ID item (report ID 0).
+    const NO_ID_MAP: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25,
+        0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01,
+        0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0,
+    ];
+
+    #[test]
+    fn multi_report_notifications_route_by_handle_without_stripping_byte_zero() {
+        let map = ReportMap::parse(MULTI_REPORT_MAP).unwrap();
+        let mut handles = ReportHandles::new();
+        handles.insert(0x0021, 1);
+        handles.insert(0x0025, 21);
+        handles.insert(0x0029, 17);
+
+        let mut values = [0i32; MAX_FIELDS];
+
+        // Movement report on ID 21 with byte 0 == 0x00 (no buttons held, X=+5).
+        // Previously dropped because 0x00 was treated as a report ID.
+        let move_only = [0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0025, &move_only, &mut values),
+            Some((true, false))
+        );
+
+        // Left button held (byte 0 == 0x01), zero motion on ID 21.
+        // Previously misrouted to Report ID 1 because byte 0 == 0x01.
+        let left_click = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0025, &left_click, &mut values),
+            Some((false, true))
+        );
+
+        // Vendor report on ID 17 decodes without incrementing motion/buttons.
+        let vendor = [0xaa; 19];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0029, &vendor, &mut values),
+            Some((false, false))
+        );
+
+        // Unknown handle is ignored.
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0099, &move_only, &mut values),
+            None
+        );
+    }
+
+    #[test]
+    fn single_report_without_report_id_keeps_full_payload() {
+        let map = ReportMap::parse(NO_ID_MAP).unwrap();
+        let mut handles = ReportHandles::new();
+        handles.insert(0x0030, 0);
+
+        let mut values = [0i32; MAX_FIELDS];
+        // Byte 0 is buttons (0x01), byte 1 is X (+4), byte 2 is Y (-2).
+        let pkt = [0x01, 0x04, 0xfe];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0030, &pkt, &mut values),
+            Some((true, true))
+        );
+    }
+
+    #[test]
+    fn report_handles_updates_duplicates_and_respects_capacity() {
+        let mut handles = ReportHandles::new();
+        for i in 0..MAX_INPUT_REPORTS {
+            handles.insert(0x0100 + i as u16, i as u8);
+        }
+        // Capacity reached: new handle is ignored, existing handle can be updated.
+        handles.insert(0x0200, 99);
+        assert_eq!(handles.report_id(0x0200), None);
+        handles.insert(0x0100, 42);
+        assert_eq!(handles.report_id(0x0100), Some(42));
+    }
 }
