@@ -1,6 +1,6 @@
 ---
 created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2026-12-31T23:09:57+08:00"
+updated_at: "2027-01-01T00:02:53+08:00"
 ---
 
 # wchble
@@ -82,7 +82,7 @@ qualification or support for every optional procedure.
 | [Peripheral GATT](examples/ch592-trouble-adv/README.md#peripheral-measurements) | LE 1M/2M, 251-octet DLE, CSA #2, 10/10 reconnects, a 30-minute hold and recovery from injected RX loss | Unencrypted. Short 2M time grants remain [open](https://github.com/ch32-rs/wchble/issues/107). |
 | [Secure Peripheral](examples/ch592-secure/README.md#board-checks) | LESC Just Works, one DataFlash bond, peer RPA resolution and FAL, 10/10 encrypted reconnects with a static advertiser | [Six local RPA reconnects](examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) passed with a BlueZ active scan refresh. Passive initiation timed out. |
 | [HID keyboard](examples/ch592-hid-keyboard/README.md) | Report and Boot reconnects with Linux BlueZ over encrypted and plain ATT | Direct ATT tests with released keys. Desktop input remains unverified. |
-| [Central](examples/ch592-central/README.md) and [DTM](examples/ch592-dtm/README.md) | One LE 1M GATT client link and separate bidirectional 1M/2M radio tests with a CH582M peer | [Concurrent 1P+1C](examples/ch592-central/README.md#concurrent-1p1c) passes static sizing. Board validation is pending. |
+| [Central](examples/ch592-central/README.md) and [DTM](examples/ch592-dtm/README.md) | One LE 1M GATT client link and separate bidirectional 1M/2M radio tests with a CH582M peer | [Concurrent 1P+1C](examples/ch592-central/README.md#concurrent-1p1c) served concurrent Linux writes and a CH582M counter. Two of six resets passed the zero-late gate. |
 | [Keyboard client](examples/ch592-hogp/README.md) | LESC pairing, encrypted HID discovery, LED write and read-back, key presses and releases | One CH582M keyboard in Report mode. No bonding. Late transmissions and a supervision close observed. |
 | [Advertiser](examples/ch592-ext-adv/README.md) and [scanner](examples/ch592-ext-scan/) | Single AUX and periodic packets with 1M/2M secondary PHYs | Passive scan only. The finite advertiser can announce a final anchor beyond its budget. |
 

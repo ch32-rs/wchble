@@ -1,7 +1,7 @@
 //! One table slot that holds either role (X3.5 CP).
 //!
 //! `LinkTable` is a single-type table, so the CP fixture stores this enum and
-//! forwards the timing contract to whichever engine the slot currently holds.
+//! uses that engine’s window with board-specific radio switching margins.
 
 use crate::crypto::engine::AesEngine;
 use crate::ll::conn::ConnError;
@@ -92,10 +92,29 @@ impl<E: AesEngine> CpLink<E> {
 
 impl<E: AesEngine> ScheduledLink for CpLink<E> {
     fn window(&self) -> LinkWindow {
-        match self {
+        let window = match self {
             Self::Peripheral(link) => link.window(),
             Self::Central(link) => link.window(),
+        };
+        #[cfg(all(feature = "ch592", feature = "dual-link"))]
+        {
+            // After scanning or serving the other role, allow for the table
+            // dispatch, Host snapshot and channel/AA restore before RF arm.
+            // Earlier dispatch does not move the anchor or advance the event.
+            let mut window = window;
+            if let Self::Peripheral(link) = self {
+                let start = link.session.conn.rx_start_us();
+                window.prepare_us = start.wrapping_sub(super::central::PREPARE_LEAD_US);
+                window.latest_start_us = start;
+                // A Linux Central can follow the first reply with more ATT
+                // traffic in the same event. Keep a bounded additional slot.
+                window.reservation_end_us = window.reservation_end_us.wrapping_add(1_800);
+            }
+            window.latest_start_us = window.latest_start_us.wrapping_sub(300);
+            window
         }
+        #[cfg(not(all(feature = "ch592", feature = "dual-link")))]
+        window
     }
 
     fn advance_one(&mut self) -> Result<(), ConnError> {

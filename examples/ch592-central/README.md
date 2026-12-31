@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2026-12-31T23:24:17+08:00"
+updated_at: "2027-01-01T00:04:35+08:00"
 ---
 
 # CH592 Central
@@ -165,8 +165,10 @@ armed RX 37 µs after TX return. In B it rejected a CRC-failed packet
 whose observed header and length fit the expected empty ACK. Corrupt
 bits cannot authenticate the packet. In A and C it obtained no packet.
 CH592 recorded zero late sends, TX errors, RX arm errors and invalid
-PDUs in all three runs. The CH582M peer recorded 15, 28 and 19 invalid
-PDUs (`STATS[9]`) in runs A, B and C respectively.
+PDUs in all three runs. The CH582M peer's shared `STATS[9]` counter was
+15, 28 and 19 in runs A, B and C. It combines ignored advertising
+receptions, connection-request parse errors and invalid PDUs. The
+snapshots cannot separate them.
 The succeeding three recorded windows were misses in all three runs.
 The Central counted 66 terminate windows on each failed link.
 
@@ -212,12 +214,14 @@ leaving 8,680 B. Earlier startup frames precede the paint.
 
 ## Concurrent 1P+1C
 
-The opt-in `cp` image fits the **26 KiB static budget** with the existing
-6 KiB link assertion. It has no board result or measured watermark.
+The opt-in `cp` release served Linux BlueZ while acting as a GATT client
+of a CH582M counter. Both links acknowledged local termination in the
+[paired resets](#paired-resets). Scheduling skips and retries occurred.
 The [RF task](src/cp.rs) accepts one inbound Peripheral connection first.
-The Central then scans in scheduled gaps, connects to the CH582M peer
-and waits for a matching inbound GATT write event before running one
-counter exchange.
+After accepting the first valid four-byte inbound write, the Central
+scans in scheduled gaps, connects to the CH582M peer
+and waits for a second matching inbound write while connected before
+running one counter exchange.
 Both links use LE 1M without security. The test covers one connection
 order and a three-attribute server. It omits the CH585 UART service,
 second inbound acceptor, notification fan-out and trace ring.
@@ -227,6 +231,27 @@ All enabled primary channels share the next deadline, measured from
 the event start. The host tests exercise this path across timer wrap,
 including both delay limits, failed stops and a successful connection
 after advertising faults.
+
+### Dispatch and handover
+
+The earlier board trial lost the inbound link during discovery. Another
+attempt reached both links and stopped at failure 54. In two diagnostic
+builds the outbound event finished 61 and 67 µs past the ticket bound.
+The table detected the overrun after the engine returned. The RF owner
+parks on that error. These samples establish a missed scheduler budget.
+They do not isolate the RF cause of every lost packet.
+
+The server now handles discovery before starting the scan. On the first
+matching write it spawns the client once, then continues polling the same
+inbound connection. In the CH592 dual-link [role wrapper](../../src/ll/link/cp.rs),
+the inbound reservation opens 500 µs before the widened RX start. This
+allows channel and access address setup before the 100 µs RX arming lead.
+The extra 1,800 µs at the end allows more than one exchange in an event.
+Both roles require 300 µs of preparation time at dispatch. The RF task
+passes a finish time 300 µs before the link ticket ends so teardown and
+Host processing can finish. The scheduler still checks the actual idle
+time against the original deadline. The 500, 300 and 1,800 µs values
+are fixture margins. They do not set the on-air interframe space.
 
 ### Memory layout
 
@@ -278,8 +303,8 @@ the initial SP at `0x20006800`. All sizes below are bytes.
 
 | ELF | `_ebss` | Static including RAM code | Gap | Main path | Longest task path | TMR0 | Sum |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Release, disassembly | `0x20004f90` | 20,368 | 6,256 | 128 | 2,736 | 132 | 2,996 |
-| Audit, metadata and disassembly | `0x20004f48` | 20,296 | 6,328 | 112 | 2,736 | 116 | 2,964 |
+| Release, disassembly | `0x20004f98` | 20,376 | 6,248 | 128 | 2,736 | 132 | 2,996 |
+| Audit, metadata and disassembly | `0x20004f50` | 20,304 | 6,320 | 112 | 2,736 | 116 | 2,964 |
 
 The audit prologues subtract `0x10` for `main`, `0x270` for the main task
 poll and `0x3f0` for the controller poll replacing `cp_loop`. The two
@@ -294,55 +319,113 @@ from main and one timer interrupt, including its 4 B assembly stub.
 This conservatively includes some mutually exclusive failure paths.
 The sum is an estimate. Other indirect calls, hardware context saves,
 nested interrupts and pre-main startup are outside the model.
-The release has 3,260 B beyond this estimate and only 112 B beyond the
-[linker floor](ram-mem.x). A temporary 6,400 B assertion rejected the
-release. Repeat both checks after any toolchain or profile change.
+The release has 3,252 B beyond this estimate and only 104 B beyond the
+[linker floor](ram-mem.x). An earlier release with a 6,256 B gap failed
+a temporary 6,400 B assertion. Repeat both checks after any toolchain or profile change.
 
-### Deferred board check
+### Paired resets
 
-1. Once the boards are available, save the existing firmware and use an
-   isolated CH592, a plain CH582M GATT peer built as above, and a separate
-   Central such as Linux BlueZ. Use the audited revision's ordinary
-   `cp` release. Record the ELF hash, symbols and initial peer value zero.
-2. Reset the CH592, connect to `wch592p` and discover service `FFF0`
-   and characteristic `FFF1`. Keep that link up. Start the CH582M
-   advertiser and repeatedly write a four-byte counter with response
-   to `FFF1` until the CH592 closes. Capture both links to confirm
-   overlap and check ADV_IND to CONNECT_IND timing near 150 µs.
-   While the outbound connection is live, require a successful
-   write-with-response result from the client on that same inbound
-   connection or a captured `ATT_WRITE_REQ` for the four-byte value
-   followed by its `ATT_WRITE_RSP`. Align timestamps with the outbound
-   connection and termination. Reject runs without this evidence.
-3. Allow the 60 s budget to elapse before reading results. Require
-   `STAGE = 3`, `CENTRAL_STATS[0] = 9`, `CENTRAL_STATS[9] = 0` and
-   `CP_WRITES > 0`. Check all of the following on the same run.
+Build the ordinary release and the CH582M `short-run` peer as above.
+Use an isolated pair and back up the peer first. The SHA-256 prefixes of
+the programmed release ELFs were `3f9bd8add6d8` (CH592) and
+`cd0c49cc0268` (CH582M). Record the parked symbols with `llvm-nm -S`.
+The CH592 image placed `CP_WRITES`, `STAGE`, `CP_ADV_STATS`,
+`CENTRAL_STATS` and `LINKSTATS` at `0x20003b64`, `0x20003b68`,
+`0x20003b6c`, `0x20003bdc` and `0x20003d58` respectively.
 
-   - `CP_WRITES` counts phase-4 `GattEvent::Write` events for the inbound
-     `FFF1` value handle that decode as `u32` and pass through the Host
-     reply path. Trouble groups Write Request, Write Command and pending
-     Execute Write here. The count alone cannot establish the ATT opcode,
-     peer receipt of a response or a monotonically increasing value.
-   - For the outbound cycle, require `CENTRAL_STATS[3..=8]` equal to
-     1, 1, 2, 1, 1, 1 and slots 10–11 equal to 0, 1. Require one
-     confirmed initiation (15), zeros in 16, 18 and 24, and Host close
-     reason `0x16` in 21. The server checks its own local close reason.
-   - Read `CP_ADV_STATS` as three 32-bit words. Require zero in slot 0
-     (late ADV_IND or SCAN_RSP), 1 (other TX errors) and 2 (SCAN_RSP
-     submitted without completion evidence). Any nonzero count blocks
-     success with failure 60 even after both links close normally.
-   - Require `LINKSTATS[28] = 2` for termination ACKs and zeros in
-     19–21 (late TX, TX error, RX arm error) and 29–30 (supervision,
-     establishment failure). This 40-word array excludes LL slot 62.
-     Inspect both traces for missed events and both local terminations.
+1. Start a Linux Bluetooth monitor capture before reset. Reset CH592
+   with the plain CH582M GATT fixture parked. Use a separate
+   Linux BlueZ Central to connect to `wch592p`, discover service `FFF0`
+   and find its writable `FFF1`. Keep this connection open.
+2. Send a four-byte little-endian counter starting at one using ATT
+   Write Request. Start the CH582M advertiser after the first response.
+   Increment and repeat on the same connection, with one outstanding
+   request and 115 ms between a response and the next write. Keep the
+   peer's initial value zero. A final in-flight write can lose its reply
+   when the board closes. Count only matched request/response pairs.
+3. Let both finite runs park before a single read per board. The peer
+   runs for 30 s and CH592 has a 60 s budget. Require CH592 `STAGE=3`,
+   `CENTRAL_STATS[0]=9` and failure slot 9 zero. Require the CH582M
+   `STATS[2]=9` and verify its original code after restoration.
 
-   Failure 30 indicates a failed stop, 51 early inbound close, 52 reset
-   with a live link, 53 initiation timeout, 54 or 57 overrun, 55–56 link
-   exit and 58–59 scheduler failure.
-4. Read the [stack paint](../ch592-common/startup.rs) from `_ebss`
-   upwards. The untouched prefix of `0x5aa55aa5` words is the remaining
-   margin. Subtract that margin from the gap for the observed peak.
-   Require intact paint at the bottom and a peak below 6,144 B.
-   Painting starts in the main task before HAL initialization, so
-   earlier startup is excluded. Repeat paired resets and record the
-   highest peak, then restore and verify the original firmware.
+The Linux HCI monitor followed the same inbound connection from service
+discovery through remote close. Decode the ATT handle from discovery
+each time. Check successive `0x12` requests and `0x13` responses on
+that connection. Keep captures and unfiltered snapshots local.
+
+| Reset | Inbound responses | Phase-4 writes | Responses proved during overlap (at least) | ACKs | Late TX | Skipped slots | Peak / free (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 37 | 8 | 7 | 2 | 1 | 30 | 2,692 / 3,556 |
+| B | 40 | 8 | 7 | 2 | 1 | 32 | 2,692 / 3,556 |
+| C | 38 | 9 | 8 | 2 | 1 | 41 | 2,692 / 3,556 |
+| D | 16 | 5 | 4 | 2 | 0 | 24 | 2,692 / 3,556 |
+| E | 20 | 5 | 4 | 2 | 1 | 27 | 2,692 / 3,556 |
+| F | 20 | 3 | 2 | 2 | 0 | 12 | 2,692 / 3,556 |
+
+A–C waited 15 ms after each response. D–F waited 115 ms. The six resets used one
+release. All reached phase 9. **D and F passed the zero-late gate.**
+The other four runs each recorded one late TX in the shared counter.
+The snapshots do not identify the role or packet that was late.
+Even the two passing runs had retransmissions (36 and 18) and skipped
+slots. Both had zero advertising errors, one confirmed CONNECT_IND,
+zero initiation errors and zero LL errors in slots 19–21 and 29–30.
+This is a finite functional check. Sustained service and other link
+orders remain open.
+
+#### Overlap and termination evidence
+
+The client issued only Write Requests on the discovered value handle.
+The HCI monitor showed successive four-byte
+values. On D it captured complete pairs
+1–16 with responses to 12–15 at 12.073–12.804 s relative to capture
+start. Request 17 was still outstanding at disconnect. On F it captured
+complete pairs 1–20, including responses to 18 and 19.
+
+The [server](src/cp.rs) counts a matching inbound write only when
+`CENTRAL_STATS[0]` was 4 before the reply and the Host reply path ran.
+That phase starts after the outbound connection reaches the Host.
+The [client](../ch58x-common/central_host.rs) cannot progress to discovery
+until the first such write. It then discovers, reads zero, writes one,
+reads one and closes the outbound link. The server sees phase 6 only
+after the outbound close and its own inbound local close. Trouble also
+delivers Write Commands and queued writes here. The board count alone
+does not identify the opcode or prove a response reached Linux.
+
+With one request in flight and a continuous run of responses, the next
+request proves receipt of the previous response. Thus the first four
+of the last five matching writes on D and the first two of the last
+three on F have independent response evidence even if the very last
+reply raced termination. The lower bound uses the ordering on this
+one link and the outbound read-back. It does not require synchronized
+host and controller clocks.
+
+For both D and F, `CENTRAL_STATS[3..=8]` read 1, 1, 2, 1, 1, 1 and
+slots 10–11 read 0, 1. CH582M confirmed one connection, two reads,
+one write, final value one and one disconnect. Its optional PHY update
+failed at Host stage 20, as in the single-link test. The fixture uses LE 1M.
+After accepting an outbound Host close of `0x16` (slot 21),
+the server checks its own local `0x16`. The CP error slot 19 stays
+zero on success. The table removes each locally closed link once.
+`LINKSTATS[28]=2` confirms both LL termination ACKs on CH592. Linux
+recorded remote close `0x13` and CH582M recorded one ACK completion
+and remote close `0x13`. Both boards recorded zero supervision losses.
+
+Require three zero words in `CP_ADV_STATS` on CH592. Require `CENTRAL_STATS[15]=1` and
+zeros at 16, 18 and 24. Require zero LL slots 19–21 and 29–30.
+A late send on either CH592 role disqualifies a clean sample.
+The shared counters cover both links and slot 62 lies beyond this array.
+
+These captures combine Linux HCI/ATT and paired controller snapshots.
+Independent air captures of the two terminations and the ADV_IND to
+CONNECT_IND spacing remain open. The measured 504 µs initiation return
+latency on D and F includes CONNECT_IND transmission.
+
+#### Stack paint
+
+Each CH592 reset parked at stage 3 with the same 3,556 B untouched
+prefix of `0x5aa55aa5` from `_ebss`, giving a peak of 2,692 B in
+the 6,248 B gap. This is 3,452 B below the 6,144 B floor. The
+[paint loop](../ch592-common/startup.rs) runs before HAL initialization
+and excludes preceding startup. CH582M peaked at 9,936 B in its
+18,136 B gap, leaving 8,200 B. Repeat the paired check after changing
+the task layout, packet pool, interval or toolchain.

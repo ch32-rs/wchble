@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T23:09:57+08:00"
+updated_at: "2027-01-01T00:02:53+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -260,10 +260,13 @@ Completed checks apply to the named image and peer. The
   and key presses and releases. Late transmissions occurred. One link
   ended with supervision loss after the HID checks. Central bonding
   and third-party keyboards remain unverified.
-- [ ] **Concurrent 1P+1C.** The opt-in [CH592 build](examples/ch592-central/README.md#concurrent-1p1c)
-  passes the 6 KiB link assertion with a 6,256 B release gap. Run the
-  peripheral-first two-peer check, capture overlapping GATT traffic and
-  both termination ACKs, and measure the stack watermark.
+- [x] **Concurrent 1P+1C.** The [peripheral-first fixture](examples/ch592-central/README.md#paired-resets)
+  served Linux writes while talking to a CH582M counter. Two of six
+  paired resets passed the zero-late gate. All six recorded both
+  termination ACKs. Peak paint reached 2,692 B with 3,556 B left.
+- [ ] **1P+1C timing.** Capture both radio links independently, including
+  ADV_IND to CONNECT_IND spacing and both close exchanges. Attribute the
+  single late TX on each of four resets and quantify scheduling skips.
 
 ### CH582M (CH583M deferred)
 
@@ -539,7 +542,7 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
   central short-run; CP dual-role (pre-split); extended scan/sync/adv; DTM;
   encrypted HID keyboard.
 - **CH592** · [RF, Peripheral, Central, DTM and extended procedures](docs/ble-capability-parity.md#ch592-evidence)
-  through #110. [Remaining gates](#ch592) include hardware fault recovery and 1P+1C.
+  through #110. [Remaining gates](#ch592) include hardware fault recovery and dual-role timing.
 - **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
   251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);
   Central GATT (PR #76); Peripheral HID keyboard (PR #78); 2-slot control FIFO

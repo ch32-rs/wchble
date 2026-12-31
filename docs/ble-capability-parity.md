@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T23:24:17+08:00"
+updated_at: "2027-01-01T00:02:53+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -75,7 +75,7 @@ Rules:
 | Observer | `EXAM/BLE/Observer/APP/observer.c` | `GAPRole_ObserverInit`; active scan `TRUE`; 4.8 s scan duration | `board-verified` passive legacy observer (`src/ll/scan.rs`, `examples/ch573-observer`, `examples/ch585-observer`); active scan exists separately (`ch573-scanner`, `ch585-active-scanner`) | CH592 passively finds a legacy target in the Central fixture. Active scanning on CH592 remains unverified |
 | Peripheral | `EXAM/BLE/Peripheral/APP/peripheral.c` | `GAPRole_PeripheralInit`; `ADV_IND` + scan response; 2M request after connect | `board-verified` single-link peripheral (`src/ll/link.rs`, `examples/ch585-peripheral`, `examples/ch32v208-ble`) | LE 2M Peripheral verified on CH585, CH582M and [CH592](#ch592-evidence). V208 2M is `code` |
 | Central | `EXAM/BLE/Central/APP/central.c` | `GAPRole_CentralInit`; GATT client discovery/read/write; 2M request | `board-verified` single-link central + GATT client on [CH573 with a CH582 peer](../examples/ch573-central/README.md) (LE 1M), [CH592 with a CH582M peer](../examples/ch592-central/README.md) (LE 1M) and CH585 (`src/ll/link/central.rs`, `examples/ch585-central`); V208 uses scheduled `tx_basic` initiate (auto-TIFS `0xD9` dead on silicon; `CONNECT_OFFSET=120`) — Mac and Android short-run board-verified 3/3 (`examples/ch32v208-central`, 2026-12-16) | No multi-central yet. V208 Central HOGP and LESC still open. [CH592 encrypted keyboard client](../examples/ch592-hogp/README.md) verified with a CH582M peer |
-| Combined peripheral + central | `EXAM/BLE/CentPeri/APP/centPeri_main.c` | Calls both `GAPRole_PeripheralInit` and `GAPRole_CentralInit` | `board-verified` 1P+1C on CH585 (`examples/ch585-trouble-gatt --features cp`) and V208 outbound GATT (`examples/ch32v208-cp-gatt`, Mac `wch208-c1`/`FFF1`, `CONNECT_OFFSET=120`, 2026-12-16 combined image; crate split 2026-12-19 not re-run); V208 HOGP builds/links (binary), board not verified | V208 HOGP board round still open. CH592 1P+1C passes static sizing and awaits board checks |
+| Combined peripheral + central | `EXAM/BLE/CentPeri/APP/centPeri_main.c` | Calls both `GAPRole_PeripheralInit` and `GAPRole_CentralInit` | `board-verified` 1P+1C on CH585 (`examples/ch585-trouble-gatt --features cp`) and V208 outbound GATT (`examples/ch32v208-cp-gatt`, Mac `wch208-c1`/`FFF1`, `CONNECT_OFFSET=120`, 2026-12-16 combined image; crate split 2026-12-19 not re-run); V208 HOGP builds/links (binary), board not verified | V208 HOGP board round still open. [CH592 1P+1C](../examples/ch592-central/README.md#paired-resets) passed two of six resets with the zero-late gate |
 | Multiple central links | `EXAM/BLE/MultiCentral/APP/multiCentral.c`; `CONFIG.h` `CENTRAL_MAX_CONNECTION=3` | Up to 3 central links | `code`/`host-tested` 4-slot table behind `multi-link` (`src/ll/sched.rs`, `src/hci/transport.rs`) | CH585 round peer-limited at 1 outbound link |
 | Multiple peripheral + central | `EXAM/BLE/MultiCentPeri/APP/multiCentPeri_main.c`; `CONFIG.h` `PERIPHERAL_MAX_CONNECTION=1`, `CENTRAL_MAX_CONNECTION=3` | 1 peripheral + 3 central by default | `code`/`host-tested` 1P+3C (`examples/ch585-trouble-gatt --features multi-link`); V208 example builds (`ch32v208-cp-gatt --features multi-link`) but board round is **SRAM-limited** (SoftRunner ~32 KiB + 4×CpLink; Host never arms RF, 2026-12-16 combined image; crate split 2026-12-19 not re-run) | CH585 peer-limited; V208 SRAM-limited on 64 KiB |
 
@@ -152,7 +152,7 @@ connection. Coexistence must be tested separately.
 | CH585 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
 | CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM, extended scan/sync, raw-HCI ext/periodic adv, HID keyboard + privacy/FAL, central, CP 1P+1C | `board-verified` (HID/privacy/FAL/DTM/ext/periodic/central Mac+Android; CP outbound GATT) | Secondary target; 64 KiB SRAM; HOGP builds/links (binary), board not verified; 1P+3C multi-link SRAM-limited (`multi-link` Host links ~49 KiB BSS) |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable + Host GATT (Mac + Android + Linux BlueZ) and single-link Central GATT client (CH582), [1M DTM](../examples/ch573-dtm/README.md), [unencrypted keyboard](../examples/ch573-hid-keyboard/README.md), [124-octet DLE and volatile privacy](../examples/ch573-trouble-adv/README.md#dle-and-privacy-on-18-kib) | `board-verified` | P5 Mac GATT 2026-12-17; Android ADV+GATT 2026-12-18 (`d4c838c2…`); 18 KiB SRAM; `small-ram` HCI 128 B; RX polling, stop and timed TX in `.highcode` |
-| CH592 | 5.4 | 2M/1M | `LinkRadio` rejects Coded | [Ten board examples](../FAMILIES.md#ch592-builds) | `board-verified` [RF, GATT, security, keyboard, Central, DTM, extended and periodic TX/RX](#ch592-evidence) in separate runs | 26 KiB. The [1P+1C build](#ch592-stack-audits) fits statically. Board check pending. No four-link run |
+| CH592 | 5.4 | 2M/1M | `LinkRadio` rejects Coded | [Ten board examples](../FAMILIES.md#ch592-builds) | `board-verified` [RF, GATT, security, keyboard, Central, DTM, extended and periodic TX/RX](#ch592-evidence) in separate runs | 26 KiB. The [1P+1C build](#ch592-stack-audits) left 3,556 B after dual-role GATT traffic. No four-link run |
 | CH582M | 5.3 | 2M/1M (`board-verified`) | Shared CH582/CH583 LinkRadio | [Peripheral](../examples/ch582-peripheral/README.md), [Trouble GATT](../examples/ch582-trouble-gatt/README.md), [DTM](../examples/ch582-dtm/src/main.rs), [ext-adv](../examples/ch582-ext-adv/src/main.rs), [ext-scan](../examples/ch582-ext-scan/src/main.rs), [central](../examples/ch582-central/src/main.rs), [HID keyboard](../examples/ch582-hid-keyboard/README.md) | BlueZ GATT + LESC bonding/RPA/2M/DLE/CSA #2 (#74); dual-board 1M/2M DTM, ext/periodic adv & scan/sync (#75); dual-board Central GATT (#76); BlueZ HID keyboard (#78); 2-slot control FIFO & `.highcode` `respond()` halved `DUP`/`RETX` (#81); 10/10 bonded reconnect on `main` `70ed723` (`TX_LATE = 1`, `SUPV = 0`, `errors = 0`, ELF `89b2ce2b...`) & 1,800.0 s sustained encrypted run (`8117daa`) vs BlueZ + dual-board supervision-timeout recovery (#92) | Second peer type (macOS/Android/iOS), library-wide Issue #9 TX timeout quiescence audit, and optional `TX_LATE = 0` / 1M & 2M air `T_IFS` calibration open; concurrent 1P+1C & Central HOGP `SRAM-limited` on 32 KiB (#79) |
 | CH583M | 5.3 | Datasheet lists 2M/1M/500K/125K | Shares the `ch583` backend | Uses CH582M examples | Deferred (shares `ch583` backend and `LIBCH58xBLE.a` with CH582M) | Separate CH583M board validation deferred |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
@@ -388,10 +388,14 @@ uses the same allowances for a total of 3,348 B. Central stack paint
 excludes earlier startup frames.
 
 [Concurrent 1P+1C](../examples/ch592-central/README.md#concurrent-1p1c)
-now uses static task pools and in-place link storage. The opt-in release
-leaves 6,256 B, above the 6,144 B assertion. Its estimated direct stack
-use including executor and timer is 2,996 B. The earlier CH585-derived
-port exceeded its gap in main alone. Neither image has a board watermark.
+uses static task pools and in-place link storage. The two-peer release
+left 6,248 B above static data with a 6,144 B assertion. The estimate
+including executor and timer was 2,996 B. Stack paint peaked at 2,692 B
+and left 3,556 B across six resets. The earlier CH585-derived port
+exceeded its gap in main alone. [Paired snapshots and Linux ATT](../examples/ch592-central/README.md#paired-resets)
+showed overlapping traffic and two local termination ACKs in each run.
+Two runs met the zero-late gate. Four had one late TX apiece. Air timing
+and other peer orders remain unverified.
 
 For the documentation cross-check, all 25 CH592 release configurations
 in [CI](../.github/workflows/ci.yml) linked at `81023d77` with

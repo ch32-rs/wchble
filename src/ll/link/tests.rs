@@ -3700,6 +3700,14 @@ fn cp_link_forwards_the_scheduled_contract_of_either_role() {
     let mut link: CpLink<crate::crypto::aes::Aes128> =
         CpLink::central(CentralLink::new(params(), CONNECT_END, 0, features));
     let before = link.window();
+    let base = link.as_central().unwrap().window();
+    #[cfg(all(feature = "ch592", feature = "dual-link"))]
+    assert_eq!(
+        before.latest_start_us,
+        base.latest_start_us.wrapping_sub(300)
+    );
+    #[cfg(not(all(feature = "ch592", feature = "dual-link")))]
+    assert_eq!(before, base);
     assert_eq!(before.validate(before.prepare_us), Ok(()));
     assert!(link.expiry(0).is_none());
     link.advance_one().unwrap();
@@ -3713,7 +3721,7 @@ fn cp_link_forwards_the_scheduled_contract_of_either_role() {
     assert!(link.as_central().is_some());
     assert!(link.as_session().is_none());
 
-    // The peripheral arm forwards the shared session's window unchanged.
+    // Only the small CH592 dual-role build adds switching margins.
     let session = Session::new(params(), false, CONNECT_END, 0, [0x11; 12], features);
     let reference: SessionLink<crate::crypto::aes::Aes128> = SessionLink::new(Session::new(
         params(),
@@ -3724,7 +3732,22 @@ fn cp_link_forwards_the_scheduled_contract_of_either_role() {
         features,
     ));
     let mut link: CpLink<crate::crypto::aes::Aes128> = CpLink::peripheral(session);
-    assert_eq!(link.window().prepare_us, reference.window().prepare_us);
+    #[cfg(not(all(feature = "ch592", feature = "dual-link")))]
+    assert_eq!(link.window(), reference.window());
+    #[cfg(all(feature = "ch592", feature = "dual-link"))]
+    {
+        let rx = reference.session.conn.rx_start_us();
+        let cp = link.window();
+        assert_eq!(cp.validate(cp.prepare_us), Ok(()));
+        assert_eq!(rx.wrapping_sub(cp.prepare_us), 500);
+        assert_eq!(rx.wrapping_sub(cp.latest_start_us), 300);
+        assert_eq!(
+            cp.reservation_end_us
+                .wrapping_sub(reference.window().reservation_end_us),
+            1_800
+        );
+        assert_eq!(cp.deadline_us, reference.window().deadline_us);
+    }
     assert_eq!(link.window().event, reference.window().event);
     link.advance_one().unwrap();
     assert_eq!(

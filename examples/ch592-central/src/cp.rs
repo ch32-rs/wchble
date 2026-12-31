@@ -1,5 +1,5 @@
 //! Finite, peripheral-first CH592 experiment. The two links share a clock,
-//! one RF owner and one DMA set. Board timing and watermark are unverified.
+//! one RF owner and one DMA set. One inbound GATT exchange precedes scanning.
 use super::*;
 use crate::advertise::{Advertiser, Stats};
 use embassy_futures::select::{select, Either};
@@ -15,6 +15,7 @@ use wchble::ll::sched::{
     BackgroundKind, BackgroundWindow, CompleteResult, Decision, EventOutcome, LinkTable,
 };
 
+const GUARD_US: u32 = 300;
 const _: () = assert!(MAX_LINKS == 2);
 type Table = LinkTable<CpLink<LinkAes>, MAX_LINKS>;
 static TABLE: StaticCell<Table> = StaticCell::new();
@@ -79,7 +80,9 @@ pub(super) async fn server(stack: &'static Stack, spawner: Spawner) {
         .unwrap()
         .with_attribute_server(&server)
         .unwrap();
-    spawner.spawn(host::client(stack).unwrap());
+    // Keep processing discovery on the inbound link while the radio is
+    // free of scan work. Launch the client only once FFF1 is exercised.
+    let mut pending = Some(spawner);
     let mut closing = false;
     loop {
         let event = match select(conn.next(), CLOSE.wait()).await {
@@ -99,11 +102,16 @@ pub(super) async fn server(stack: &'static Stack, spawner: Spawner) {
             }
             GattConnectionEvent::Disconnected { .. } => fail(51),
             GattConnectionEvent::Gatt { event } => {
-                let write = CENTRAL_STATS[stat::PHASE].load(Ordering::Relaxed) == 4
-                    && matches!(&event, GattEvent::Write(w)
+                let outbound = CENTRAL_STATS[stat::PHASE].load(Ordering::Relaxed) == 4;
+                let write = matches!(&event, GattEvent::Write(w)
                         if w.handle() == value.handle && w.value(&value).is_ok());
                 event.accept().unwrap().send().await;
                 if write {
+                    if let Some(spawner) = pending.take() {
+                        spawner.spawn(host::client(stack).unwrap());
+                    }
+                }
+                if outbound && write {
                     CP_WRITES.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -153,7 +161,7 @@ pub(super) async fn controller(
     let ptr = TABLE.uninit().as_mut_ptr();
     // SAFETY: unique aligned allocation for the whole table, initialized once.
     let links = unsafe {
-        Table::new_in_place(ptr, 300);
+        Table::new_in_place(ptr, GUARD_US);
         &mut *ptr
     };
     let mut adv = clock.now_us();
@@ -249,7 +257,9 @@ pub(super) async fn controller(
                         clock,
                         rx,
                         tx,
-                        ticket.hard_end_us(),
+                        // Leave the switch guard for stop and deferred Host
+                        // work. Completion still checks the original ticket.
+                        ticket.hard_end_us().wrapping_sub(GUARD_US),
                     )
                 };
                 if control == Control::StopTimeout {
