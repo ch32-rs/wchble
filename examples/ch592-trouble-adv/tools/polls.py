@@ -46,6 +46,13 @@ def links(rows, target):
     start, data = None, []
     for row in rows:
         addressed = row.advertiser.lower() == target.lower() and row.crc == "True"
+        # A different advertiser can reuse the AA before we see the target
+        # advertise again. Subsequent data no longer identifies this link.
+        if (start and not addressed and row.crc == "True" and row.kind == "0x05"
+                and row.assigned == start.assigned):
+            yield start, data, row
+            start, data = None, []
+            continue
         if addressed and row.kind in ("0x00", "0x05"):
             if start:
                 yield start, data, row

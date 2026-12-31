@@ -52,6 +52,11 @@ jobs:
           FEATURES: ${{ matrix.features }}
         run: cargo test --locked --lib --features "$FEATURES"
 
+      - name: Check CH592 secure HCI reporting
+        if: matrix.features == 'ch592,controller,small-ram'
+        working-directory: examples/ch592-secure/tools
+        run: python3 -m unittest test_links
+
       - name: Test CH592 connect-only ATT replies and hold client
         if: matrix.features == 'ch592,controller,small-ram'
         working-directory: examples/ch592-peripheral
@@ -178,6 +183,9 @@ jobs:
           - example: ch592-secure
             trouble: true
             features: identity-adv,fal-filter
+          - example: ch592-secure
+            trouble: true
+            features: short-run,identity-adv,fal-filter
           - example: ch592-hid-keyboard
             trouble: true
           - example: ch592-hid-keyboard

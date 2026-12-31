@@ -84,6 +84,20 @@ class Polls(unittest.TestCase):
         self.assertIn("unchanged NESN / eligible: 6/7", report)
         self.assertNotIn("target", report)
 
+    def test_other_advertiser_reuses_active_access_address(self):
+        data = frames()
+        first = data[0]._replace(kind="0x05", advertiser="target", assigned="link",
+                                 interval="39", timeout="42", aa="advertising")
+        other = first._replace(advertiser="other")
+        # A missed return to advertising must not give the target a tail
+        # made entirely of the other connection's valid empty exchanges.
+        stream = [first, other._replace(crc="False"), other._replace(assigned="elsewhere"),
+                  *data[:2], other, *data, first, *data[:4]]
+        records = list(links(stream, "target"))
+        self.assertEqual(records, [(first, data[:2], other), (first, data[:4], None)])
+        self.assertTrue(summarize(data, 48750, 420000)[1])
+        self.assertEqual(summarize(records[0][1], 48750, 420000), ({}, []))
+
     def test_address_crc_and_reused_access_address(self):
         data = frames()
         start = data[0]._replace(kind="0x05", advertiser="target", assigned="link",

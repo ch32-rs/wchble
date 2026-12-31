@@ -1,3 +1,8 @@
+---
+created_at: "2026-12-31T16:18:02+08:00"
+updated_at: "2026-12-31T22:14:01+08:00"
+---
+
 # CH592 secure peripheral
 
 This finite example uses Trouble LE Secure Connections Just Works, a single
@@ -111,6 +116,116 @@ to obtain the remaining bytes. The measured peak is the gap minus this
 remainder.
 
 ## Board checks
+
+### Strict store enrollment and reconnect
+
+On 2026-12-31 the CH592 and Linux BlueZ used firmware built from
+`c6e3d66` (unchanged at `b3eccd6`) with
+`identity-adv,fal-filter`. Both release builds advertised the static
+random identity. The 30 s build added `short-run` (ELF SHA-256 prefix
+`6707a77cc6eb`). The 120 s build (`1253f3b18649`) changed only the budget.
+All GATT checks used the four-byte encrypted characteristic.
+
+#### Reproduction
+
+Use one Linux controller and one matching test board. Start an nRF Sniffer
+before reset and follow the static address through the data channels. In
+another terminal start [links.py](tools/links.py) with TShark access to
+`bluetooth-monitor`. Set `ADDRESS` to the example identity in BlueZ order
+(reverse the bytes of `IDENTITY`). The observer prints selected HCI events
+for that address without saving raw traffic. Start it shortly before each
+reset. Run the corresponding client command in a separate terminal after
+reset.
+
+| Run | Observer | Client |
+| --- | --- | --- |
+| Fresh registration, 30 s | `python3 tools/links.py --address "$ADDRESS" --require-update` | `python3 tools/reconnect.py --pair` |
+| Restored bond, 120 s | `python3 tools/links.py --address "$ADDRESS" --seconds 140 --count 10` | `python3 tools/reconnect.py --count 10` |
+| Reset without reflash, 30 s | `python3 tools/links.py --address "$ADDRESS" --count 2` | `python3 tools/reconnect.py --count 2` |
+
+Require encryption enabled, Data Length Change and local Central close
+(`0x16`) on each handle. For enrollment also require a successful parameter
+update before encryption. Check the actual values below. Use the sniffer to
+identify the PHY even when there is no PHY change event. HCI encryption
+alone cannot distinguish pairing from reuse of a bond. Compare SMP and
+the parked `STATS` counters each time.
+
+#### Deliberate deletion
+
+Only on the dedicated fixture, use a disposable offline build in place of
+the normal Host and runner after `store::load`. Require exactly one loaded
+bond, create a fresh `BondQueue`, call `request_delete()` and require
+`store.flush(&queue, &clock, None)` to return `FlushResult::Cleared`.
+Require a new `load_boot_strict()` to return `BondLoadStatus::Empty`
+with writes enabled and no boot bonds. Park without advertising. This
+deletes the local IRK along with the bond. The next normal boot creates
+a new IRK. The deletion marker establishes logical deletion, without a
+guarantee of physical erasure. Remove only the matching test identity
+from BlueZ and verify its absence before reflashing the regular image.
+No remote erase command or automatic reset of enrollment is enabled.
+
+#### Observations
+
+An initial 30 s boot successfully reused the previous bond. We then ran
+the deletion procedure, paired, flashed the 120 s image without clearing
+DataFlash and reset. After the ten reconnects we repeated deletion and
+enrollment and reset the 30 s image in place.
+
+| Run | Loaded bonds | New pairings | Bonded encryption events | Reads / writes | Peak stack / unused (B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous bond | 1 | 0 | 1 | 2 / 1 | 7,444 / 5,208 |
+| First enrollment | 0 | 1 | 0 | 2 / 1 | 9,300 / 3,352 |
+| Reboot after first enrollment | 1 | 0 | 10 | 20 / 10 | 7,444 / 5,208 |
+| Second enrollment | 0 | 1 | 0 | 2 / 1 | 9,300 / 3,352 |
+| Reset after second enrollment | 1 | 0 | 2 | 4 / 2 | 7,444 / 5,208 |
+
+On fresh enrollment the encryption event did not carry a restored bond.
+Check `STATS[7]` for encryption, `[6]` for the confirmed pairing and
+`[33]` for the strictly verified record. On reconnect `[8]` counts
+encryption events with a restored bond.
+
+The 120 s run passed **10/10** reconnects. The board resolved ten peer
+RPAs and recorded ten admissions, LTK requests, replies and closes. It
+counted 80 encrypted TX packets, 107 encrypted RX packets, 887 events
+and two RX backpressure events. All ten CRC-valid CONNECT_IND packets
+were followed through LL encryption startup without a captured SMP
+pairing request. There was no new pairing on the board.
+
+After the second enrollment, **2/2** reconnects resolved the peer RPA
+and used the saved bond. Both links had an LTK request and reply and
+an encryption start on air. There was no new pairing. Across all five
+radio runs the board reached stage 3 with one verified bond, zero MIC
+failures, security errors, Host errors, late TX, TX errors, supervision
+timeouts and bridge failures. Linux reported local close `0x16` for all
+15 links. The last board reason in each run was peer close `0x13`.
+
+Both enrollments began with an empty strict store after deletion.
+The sniffer captured the SMP pairing request and response, both public
+keys, confirm, both random values, both DHKey checks and LL encryption
+startup in each run. Each run verified one saved bond. Maximum queued save times were
+19,984 and 19,975 µs respectively. Both runs recorded
+`STATS[26] = 0x202802` as explained below.
+
+Both CONNECT_IND packets specified a 48.75 ms interval, zero latency and
+420 ms supervision timeout. LL_CONNECTION_UPDATE_IND specified instants
+11 and 12 respectively. Linux reported a successful update to **40 ms,
+zero latency, 2 s timeout** before enabling encryption on both links.
+The board recorded one update each time. Reconnects used the original
+48.75 ms and 420 ms settings.
+
+All captured data packets with valid CRCs on the followed links used
+**LE 1M**. The application did not request a PHY switch.
+In each enrollment the Peripheral's LL_LENGTH_REQ advertised RX 124 B
+and TX 251 B. The Central answered with 251 B both ways. Linux reported
+the same effective **Peripheral TX 251 B, RX 124 B**, both 2,120 µs,
+on enrollment and reconnect. These limits do not establish a full-length
+encrypted transfer. The plain M1 251-byte exchanges used a different build.
+Bonded reconnect to an advertiser using a local RPA remains open.
+
+Both regular images had the static stack figures above. The local
+deletion build (ELF `dfffa45301ee`) had `_ebss = 0x200022cc`, a 17,716 B
+gap, 3,504 B emitted and 3,520 B disassembled path estimates and a
+3,492 B peak with 14,224 B unused on both boots.
 
 ### Enrollment recovery checks before the keyboard port
 

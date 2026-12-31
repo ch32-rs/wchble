@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T21:49:09+08:00"
+updated_at: "2026-12-31T22:14:01+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -238,10 +238,11 @@ Completed checks apply to the named image and peer. The
   including 32,768 stops with RX armed. Neither fault reproduced. Still
   need peer receipt after naturally lost TX completion and recovery
   after a physical stop failure. Injected LL results do not qualify.
-- [ ] **Secure enrollment and reconnect.** Repeat pairing, reboot, encrypted
-  reconnects and deliberate bond deletion/re-enrollment on the strict store.
-  Capture connection parameter updates and the actual negotiated PHY and
-  lengths. Keep the M1 full-packet results separate.
+- [x] **Secure enrollment and reconnect.** [Strict storage checks](examples/ch592-secure/README.md#strict-store-enrollment-and-reconnect)
+  repeated deletion and LESC enrollment, verified 10/10 encrypted
+  reconnects after reboot and captured connection updates. On LE 1M
+  the Peripheral negotiated TX/RX limits of 251/124 B. GATT used four
+  bytes. The advertiser used its static identity.
 - [ ] **Bonded reconnect to a local RPA.** BlueZ found a name match after
   reset, then timed out without an observed addressed CONNECT_IND. Capture
   initiator HCI and air traces with another Central. Require proof of

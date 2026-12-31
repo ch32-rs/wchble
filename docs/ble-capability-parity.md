@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T21:49:09+08:00"
+updated_at: "2026-12-31T22:14:01+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -254,6 +254,13 @@ provides no MITM protection and ADC entropy quality is unqualified.
   port, the #108 strict-store image restored one bond and rotated local
   addresses without a connection. The recovery injection
   preceded advertising. The ten BlueZ cycles above predate this revision.
+- The [strict-store repeat](../examples/ch592-secure/README.md#strict-store-enrollment-and-reconnect)
+  at `c6e3d66` verified two enrollments after deliberate deletion. The
+  120 s run restored one bond for 10/10 encrypted reconnects, with static
+  advertising and peer RPA resolution. Enrollment changed the interval
+  from 48.75 to 40 ms and the timeout from 420 ms to 2 s. LE 1M TX/RX
+  limits were 251/124 B on the Peripheral. The encrypted GATT test used
+  four bytes. Bonded reconnect to a local RPA is still open.
 
 ### M3 · Peripheral HID keyboard
 
@@ -334,6 +341,8 @@ worst-case bound. Use the per-example logs above for other builds.
 | M2 Secure pairing (`e307b49`) | `0x20003694` | 12,652 | 12,288 | — | — | 9,636 | 3,016 |
 | M2 Secure strict store (#108), no connection | `0x20003694` | 12,652 | 12,288 | 10,976 | 10,992 | 7,972 | 4,680 |
 | Secure rebuilt during M3 (#109) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | — | — |
+| Secure strict enrollment, static identity (30 s) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | 9,300 | 3,352 |
+| Secure strict reconnects (120 s) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | 7,444 | 5,208 |
 | M3 plain HID | `0x20003054` | 14,252 | 11,456 | 6,976 | 6,976 | 6,956 | 7,296 |
 | M3 secure HID, bonded reconnect | `0x20003b1c` | 11,492 | 11,456 | 10,528 | 10,544 | 7,524 | 3,968 |
 | M4 Central, task poll | `0x20003a2c` | 11,732 | 6,144 | 3,056 | 3,056 | 3,052 | 8,680 |
@@ -341,7 +350,7 @@ worst-case bound. Use the per-example logs above for other builds.
 | M4 extended TX | `0x20001f7c` | 18,564 | 8,192 | 7,552 | 7,568 | 6,708 | 11,856 |
 | M4 periodic TX | `0x20002084` | 18,300 | 8,192 | 7,552 | 7,568 | 6,756 | 11,544 |
 
-Both strict-store builds of `ch592-secure` have the same link gap.
+The strict-store radio builds of `ch592-secure` have the same link gap.
 Their static paths include pairing. Moving the single-bond queue into
 the save path in #109 reduced the `main` frame from 4,688 to 4,160 B.
 Subtracting the disassembled estimates from the gap leaves 1,660 B
