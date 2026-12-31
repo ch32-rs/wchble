@@ -483,6 +483,8 @@ pub struct ControlState {
     pub phy_ind_instant: u16,
     pub phy_ind_counter: u16,
     phy_state: PhyState,
+    // Constrain new TX PDUs during the PHY procedure (Core 5.4, B §5.1.10.1).
+    phy_may_tx_1m: bool,
     phy_status: Option<u8>,
     conn_param: ConnParamParams,
     conn_param_state: ConnParamState,
@@ -514,6 +516,7 @@ impl ControlState {
             phy_ind_instant: 0,
             phy_ind_counter: 0,
             phy_state: PhyState::Idle,
+            phy_may_tx_1m: false,
             phy_status: None,
             conn_param: ConnParamParams {
                 interval_min: 0,
@@ -540,6 +543,10 @@ impl ControlState {
         self.phy_state
     }
 
+    pub(super) fn may_switch_tx_to_1m(&self) -> bool {
+        self.phy_busy() && self.phy_may_tx_1m
+    }
+
     pub fn phy_busy(&self) -> bool {
         self.phy_state != PhyState::Idle
     }
@@ -551,6 +558,7 @@ impl ControlState {
         }
         self.phy_pref_tx = tx & 0x03;
         self.phy_pref_rx = rx & 0x03;
+        self.phy_may_tx_1m = self.phy_pref_tx & 1 != 0;
         self.phy_state = PhyState::ReqSent;
         self.phy_req_tx += 1;
         Some(ControlPdu::phy_req(self.phy_pref_tx, self.phy_pref_rx))
@@ -876,6 +884,7 @@ impl ControlState {
                 if self.phy_state == PhyState::ReqSent {
                     self.phy_status = Some(0x2a);
                 }
+                self.phy_may_tx_1m = self.phy_pref_tx & payload[2] & 1 != 0;
                 self.phy_state = PhyState::RspSent;
                 self.phy_rsp_tx += 1;
                 ControlPdu::phy_rsp(self.phy_pref_tx, self.phy_pref_rx)
@@ -925,6 +934,7 @@ impl ControlState {
                     return Ok(ControlAction::None);
                 }
                 self.phy_update_rx += 1;
+                self.phy_may_tx_1m = update.s_to_m == 1;
                 self.phy_state = PhyState::UpdatePending;
                 return Ok(ControlAction::None);
             }

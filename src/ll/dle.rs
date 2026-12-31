@@ -1,7 +1,9 @@
 //! LE Data Length Extension: negotiated per-direction limits and Host ACL
 //! segmentation (Core 5.4, Vol 6, Part B, 4.5.10 and 2.4.2.21).
 
+use super::conn::{phy_octet_us, phy_overhead_us};
 use crate::crypto::BLE_MIC_LEN;
+use crate::rf::PhyMode;
 
 /// Storage ceiling including the MIC. CH592 reserves all 255 on-air
 /// octets so its LL_LENGTH fields can describe 251 plaintext octets.
@@ -30,7 +32,7 @@ pub const LL_LEGACY_PAYLOAD: u16 = 27;
 /// is an air limit, so it is used as-is on encrypted and plaintext links.
 pub const LL_DEFAULT_RX_PAYLOAD: u16 = 31;
 /// `MaxRxTime`/`MaxTxTime` suggested by the specification for 251 octets.
-/// The value is informational here; the radio timing uses `air_time_us`.
+/// Also the local time ceiling for both uncoded PHYs.
 pub const LL_MAX_TIME_US: u16 = 2120;
 /// `MaxRxTime`/`MaxTxTime` floor (Core 5.4 Vol 6 Part B 4.5.10: 0x0148 =
 /// 328 us) and the value suggested for the legacy 27-octet PDU.
@@ -42,11 +44,11 @@ pub const fn air_time_us(octets: u16) -> u16 {
     80 + octets * 8
 }
 
-/// Largest payload field (MIC excluded) whose LE 1M PDU fits `time_us`.
-/// `MaxRxTime`/`MaxTxTime` bound the whole PDU, so a peer may grant many
-/// octets but a short time; both constraints apply (§4.5.10).
-fn payload_for_time(time_us: u16, encrypted: bool) -> u16 {
-    (time_us.saturating_sub(80) / 8).saturating_sub(mic_octets(encrypted))
+/// Both the octet field (excluding MIC) and the time for the entire PDU
+/// (including MIC) constrain transmission. Return the on-air Length field.
+fn air_octets(payload: u16, time_us: u16, phy: PhyMode, encrypted: bool) -> u16 {
+    let by_time = u32::from(time_us).saturating_sub(phy_overhead_us(phy)) / phy_octet_us(phy);
+    (payload + mic_octets(encrypted)).min(by_time as u16)
 }
 
 /// The four fields of `LL_LENGTH_REQ`/`LL_LENGTH_RSP` in wire order.
@@ -265,23 +267,26 @@ impl DataLength {
         }
     }
 
-    /// Effective TX payload on air: the negotiated payload plus the MIC when
-    /// the link is encrypted, capped by the negotiated PDU time.
+    /// On-air TX limit for a fixed LE 1M link.
     pub fn tx_octets(&self, encrypted: bool) -> u16 {
-        let mic = mic_octets(encrypted);
-        let octets = self.tx_payload() + mic;
-        octets.min(payload_for_time(self.tx_time_us(), encrypted) + mic)
+        self.tx_octets_on(PhyMode::Rate1m, encrypted)
     }
 
-    /// Effective RX ceiling on air. 31 until the peer reports what it will
-    /// send, which keeps the observed 28-octet Android PDU valid.
+    /// On-air RX limit for a fixed LE 1M link.
     pub fn rx_octets(&self, encrypted: bool) -> u16 {
+        self.rx_octets_on(PhyMode::Rate1m, encrypted)
+    }
+
+    /// On-air TX limit on the selected uncoded PHY, including any MIC.
+    pub fn tx_octets_on(&self, phy: PhyMode, encrypted: bool) -> u16 {
+        air_octets(self.tx_payload(), self.tx_time_us(), phy, encrypted)
+    }
+
+    /// RX can use a different PHY and start encryption earlier than TX.
+    /// Keep the pre-negotiation Android compatibility window on either PHY.
+    pub fn rx_octets_on(&self, phy: PhyMode, encrypted: bool) -> u16 {
         match self.peer_tx_octets {
-            Some(_) => {
-                let mic = mic_octets(encrypted);
-                let octets = self.rx_payload() + mic;
-                octets.min(payload_for_time(self.rx_time_us(), encrypted) + mic)
-            }
+            Some(_) => air_octets(self.rx_payload(), self.rx_time_us(), phy, encrypted),
             None => LL_DEFAULT_RX_PAYLOAD,
         }
     }
@@ -514,6 +519,58 @@ mod tests {
             .min(LL_MAX_PLAINTEXT as usize) as u16;
         assert_eq!(dle.local_params().max_rx_octets, expected_rx);
         assert_eq!(dle.local_params().max_tx_octets, 27);
+    }
+
+    #[test]
+    fn uncoded_phy_time_limits_respect_mic_and_directional_caps() {
+        use PhyMode::{Rate1m, Rate2m};
+        let mut d = DataLength::new();
+        for phy in [Rate1m, Rate2m] {
+            assert_eq!(d.tx_octets_on(phy, false), 27);
+            assert_eq!(d.tx_octets_on(phy, true), 31);
+            assert_eq!(d.rx_octets_on(phy, false), 31);
+            assert_eq!(d.rx_octets_on(phy, true), 31);
+        }
+        let local = d.local_params();
+        for (time, one, two) in [
+            (328, 31, 71),
+            (1063, 122, 254),
+            (1064, 123, 255),
+            (2120, 255, 255),
+        ] {
+            d.on_peer_length(LengthParams {
+                max_rx_octets: 251,
+                max_rx_time: time,
+                max_tx_octets: 251,
+                max_tx_time: time,
+            });
+            for (phy, air) in [(Rate1m, one), (Rate2m, two)] {
+                for encrypted in [false, true] {
+                    let mic = mic_octets(encrypted);
+                    assert_eq!(
+                        d.tx_octets_on(phy, encrypted),
+                        air.min(local.max_tx_octets + mic)
+                    );
+                    assert_eq!(
+                        d.rx_octets_on(phy, encrypted),
+                        air.min(local.max_rx_octets + mic)
+                    );
+                }
+            }
+        }
+        d.set_local_tx(251, 1064);
+        d.on_peer_length(LengthParams {
+            max_rx_time: 2120,
+            max_tx_time: 328,
+            ..local
+        });
+        assert_eq!(d.tx_time_us(), 1064);
+        assert_eq!(d.rx_time_us(), 328);
+        assert_eq!(
+            d.tx_octets_on(Rate1m, true),
+            123.min(local.max_tx_octets + 4)
+        );
+        assert_eq!(d.rx_octets_on(Rate2m, false), 71.min(local.max_rx_octets));
     }
 
     #[test]

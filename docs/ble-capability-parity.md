@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2027-01-01T00:02:53+08:00"
+updated_at: "2027-01-01T02:45:45+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -89,7 +89,7 @@ claim that every chip has the RAM to hold it in wchble.
 | --- | --- | --- | --- | --- |
 | LE 2M | `Peripheral`, `Central`, `HID_*`, `SpeedTest_*`, `MultiCentPeri` call `GAPRole_UpdatePHY(..., GAP_PHY_BIT_LE_2M, ...)` | Requests 2M after connect; datasheets list 2M for CH585/CH583/CH592/CH595/CH572/V208 | `board-verified` CH585 single link (`x1b-2m`), CH582M (#74) and CH592 Trouble GATT with Linux BlueZ, `code` V208 | Multi-link 2M and ext-adv coexistence still open |
 | LE Coded (500K/125K) | `CH583EVT/EXAM/BLE/LIB/CH58xBLE_LIB.h` exposes Coded; `CH583DS1` lists 500K/125K. No CH585/CH592/V208 example enables it; one CH585 PAwR line is commented out | Vendor library can expose Coded on CH583; official examples do not demonstrate it | **Rejected explicitly** in `set_phy` on CH32V208, CH585 and CH592: a Coded request keeps 1M and never programs coded registers; SoftRunner HCI rejects Coded masks/commands (`HCI_UNSUPPORTED_FEATURE`) | Phase 7 closed as rejection; no Coded board claim |
-| DLE | `CONFIG.h` `BLE_BUFF_MAX_LEN=251` on CH585/CH583/CH592/CH595; `27` on CH573/CH572 | Vendor buffer can hold 251-byte ACL; examples negotiate MTU | `board-verified` DLE path (`src/ll/dle.rs`, `examples/ch32v208-ble --features dle`) | CH592 plain GATT verified at 251 octets on 1M/2M. [Short grants](https://github.com/ch32-rs/wchble/issues/107) open. [CH573](../examples/ch573-trouble-adv/README.md#dle-response-timing) verified at 124 octets with 117-byte GATT values. The CH573 251-octet trial is `SRAM-limited`. Throughput unverified |
+| DLE | `CONFIG.h` `BLE_BUFF_MAX_LEN=251` on CH585/CH583/CH592/CH595; `27` on CH573/CH572 | Vendor buffer can hold 251-byte ACL; examples negotiate MTU | `board-verified` DLE path (`src/ll/dle.rs`, `examples/ch32v208-ble --features dle`) | CH592 plain GATT verified at 251 octets on 1M/2M. [1,064 µs](../examples/ch592-trouble-adv/README.md#short-dle-time-limits) verified across 1M → 2M. [CH573](../examples/ch573-trouble-adv/README.md#dle-response-timing) verified at 124 octets with 117-byte GATT values. The CH573 251-octet trial is `SRAM-limited`. Throughput unverified |
 | CSA #2 | Vendor library uses channel selection algorithm #2; `CONFIG.h` has no explicit switch | Official stack uses CSA #2 by default | `board-verified` CSA #2 (`src/ll/conn.rs`) including [CH592 Peripheral captures](#ch592-evidence) | CH573 on-air CSA #2 remains unverified |
 | Privacy / RPA / FAL | Vendor `GAPBondMgr` + privacy examples; `CONFIG.h` `BLE_SNV` | Bond storage, RPA, filter accept list | `board-verified` on CH585 (`examples/ch585-trouble-gatt --features privacy`) and CH32V208 (`examples/ch32v208-hid-keyboard --features privacy[,rpa-fast\|fal-filter]`, `tools/privacy_run.py`, 2026-12-16; re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix) | [CH592](../examples/ch592-secure/README.md#board-checks) verified local rotation, bonded peer RPA resolution, FAL and [local RPA reconnects](../examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) with a BlueZ active scan refresh. [CH573](../examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering) verified volatile local RPA rotation and connection filtering separately from SMP. The CH32V208 keyboard privacy images omit live HOGP so Android releases the ACL for RPA rotation; non-privacy secure builds keep full HOGP |
 | LE Secure Connections / bonding | Vendor `GAPBondMgr`; HID/ANCS examples pair | LESC, bonding, key storage | `board-verified` (`src/ll/enc.rs`, `examples/ch585-trouble-gatt --features secure`) | [CH592](../examples/ch592-secure/README.md#board-checks) verified Just Works, DataFlash and ten encrypted reconnects with a static advertiser. [CH573 stack audit](../examples/ch573-trouble-adv/README.md#smp-stack-audit) found Trouble LESC and Legacy-enabled SMP `SRAM-limited` before DataFlash, even without GATT. Platform-specific pairing UI still peer-limited |
@@ -199,8 +199,10 @@ notification each occupied 251 LL payload octets. Read responses used
 249. CSA #2 matched 527/527 sampled events on 1M and 680/680 across
 the PHY switch in a separate run. Captures across runs show 148–151 µs
 replies. A separate 1M run logged one late TX and still completed GATT
-and termination. DLE still applies the 1M time conversion on 2M, which can
-limit shorter time grants ([#107](https://github.com/ch32-rs/wchble/issues/107)).
+and termination. With [1,064 µs in each direction](../examples/ch592-trouble-adv/README.md#short-dle-time-limits),
+the controller raised both on-air limits from 123 octets on 1M to 251 on
+2M. Host tests cover the reverse switch, asymmetric PHYs and encrypted
+retransmissions ([#107](https://github.com/ch32-rs/wchble/issues/107)).
 
 - Before the final write checks, the 360 s run completed one initial
   connection and 10/10 reconnects. The sniffer followed eight links.

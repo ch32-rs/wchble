@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-28T21:36:09+08:00"
-updated_at: "2027-01-01T00:02:53+08:00"
+updated_at: "2027-01-01T02:45:45+08:00"
 ---
 
 # WCH BLE / 2.4G MCU Support Matrix
@@ -91,7 +91,7 @@ procedures.
 | LESC security and bonding | `absent` | [`SRAM-limited`](../examples/ch573-trouble-adv/README.md#smp-stack-audit) for Trouble LESC, Legacy-enabled SMP and DataFlash bonding even with global `z` | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | `board-verified` [Just Works, DataFlash, 10/10 encrypted reconnects with static advertiser](../examples/ch592-secure/README.md#board-checks) | `absent` | `board-verified` |
 | Privacy (RPA / FAL) | `absent` | [Volatile local RPA and FAL](../examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering) `board-verified`, bonded resolution unverified | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | `board-verified` local rotation, peer RPA resolution, FAL and [local RPA reconnects](../examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) with BlueZ active scan refresh | `absent` | `board-verified` |
 | LE 2M connection | `absent` | `N/A` | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | `board-verified` plain Peripheral | `absent` | `board-verified` |
-| DLE / CSA #2 | `absent` | [124-octet DLE with prefetch](../examples/ch573-trouble-adv/README.md#dle-response-timing) `board-verified`, 251 octets `SRAM-limited`, CSA #2 unverified | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | `board-verified` 251 octets and CSA #2 on plain Peripheral. [Short time grants](https://github.com/ch32-rs/wchble/issues/107) open | `absent` | `board-verified` |
+| DLE / CSA #2 | `absent` | [124-octet DLE with prefetch](../examples/ch573-trouble-adv/README.md#dle-response-timing) `board-verified`, 251 octets `SRAM-limited`, CSA #2 unverified | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | `board-verified` 251 octets and CSA #2 on plain Peripheral. [1,064 µs per direction](../examples/ch592-trouble-adv/README.md#short-dle-time-limits) on 1M → 2M | `absent` | `board-verified` |
 | Central role | `absent` | [Single-link 1M GATT client](../examples/ch573-central/README.md) `board-verified` | `board-verified` (#76) | Deferred (shares `ch583`) | `board-verified` | `board-verified` [one LE 1M GATT client link by address](../examples/ch592-central/README.md), CSA #1 | `absent` | `board-verified` |
 | Dual role / multi-link | `absent` | `absent` | `absent` (`SRAM-limited` for 1P+1C, #79) | Deferred (shares `ch583`) | 1P+1C `board-verified`; 1P+3C `host-tested`, `peer-limited` | [1P+1C](../examples/ch592-central/README.md#concurrent-1p1c) `board-verified` with Linux BlueZ first and CH582M second. Two of six resets passed the zero-late gate. Four links disabled | `absent` | 1P+1C `board-verified`; 1P+3C `SRAM-limited` |
 | Extended / periodic advertising | `absent` | `N/A` | `board-verified` (#75) | Deferred (shares `ch583`) | `board-verified` | `board-verified` [one set, common AUX and periodic TX](../examples/ch592-ext-adv/README.md) on 1M/2M secondary. Final SyncInfo [budget gap](../BACKLOG.md#ch592-review-follow-ups) | `absent` | `board-verified` |

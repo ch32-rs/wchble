@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2027-01-01T00:02:53+08:00"
+updated_at: "2027-01-01T02:45:45+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -578,7 +578,8 @@ need, hardware or size scheme unblocks them.
 These checks are non-blocking for the documentation milestone.
 
 - **M1.** [Issue #107](https://github.com/ch32-rs/wchble/issues/107)
-  tracks direction-specific DLE time limits across PHY changes. Add full
+  has [1,064 µs board results](examples/ch592-trouble-adv/README.md#short-dle-time-limits)
+  and Host tests for asymmetric PHY changes and encrypted retries. Add full
   4-byte and 244-byte inverted Write Commands to the existing short-command
   tests. Require unchanged read-back and success counts, no notification
   and no ATT response on air.

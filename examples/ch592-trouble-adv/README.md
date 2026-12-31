@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2026-12-31T22:00:36+08:00"
+updated_at: "2027-01-01T02:45:45+08:00"
 ---
 
 # ch592-trouble-adv
@@ -164,7 +164,7 @@ from the exact ELF. Require `P5STATS[0] == 3` before accepting counters
 
 | Symbol | Word indices |
 | --- | --- |
-| `P5STATS` | 7 last HCI failure, 40 allowed scan requests, 41 completed responses, 42 unconfirmed responses, 43 late responses, 44 other response errors, 64 accepts, 65 skipped events, 66 CSA algorithm, 67/68 TX/RX PHY, 69/70 negotiated octets, 71/72 largest LL payloads, 73 elapsed µs. Words 66–72 describe the last link. |
+| `P5STATS` | 7 last HCI failure, 40 allowed scan requests, 41 completed responses, 42 unconfirmed responses, 43 late responses, 44 other response errors, 64 accepts, 65 skipped events, 66 CSA algorithm, 67/68 TX/RX PHY, 69/70 effective TX/RX on-air limits, 71/72 largest LL payloads, 73 elapsed µs. Words 66–72 describe the last link. |
 | `GATTSTATS` | 0 reads, 1 writes, 2 notifications queued, 3 other ATT, 4 last value or length, 5 disconnects, 6 errors, 7 last four reason codes (newest in low byte) |
 | `LINKSTATS` | 16 events, 19 late TX, 20 TX errors, 24 duplicates, 25 retransmissions, 28 termination ACKs, 29 supervision timeouts, 31 RX backpressure, 37 last close reason, 62 unconfirmed TX, 63 bridge failures |
 
@@ -490,6 +490,36 @@ Check the initial values separately in the client log.
 All six snapshots reached stage 3 with the same 8,832 B painted peak
 and 3,492 B remaining as the Linux runs.
 
+### Short DLE time limits
+
+For [#107](https://github.com/ch32-rs/wchble/issues/107), a diagnostic
+`short-run,dle` build (ELF SHA-256 prefix `607114fb5946`) set both
+`local_tx_time` and `local_rx_time` in `DataLength::new` to 1,064 µs.
+The normal build still offers 2,120 µs. To repeat, log the effective
+`tx_time`, `rx_time`, `tx_octets` and `rx_octets` from the link snapshot
+after the length exchange on 1M and again on 2M. Preserve the 1M sample
+before the PHY switch.
+
+The controller reported 1,064 µs in each direction. Both limits started at
+123 octets on 1M and reached 251 on 2M. At 1M, `80 + 8 × 123 = 1,064 µs`.
+At 2M, `44 + 4 × 255 = 1,064 µs` leaves room for 251 data octets plus a
+four-octet MIC if encrypted. A 244-byte write and notification
+each fit in one LL PDU. The last link recorded 251 octets as the largest
+payload in each direction. These measurements come from BlueZ and parked
+SRAM counters without an independent sniffer capture.
+
+- Two runs with `--dle --check-lengths --wait-close 40` each passed the
+  invalid-write checks, five reads, one write and one notification. Each
+  ended with local reason `0x16` and one termination ACK.
+- A separate `--dle --cycles 4` run passed the initial connection and
+  three reconnects. All four writes, notifications and read-backs matched.
+
+An earlier diagnostic build hit one supervision timeout during the
+invalid-write checks. The cause is unknown. All three runs on the image
+above reached stage 3 with zero supervision timeouts, late TX, TX errors
+or Host errors. The 2M → 1M, asymmetric PHY and encrypted retry cases
+are covered by Host tests.
+
 ### V4C startup regression
 
 On 2026-12-31 the `short-run,dle` image (ELF SHA-256 prefix `c8c9bc0c395c`)
@@ -560,8 +590,7 @@ build also passed two cycles after the change.
 ### Earlier peripheral measurements
 
 The following runs used the images before the length check.
-The captured DLE exchanges used 2,120 µs in both directions. Shorter LE 2M
-time grants are tracked in [#107](https://github.com/ch32-rs/wchble/issues/107).
+The captured DLE exchanges used 2,120 µs in both directions.
 
 The four-byte image passed two
 connect/read/write/notify/read-back/disconnect cycles. A 360 s DLE run
