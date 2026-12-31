@@ -21,6 +21,8 @@ use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
+#[path = "../../ch592-common/startup.rs"]
+mod startup;
 mod upper;
 
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
@@ -33,6 +35,12 @@ static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 60 };
 #[no_mangle]
 static mut STATS: [u32; 65] = [0; 65];
+// Schema 2 reserves stage 3 for a completed, radio-idle run.
+const STAGE_INIT: u32 = 1;
+const STAGE_ADVERTISING: u32 = 2;
+const STAGE_DONE: u32 = 3;
+const STAGE_CONNECTED: u32 = 4;
+
 const TRACE_HEAD_ROWS: usize = 16;
 const TRACE_TAIL_ROWS: usize = 16;
 const TRACE_ROWS: usize = TRACE_HEAD_ROWS + TRACE_TAIL_ROWS;
@@ -369,7 +377,7 @@ fn run_connection(
     let mut host = P3Host { clock };
     let mut session = Session::new(params, false, end, began, [0; 12], P3_FEATURES);
     radio.set_aa_crc(params.access_addr, params.crc_init);
-    put(2, 3);
+    put(2, STAGE_CONNECTED);
     put(37, 0);
     // A late entry must not wrap the budget into a near-2^32 us window.
     if reached(began, finish) {
@@ -378,7 +386,7 @@ fn run_connection(
             put(2, 0xee);
             park();
         }
-        put(2, 2);
+        put(2, STAGE_ADVERTISING);
         return;
     }
     // Reserve one T_terminate before the run limit. The peer sees 0x13 and
@@ -397,7 +405,7 @@ fn run_connection(
         match unsafe { link::step_budget(&mut session, &mut host, radio, clock, rx, tx, finish) } {
             Control::Continue => {}
             Control::Closed(_) | Control::Reset => {
-                put(2, 2);
+                put(2, STAGE_ADVERTISING);
                 return;
             }
             Control::Finish => {
@@ -407,7 +415,7 @@ fn run_connection(
                     put(2, 0xee);
                     park();
                 }
-                put(2, 2);
+                put(2, STAGE_ADVERTISING);
                 return;
             }
             Control::StopTimeout => {
@@ -449,13 +457,9 @@ fn advertise(
                 continue;
             }
             inc(4);
-            let Some(packet) = receive_adv(
-                radio,
-                clock,
-                rx,
-                clock.now_us().wrapping_add(600),
-                finish,
-            ) else {
+            let Some(packet) =
+                receive_adv(radio, clock, rx, clock.now_us().wrapping_add(600), finish)
+            else {
                 continue;
             };
             let pdu = &rx.0[..packet.len];
@@ -525,6 +529,8 @@ fn advertise(
 
 #[entry]
 fn main() -> ! {
+    // SAFETY: first operation at entry, before HAL init or interrupts.
+    unsafe { startup::startup() };
     let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
     // HSE/PLL nominal is more accurate than the RC-referenced delay estimate.
     let hz = hal::rcc::clocks().sysclk.0;
@@ -533,8 +539,8 @@ fn main() -> ! {
         rate: TickRate::new(hz).unwrap(),
     };
     put(0, 0x4335_3932);
-    put(1, 1);
-    put(2, 1);
+    put(1, 2);
+    put(2, STAGE_INIT);
     put(35, hz);
     let scratch = SCRATCH.init(DmaBuf::zeroed());
     let rx = RX.init(DmaBuf::zeroed());
@@ -564,14 +570,16 @@ fn main() -> ! {
     let budget = *core::hint::black_box(&RUN_SECONDS) * 1_000_000;
     let started = clock.now_us();
     let finish = started.wrapping_add(budget);
-    put(2, 2);
+    put(2, STAGE_ADVERTISING);
     // advDelay (Core 5.4 Vol 6 Part B 4.4.2.2.1): 0-10 ms per event, from a
     // xorshift seeded by the clock; the interval counts from the event start.
-    advertise(&mut radio, &clock, &adv, adv_buf, adv_len, rx, data_buf, finish);
+    advertise(
+        &mut radio, &clock, &adv, adv_buf, adv_len, rx, data_buf, finish,
+    );
     stop(&mut radio, &clock);
     put(32, clock.now_us().wrapping_sub(started));
     put(33, reg(LLE_BASE, lle::CMD));
     put(34, reg(LLE_BASE, lle::MODE));
-    put(2, 9);
+    put(2, STAGE_DONE);
     park();
 }

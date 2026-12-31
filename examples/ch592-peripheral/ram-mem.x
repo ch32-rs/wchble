@@ -12,7 +12,7 @@ SECTIONS
 }
 INSERT AFTER .highcode;
 
-/* opt-level=s. Measured connection frames sum to 4288 bytes; require 6 KiB.
+/* Keep at least 6 KiB for the stack above the 32-row trace.
  * build.rs passes this script before link.x. LLD resolves _ebss and
  * _stack_start from link.x when it evaluates the ASSERT. */
 ASSERT(_stack_start - _ebss >= 6144, "CH592 peripheral SRAM gap below 6 KiB");
