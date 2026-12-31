@@ -1682,7 +1682,7 @@ impl SoftRunner {
                 return;
             }
             // LE Read Maximum Data Length. The fields are payload octets, so
-            // the 251-octet air ceiling minus the MIC is what we can grant.
+            // the configured air ceiling minus the MIC is what we can grant.
             0x202f if params.is_empty() => {
                 let octets = LL_MAX_PLAINTEXT.to_le_bytes();
                 let time = LL_MAX_TIME_US.to_le_bytes();

@@ -83,7 +83,7 @@ controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:emb
 # controller command slots 4->2. Not for throughput tests.
 small-ram = []
 # Keep the small HCI rings while placing the LL/RF/HCI response path in
-# `.highcode` RAM. CH582/CH583 only; other small-RAM builds stay unchanged.
+# `.highcode` RAM. CH582/CH583 and CH592 only; other small-RAM builds stay unchanged.
 small-ram-highcode = ["small-ram"]
 # Also place `receive_adv` in `.highcode` SRAM on CH582/CH583 when SRAM
 # headroom permits (e.g. `ch582-hid-keyboard` with `hci-packet-128`).

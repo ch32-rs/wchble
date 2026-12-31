@@ -17,7 +17,7 @@ pub struct AclFragment {
     pub len: u16,
 }
 
-/// Storage limit including the MIC (251 octets by default, 128 with
+/// Storage limit including the MIC (255 octets on CH592, 251 by default, 128 with
 /// `ch573-dle`, 31 with
 /// `ch573-legacy-ll`). [`LinkSequence::set_max_payloads`] applies the
 /// negotiated per-link limits within this bound.
@@ -396,7 +396,7 @@ mod tests {
         );
 
         const LIMIT: usize = MAX_LEGACY_PAYLOAD;
-        link.set_max_payloads(251, 251);
+        link.set_max_payloads(LL_MAX_PAYLOAD, LL_MAX_PAYLOAD);
         assert_eq!(link.tx_max_payload(), LIMIT as u16);
         assert_eq!(
             link.on_rx(2, &[1; LIMIT], true, true).status,

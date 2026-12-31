@@ -12,6 +12,6 @@ SECTIONS
 }
 INSERT AFTER .highcode;
 
-/* opt-level=s. The Host static area is larger than the peripheral's; keep
- * 6 KiB between _ebss and the stack. The gap is not a measured stack peak. */
-ASSERT(_stack_start - _ebss >= 6144, "CH592 Host SRAM gap below 6 KiB");
+/* Leave space for the pinned Host future and nested HCI dispatch.
+ * Recheck emitted stack frames and the painted stack after profile changes. */
+ASSERT(_stack_start - _ebss >= 11264, "CH592 Host SRAM gap below 11 KiB");

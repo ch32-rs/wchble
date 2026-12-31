@@ -120,6 +120,12 @@ jobs:
             features: long-run
           - example: ch592-trouble-adv
             trouble: true
+          - example: ch592-trouble-adv
+            trouble: true
+            features: dle,hold-1800
+          - example: ch592-trouble-adv
+            trouble: true
+            features: dle,phy-peer,short-run
           - example: ch592-ext-scan
           - example: ch592-ext-scan
             features: sync

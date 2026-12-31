@@ -901,6 +901,8 @@ mod tests {
                 31
             } else if cfg!(feature = "ch573-dle") {
                 128
+            } else if cfg!(feature = "ch592") {
+                255
             } else {
                 251
             }

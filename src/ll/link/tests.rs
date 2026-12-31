@@ -915,7 +915,7 @@ fn bad_crc_is_not_acknowledged_and_the_valid_retransmission_is() {
 #[test]
 fn oversize_crc_ok_frame_is_refused_and_never_establishes() {
     let mut h = Harness::new();
-    // Length 252 exceeds the 251-octet encrypted maximum.
+    // Length 252 exceeds the 251-octet plaintext maximum.
     let mut frame = std::vec![0x01, 252];
     frame.extend_from_slice(&[0u8; 252]);
     h.radio.push(FakeRadio::frame(frame));
@@ -1224,7 +1224,7 @@ fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
         let mut arm = [0; 2];
         // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
         let result = unsafe {
-            receive(
+            receive_window(
                 &mut h.radio,
                 &h.clock,
                 &mut h.host,
@@ -1233,6 +1233,8 @@ fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
                 FINISH,
                 64,
                 &mut arm,
+                false,
+                usize::from(crate::ll::dle::MAX_LENGTH_FIELD),
             )
         };
         match result {
@@ -1271,6 +1273,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
                 64,
                 &mut arm,
                 true,
+                usize::from(crate::ll::dle::MAX_LENGTH_FIELD),
             )
         };
         assert!(matches!(result, RxResult::Missed), "air_len {air_len}");
@@ -1296,6 +1299,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
             64,
             &mut arm,
             true,
+            usize::from(crate::ll::dle::MAX_LENGTH_FIELD),
         )
     };
     assert!(matches!(result, RxResult::Stopped));
@@ -1402,16 +1406,20 @@ fn bad_crc_retransmits_the_outstanding_pdu_and_acks_only_once() {
     assert_eq!(h.host.acked, std::vec![tag]);
 }
 
-#[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+#[cfg(all(
+    any(feature = "ch573-dle", feature = "ch592"),
+    not(feature = "ch573-legacy-ll")
+))]
 #[test]
 fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
     let mut h = Harness::new_at(u32::MAX - 500);
     let tag = crate::hci::connection::test_tag(0, 1, 8);
     let mut acl = queued_data_acl(tag);
-    acl.len = 124;
-    acl.bytes[..124].fill(0x5a);
+    const LEN: usize = crate::ll::dle::LL_MAX_PLAINTEXT as usize;
+    acl.len = LEN;
+    acl.bytes[..LEN].fill(0x5a);
     h.host.acl_tx.push_back(acl);
-    h.session.link.set_max_payloads(124, 124);
+    h.session.link.set_max_payloads(LEN as u16, LEN as u16);
 
     // No RX means the only opportunity to stage is before the window.
     h.radio.push(FakeRadio::missed());
@@ -1423,7 +1431,7 @@ fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
     h.radio.push(FakeRadio::frame(empty_with(false, false)));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
-    assert_eq!(&h.radio.sent[0][2..], &[0x5a; 124]);
+    assert_eq!(&h.radio.sent[0][2..], &[0x5a; LEN]);
     assert!(h.host.acked.is_empty());
     assert_eq!(h.host.diag_tx.len(), 1);
 
@@ -1433,7 +1441,10 @@ fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
     assert_eq!(h.host.acked, std::vec![tag]);
 }
 
-#[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+#[cfg(all(
+    any(feature = "ch573-dle", feature = "ch592"),
+    not(feature = "ch573-legacy-ll")
+))]
 #[test]
 fn dle_prefetch_skips_short_guards_and_encryption_capable_sessions() {
     for encrypted in [false, true] {
@@ -2583,6 +2594,51 @@ fn a_crc_error_retransmission_closes_a_pending_terminate() {
         .push(FakeRadio::bad_frame(std::vec![0x03, 2, 0x02, 0x13]));
     assert_eq!(h.event(FINISH), EventEnd::Close(0x13));
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+}
+
+#[cfg(all(feature = "ch592", not(hci_packet_128)))]
+#[test]
+fn ch592_full_dle_receives_251_octets_with_or_without_a_mic() {
+    for encrypted in [false, true] {
+        let mut h = Harness::new_at(u32::MAX - 500);
+        let plaintext = [0x5a; 251];
+        let header = peer_header(2, false, false);
+        let mut frame = std::vec![header, 251];
+        if encrypted {
+            let key = SessionKey::from_parts(&[1; 16], &[2; 8], &[3; 8], &[4; 4], &[5; 4]);
+            let aes = Aes128::new(key.key());
+            let mut peer = Encryption::new(key.clone(), EncRole::Central, aes);
+            peer.enable_tx();
+            let mut local =
+                Encryption::new(key.clone(), EncRole::Peripheral, Aes128::new(key.key()));
+            local.enable_rx();
+            local.enable_tx();
+            h.session.enc = Some(local);
+            h.session.enc_active = true;
+            h.session.rx_encrypted = true;
+            let mut wire = [0; MAX_ENCRYPTED];
+            frame[1] = peer.encrypt(header, &plaintext, &mut wire).unwrap() as u8;
+            frame.extend_from_slice(&wire);
+            assert_eq!(frame[1], 255);
+        } else {
+            frame.extend_from_slice(&plaintext);
+        }
+        let length = &mut h.session.control.data_length;
+        let params = length.local_params();
+        assert_eq!((params.max_tx_octets, params.max_rx_octets), (251, 251));
+        length.on_peer_length(params);
+        h.session.apply_data_length(&mut h.host);
+        h.radio.push(FakeRadio::frame(frame));
+        h.radio.push(FakeRadio::missed());
+        for _ in 0..10 {
+            assert_eq!(h.step(FINISH), Control::Continue);
+            if !h.host.acl_rx.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(h.host.acl_rx, std::vec![(2, plaintext.to_vec())]);
+        assert_eq!(h.host.stats[STAT_INVALID_PDU], 0);
+    }
 }
 
 #[test]

@@ -43,16 +43,16 @@ The CH592 board was re-checked on 2026-12-22 with `probe-rs info`
 and LED/button pins are not yet recorded. An older probe assignment
 now maps to CH585.
 
-- **CH592 support status (2026-12-28):** LE 1M Trouble Host GATT in
+- **CH592 support status (2026-12-31):** LE 1M Trouble Host GATT in
   `examples/ch592-trouble-adv` is board-verified with a CH585 central and
   Android (PR #67, `b317f58`). Passive extended scan, AUX follow and periodic
   sync on 1M/2M secondary are board-verified (PR #70). RF smoke and the
   connect-only peripheral remain board-verified with the residuals below.
-  Still open for Basic Peripheral: reconnect count, 30-minute Host budget,
-  peer receipt after a naturally lost TX completion, failed stops, and
-  connect-only peripheral connection-event items. Unverified for Secure /
-  Central: LE 2M connection (`code`), DLE, security/privacy, central role;
-  dual role is not enabled. See `examples/ch592-trouble-adv/README.md` and
+  Linux BlueZ verified 1M/2M GATT, 251-octet DLE, CSA #2 and 10/10
+  reconnects, a 1,800 s connected hold and recovery from injected RX loss.
+  The connect-only example has separate residuals below. Natural TX
+  completion loss, failed stops, security/privacy and Central remain
+  unverified. Concurrent dual role is disabled. See `examples/ch592-trouble-adv/README.md` and
   `examples/ch592-ext-scan/README.md`.
 - **CH582M / CH583 status (2026-12-30).**
   - **Stage 0/1 (PR #68, PR #74):** `examples/ch582-peripheral` and
@@ -202,10 +202,11 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   from an earlier image; most events were empty in the 2026-12-25 run; the
   run-limit terminate has not closed a board connection. See
   `examples/ch592-peripheral/README.md`.
-- [ ] **Basic Peripheral gaps on the Trouble Host image.** Reconnect count,
-  30-minute Host budget, peer receipt after a naturally lost TX completion,
-  and failed stops remain unverified on
-  `examples/ch592-trouble-adv` (LE 1M GATT board-verified in PR #67).
+- [x] **Trouble Host peripheral.** [CH592 measurements](examples/ch592-trouble-adv/README.md#peripheral-measurements)
+  cover LE 1M/2M, 251-octet DLE, CSA #2, ten consecutive reconnects,
+  a 1,800 s hold and supervision timeout recovery after injected RX loss.
+- [ ] **Hardware fault coverage.** Peer receipt after a naturally lost TX
+  completion and recovery from a physical stop failure remain unverified.
 
 ### CH582M (CH583M deferred)
 
@@ -481,7 +482,8 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
   central short-run; CP dual-role (pre-split); extended scan/sync/adv; DTM;
   encrypted HID keyboard.
 - **CH592:** RF smoke; connect-only peripheral (with residuals); LE 1M Trouble
-  GATT (PR #67); extended scan + periodic sync (PR #70).
+  GATT (PR #67), 2M, DLE, CSA #2 and reconnects with Linux BlueZ, extended
+  scan + periodic sync (PR #70).
 - **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
   251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);
   Central GATT (PR #76); Peripheral HID keyboard (PR #78); 2-slot control FIFO

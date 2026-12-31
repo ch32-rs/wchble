@@ -504,6 +504,7 @@ impl Ch592Radio {
     /// optional: on silicon the `0x20000` bit only clears with **bit 17** of
     /// the guard register cleared (`fence.i` between). V208 shadows its
     /// `0x2000` arm bit with guard bit 13; CH592's arm bit moved to bit 17.
+    #[cfg_attr(small_ram_highcode, link_section = ".highcode")]
     fn set_phy_tx_mode(&mut self, mode: PhyMode, window_half_us: u32, clear: u32) {
         let is_2m = matches!(mode, PhyMode::Rate2m);
         if is_2m {
@@ -563,6 +564,7 @@ impl Ch592Radio {
 
     /// Complete the automatic RX-to-TX turnaround (`ll_slave_process`).
     /// The RX command stays live. The caller holds `frame` until the LLE stops.
+    #[cfg_attr(small_ram_highcode, inline(always))]
     unsafe fn respond_link<T: InstantUs>(
         &mut self,
         clock: &T,
@@ -800,6 +802,8 @@ ch58x_common! {
         (for_response && self.channel < 37) || self.stop(clock)
     }
 
+    #[cfg_attr(small_ram_highcode, link_section = ".highcode")]
+    #[cfg_attr(small_ram_highcode, inline(never))]
     unsafe fn respond<T: InstantUs>(
         &mut self,
         clock: &T,

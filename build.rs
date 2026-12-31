@@ -26,7 +26,7 @@ fn main() {
     let ch573 = feature("CARGO_FEATURE_CH573");
     let ch583 = feature("CARGO_FEATURE_CH583");
     let ch592 = feature("CARGO_FEATURE_CH592");
-    let small_ram_highcode = feature("CARGO_FEATURE_SMALL_RAM_HIGHCODE") && ch583;
+    let small_ram_highcode = feature("CARGO_FEATURE_SMALL_RAM_HIGHCODE") && (ch583 || ch592);
 
     // CH573 `small-ram` on device, or an explicit opt-in.
     if (small_ram && ch573) || feature("CARGO_FEATURE_HCI_PACKET_128") {

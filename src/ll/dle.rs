@@ -3,12 +3,10 @@
 
 use crate::crypto::BLE_MIC_LEN;
 
-/// Largest payload field an `LL_LENGTH_REQ`/`LL_LENGTH_RSP` may carry
-/// (Core 5.4, Vol 6, Part B, §4.5.10). The MIC is a separate on-air field,
-/// so an encrypted PDU may reach 255 octets on air; this controller keeps
-/// its air ceiling at 251 and therefore advertises `LL_MAX_PLAINTEXT`.
+/// Storage ceiling including the MIC. CH592 reserves all 255 on-air
+/// octets so its LL_LENGTH fields can describe 251 plaintext octets.
 #[cfg(not(any(feature = "ch573-legacy-ll", feature = "ch573-dle")))]
-pub const LL_MAX_PAYLOAD: u16 = 251;
+pub const LL_MAX_PAYLOAD: u16 = if cfg!(feature = "ch592") { 255 } else { 251 };
 /// Cap both directions to one Host ACL payload plus MIC storage.
 #[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
 pub const LL_MAX_PAYLOAD: u16 =
@@ -19,6 +17,12 @@ pub const LL_MAX_PAYLOAD: u16 = LL_LEGACY_PAYLOAD + BLE_MIC_LEN as u16;
 /// Largest payload this controller receives or sends inside one LL PDU:
 /// subtract the MIC before advertising the octet fields.
 pub const LL_MAX_PLAINTEXT: u16 = LL_MAX_PAYLOAD - BLE_MIC_LEN as u16;
+/// The octet fields in LL_LENGTH_REQ/RSP never include the MIC.
+pub(super) const MAX_LENGTH_FIELD: u16 = if LL_MAX_PAYLOAD > 251 {
+    251
+} else {
+    LL_MAX_PAYLOAD
+};
 /// Legacy payload of a data PDU, MIC excluded.
 pub const LL_LEGACY_PAYLOAD: u16 = 27;
 /// On-air receive ceiling before DLE: one 24-octet Host fragment plus MIC,
@@ -61,9 +65,9 @@ impl LengthParams {
     #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub const fn clamped(self) -> Self {
         Self {
-            max_rx_octets: clamp(self.max_rx_octets, LL_LEGACY_PAYLOAD, LL_MAX_PAYLOAD),
+            max_rx_octets: clamp(self.max_rx_octets, LL_LEGACY_PAYLOAD, MAX_LENGTH_FIELD),
             max_rx_time: clamp(self.max_rx_time, LL_LEGACY_TIME_US, LL_MAX_TIME_US),
-            max_tx_octets: clamp(self.max_tx_octets, LL_LEGACY_PAYLOAD, LL_MAX_PAYLOAD),
+            max_tx_octets: clamp(self.max_tx_octets, LL_LEGACY_PAYLOAD, MAX_LENGTH_FIELD),
             max_tx_time: clamp(self.max_tx_time, LL_LEGACY_TIME_US, LL_MAX_TIME_US),
         }
     }
@@ -401,7 +405,7 @@ mod tests {
             max_tx_time: 60000,
         }
         .clamped();
-        assert_eq!(clamped.max_rx_octets, LL_MAX_PAYLOAD);
+        assert_eq!(clamped.max_rx_octets, MAX_LENGTH_FIELD);
         assert_eq!(clamped.max_rx_time, LL_LEGACY_TIME_US);
         assert_eq!(clamped.max_tx_octets, 27);
         assert_eq!(clamped.max_tx_time, 2120);
@@ -529,9 +533,9 @@ mod tests {
         assert_eq!(dle.rx_octets(true), 31);
         // 2120 us admits 255 octets on air, so the octet field decides.
         dle.on_peer_length(LengthParams {
-            max_rx_octets: 247,
+            max_rx_octets: 251,
             max_rx_time: 2120,
-            max_tx_octets: 247,
+            max_tx_octets: 251,
             max_tx_time: 2120,
         });
         assert_eq!(dle.tx_octets(false), LL_MAX_PLAINTEXT);
