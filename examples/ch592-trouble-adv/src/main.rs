@@ -280,6 +280,7 @@ async fn advertise_task(
                                 GattConnectionEvent::Gatt { event } => {
                                     let mut pending_read = false;
                                     let mut pending_write = None;
+                                    let mut reject_length = false;
                                     match &event {
                                         GattEvent::Read(read) if read.handle() == value.handle => {
                                             pending_read = true;
@@ -287,19 +288,28 @@ async fn advertise_task(
                                         GattEvent::Write(write)
                                             if write.handle() == value.handle =>
                                         {
-                                            pending_write = Some((
-                                                write.validate(0, SIZE).is_ok(),
-                                                write.value(value).ok(),
-                                            ));
+                                            // Trouble accepts short arrays and pads the typed
+                                            // value. Reject before committing to the attribute.
+                                            reject_length = write.with_data(|offset, data| {
+                                                offset != 0 || data.len() != SIZE
+                                            });
+                                            if !reject_length {
+                                                pending_write = write.value(value).ok();
+                                            }
                                         }
                                         _ => {}
                                     }
-                                    match event.accept() {
+                                    let response = if reject_length {
+                                        event.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
+                                    } else {
+                                        event.accept()
+                                    };
+                                    match response {
                                         Ok(reply) => {
                                             reply.send().await;
                                             if pending_read {
                                                 gatt_add(0);
-                                            } else if let Some((true, Some(v))) = pending_write {
+                                            } else if let Some(v) = pending_write {
                                                 gatt_add(1);
                                                 #[cfg(not(feature = "dle"))]
                                                 gatt_stat(4, v);

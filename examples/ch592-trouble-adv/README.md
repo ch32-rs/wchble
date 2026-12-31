@@ -42,6 +42,7 @@ budget is 120 s. Select one duration per build.
 | Features | Budget | Purpose |
 | --- | ---: | --- |
 | `short-run` | 30 s | Quick check of the original four-byte value |
+| `short-run,dle` | 30 s | Check fixed-length writes and notifications |
 | `short-run,dle,phy-peer` | 30 s | Long GATT values, peer selects the PHY |
 | `long-run,dle` | 360 s | Initial connection and ten reconnects |
 | `long-run-1800,dle` | 1,800 s | Fixed Host budget including advertising |
@@ -53,16 +54,27 @@ at `0x2a` (little-endian u32). `dle` changes it to 244 zero bytes. With ATT
 MTU 247, a Write Request or notification then occupies 251 LL payload
 octets including the L2CAP and ATT headers. A Read Response occupies 249.
 The controller reserves four additional octets for a possible MIC.
+The value has a fixed length of 4 bytes by default or 244 bytes with
+`dle`. A Write Request of any other size returns ATT error `0x0D` before
+the value changes. Queued writes are disabled, so Prepare Write returns
+`0x06`. Use ATT MTU 247 for the full-length write and notification.
+Rejected writes leave the last value, successful write count and
+notification count unchanged.
 
 For Linux BlueZ, install Bleak and set `ADDRESS` to the example random-static
-address defined by `RAND_ADDR` in little-endian byte order. Start each test
+address. `RAND_ADDR` stores the six bytes in little-endian order. Reverse
+the array and format each byte as two hex digits separated by colons for
+BlueZ. The script only normalizes letter case. Start each test
 after a fresh reset of the matching firmware. For example, build with
 `cargo build --locked --release --features long-run,dle`, flash it and run
-the first command. Use `hold-1800,dle` for the second.
+the first command. Use `hold-1800,dle` for the second. The third requires
+`short-run,dle`, Bleak 3.0 or newer and BlueZ with `AcquireNotify` so
+read responses do not appear as notifications.
 
 ```sh
 python3 tools/reconnect.py --address "$ADDRESS" --dle --cycles 11
 python3 tools/reconnect.py --address "$ADDRESS" --dle --hold 1800 --wait-close 45
+python3 tools/reconnect.py --address "$ADDRESS" --dle --check-lengths --wait-close 40
 ```
 
 The client verifies the previous value on each connection, subscribes,
@@ -82,11 +94,41 @@ from the exact ELF. Require `P5STATS[0] == 3` before accepting counters
 | --- | --- |
 | `P5STATS` | 7 last HCI failure, 64 accepts, 65 skipped events, 66 CSA algorithm, 67/68 TX/RX PHY, 69/70 negotiated octets, 71/72 largest LL payloads, 73 elapsed µs. Words 66–72 describe the last link. |
 | `GATTSTATS` | 0 reads, 1 writes, 2 notifications queued, 3 other ATT, 4 last value or length, 5 disconnects, 6 errors, 7 last four reason codes (newest in low byte) |
-| `LINKSTATS` | 16 events, 19 late TX, 20 TX errors, 24 duplicates, 25 retransmissions, 29 supervision timeouts, 31 RX backpressure, 37 last close reason, 62 unconfirmed TX, 63 bridge failures |
+| `LINKSTATS` | 16 events, 19 late TX, 20 TX errors, 24 duplicates, 25 retransmissions, 28 termination ACKs, 29 supervision timeouts, 31 RX backpressure, 37 last close reason, 62 unconfirmed TX, 63 bridge failures |
+
+`--wait-close` only waits for the disconnect callback. For a single-link
+hold, also require a local Host reason of `0x16` (low byte of
+`GATTSTATS[7]`), one termination ACK (`LINKSTATS[28]`) and zero supervision
+timeouts (`LINKSTATS[29]`).
 
 ## Peripheral measurements
 
-CH592 board and Linux BlueZ, unencrypted. The four-byte image passed two
+CH592 board and Linux BlueZ, unencrypted. With the fixed-length check,
+`short-run,dle` accepted a 244-byte write and sent one matching notification.
+BlueZ received `0x0D` for a 3-byte Write Request and `0x06` for the Prepare
+Write used for 245 bytes. Both read-backs retained the full pattern. At
+stage 3 the board reported four reads, one write, one notification, last
+length 244 and zero Host errors. The Host saw `0x16` with one termination
+ACK and no supervision timeout.
+
+In a separate two-connection run of the same image, the sniffer captured
+two 251-byte Write Requests, two 251-byte notifications and eight 249-byte
+Read Responses on LE 2M. The board counted two writes and two notifications.
+CSA #2 matched 207/207 captured events. Peripheral replies measured 149–151 µs.
+
+With `phy-peer` on LE 1M, the same length check produced four reads, one
+write and one notification, followed by a local close with one termination
+ACK. The sniffer recorded one 251-byte notification and 579 replies at
+149–150 µs. CSA #2 matched 534/534 captured events. The default four-byte
+build also passed two cycles after the change.
+
+### Earlier peripheral measurements
+
+The following runs used the images before the length check.
+The captured DLE exchanges used 2,120 µs in both directions. Shorter LE 2M
+time grants are tracked in [#107](https://github.com/ch32-rs/wchble/issues/107).
+
+The four-byte image passed two
 connect/read/write/notify/read-back/disconnect cycles. A 360 s DLE run
 completed its initial connection and **10/10 reconnects** without resetting
 the board. The Host counted 11 accepts, 11 disconnects, 22 reads, 11 writes,
@@ -134,6 +176,9 @@ identifies each measured ELF by its SHA-256 prefix.
 
 | Image | ELF | `_ebss` | Gap | Peak | Remaining |
 | --- | --- | --- | ---: | ---: | ---: |
+| `short-run` fixed-length check | `64b9b588c699` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
+| `short-run,dle` fixed-length check | `4d45e8a7050b` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+| `short-run,dle,phy-peer` fixed-length check | `5856886dc088` | `0x200038ec` | 12,052 | 9,104 | 2,948 |
 | `short-run` | `e11d02efa0fc` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
 | `short-run,dle,phy-peer` | `44b505c34ff9` | `0x200038ec` | 12,052 | 9,056 | 2,996 |
 | `long-run,dle` stack audit build | `3b16a08766ae` | `0x200038ac` | 12,116 | 9,056 | 3,060 |
@@ -152,10 +197,15 @@ in each measured ELF with `llvm-objdump -d -C`. The 360 s image's sampled
 nested dispatch path totals 9,536 B including `main` (5,520),
 `run_connection` (160), idle hook (32), controller pump (1,680),
 dispatch (608), reset helpers (48), bridge retirement (1,152) and channel
-send (336). The corresponding prebuilt-core path totals 9,520 B. The 1M
-image's Host poll path reaches 9,760 B including the 2,192 B joined future
-poll and 880 B RX poll. These sums describe individual call paths. The watermark measures
-the actual run.
+send (336). The corresponding prebuilt-core path totals 9,520 B. The earlier
+1M image's Host poll path reaches 9,760 B including the 2,192 B joined future
+poll and 880 B RX poll.
+
+For the fixed-length builds, `-Zemit-stack-sizes` with the prebuilt core and
+the disassembled prologues agree on a 9,296 B dispatch path for the default
+value and 9,520 B for `short-run,dle`. With `phy-peer` the sampled Host poll
+path totals 9,808 B including the 2,240 B joined future poll. These sums
+describe individual call paths. The watermark measures the actual run.
 
 ## Board result for the register fixes through 591ef5e
 
