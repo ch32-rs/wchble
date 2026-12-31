@@ -125,7 +125,7 @@ dependencies = [
 [[package]]
 name = "ch5xx-metapac"
 version = "0.1.2"
-source = "git+https://github.com/ch32-rs/ch5xx-metapac?rev=9a36677#9a366771601b3900a70d7385ee664f0102448588"
+source = "git+https://github.com/ch32-rs/ch5xx-metapac?rev=3b9fb5a#3b9fb5ae3e05f867dbbcc9a898544bb5de9944a7"
 dependencies = [
  "cortex-m",
  "riscv",

@@ -239,7 +239,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ch32-rs/ch5xx-hal
-          ref: 10b3b5903f71ceaf0d3aee3a8f5d28aaa5679eeb
+          ref: 68df425cbcfb0ffdbd503b312c995d3bee1b1831
           path: ch5xx-hal
           persist-credentials: false
       # ch5xx-hal's build script reads chip YAML from ../ch5xx-data/data.
@@ -248,7 +248,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ch32-rs/ch5xx-data
-          ref: 6f98541fdc1cdbabb2285b62ccedb9a4f1238582
+          ref: 69a378607b4383343fb73535327cd9e1125fed39
           path: ch5xx-data
           persist-credentials: false
       - name: Check out ch32-hal

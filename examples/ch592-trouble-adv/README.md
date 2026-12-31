@@ -1,3 +1,8 @@
+---
+created_at: "2026-12-25T13:59:59+08:00"
+updated_at: "2026-12-31T19:24:13+08:00"
+---
+
 # ch592-trouble-adv
 
 Single-link, unencrypted Trouble GATT peripheral for the 26 KiB CH592.
@@ -30,9 +35,12 @@ with `0x22`. Normal peer disconnects and supervision timeouts return to
 1M advertising while time remains. A failed radio stop parks with the
 DMA storage intact.
 
-CH592 is QingKe V4C. The current HAL selects the V3C runtime, which writes
-`CORECFGR` `0x25`. On this board that leaves `mstatus.MIE` set after a CSR
-`0x800` mask. The example writes the vendor value `0x1f` before `hal::init`.
+Use the [pinned HAL and data revisions](../../FAMILIES.md#ch592-builds).
+[ch5xx-hal #22](https://github.com/ch32-rs/ch5xx-hal/pull/22) selects
+`qingke-rt/v4c` for CH592. The runtime writes `0x1f` to `CORECFGR` (CSR
+`0xbc0`) before entry. Earlier builds with the V3C runtime needed an
+application override because its `0x25` setting left `mstatus.MIE` set
+after masking interrupts through CSR `0x800`.
 
 ## Build and exercise
 
@@ -126,6 +134,27 @@ timeouts (`LINKSTATS[29]`).
 ## Peripheral measurements
 
 CH592 board and Linux BlueZ, unencrypted.
+
+### V4C startup regression
+
+On 2026-12-31 the `short-run,dle` image (ELF SHA-256 prefix `c8c9bc0c395c`)
+ran twice with Linux BlueZ after removing the application override.
+Disassembly showed a single `CORECFGR` write of `0x1f` in the runtime.
+Each 30 s run started from reset and reached `P5STATS[0] = 3`.
+
+- With `--dle --check-lengths --wait-close 40`, the three invalid writes
+  preserved the value. The 3-byte and 245-byte requests returned `0x80`
+  and `0x06`. The board counted five reads, one successful 244-byte write
+  and one notification. It closed locally with `0x16` and one termination ACK.
+- With `--dle --cycles 4`, the initial connection and three reconnects
+  passed read, write, notification and read-back checks. The board counted
+  four peer disconnects and four termination ACKs.
+
+Both runs recorded zero late TX, TX errors, supervision timeouts, bridge
+failures and Host errors. Duplicate and retransmission counts were 111 each
+in the first run and 22 each in the second. The board reported LE 2M and
+251 octets in each direction on the last link of each run. These checks
+used BlueZ and parked SRAM counters without a sniffer.
 
 ### Write Command and Write Request checks
 
@@ -227,6 +256,7 @@ identifies each measured ELF by its SHA-256 prefix.
 
 | Image | ELF | `_ebss` | Gap | Peak | Remaining |
 | --- | --- | --- | ---: | ---: | ---: |
+| `short-run,dle` V4C startup, both runs | `c8c9bc0c395c` | `0x200038cc` | 12,084 | 9,040 | 3,044 |
 | `short-run` command and request checks | `853f51ab7971` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
 | `short-run,dle` command and request checks | `3a50d01e2610` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
 | `short-run,dle,phy-peer` command and request checks | `eaf4dc9b636e` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
@@ -240,8 +270,9 @@ identifies each measured ELF by its SHA-256 prefix.
 | `hold-1800,dle` | `64280ca36546` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
 
 The 360 s image used `-Zemit-stack-sizes` with a rebuilt core. Its
-`.highcode` and `.highcode_mem` were 2,452 and 1,240 bytes. The other
-release images used the prebuilt core and 2,452 and 1,312 bytes. The
+`.highcode` and `.highcode_mem` were 2,452 and 1,240 bytes. The V4C
+regression image used 2,420 and 1,312 bytes. The remaining release
+images used the prebuilt core and 2,452 and 1,312 bytes. The
 ELF places `transmit`, `respond`, `queue_next_host_fragment`, `memcpy`
 and `memset` in RAM.
 

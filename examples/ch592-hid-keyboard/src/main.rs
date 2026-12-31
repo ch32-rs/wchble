@@ -312,12 +312,6 @@ fn main() -> ! {
         );
     }
 
-    // CH592 is QingKe V4C. The HAL selects the V3C runtime, which writes
-    // CORECFGR 0x25; with that value a CSR 0x800 mask leaves mstatus.MIE set.
-    // Vendor startup writes 0x1f, and then the same mask clears MIE.
-    unsafe {
-        core::arch::asm!("csrw 0xbc0, {0}", in(reg) 0x1fu32);
-    }
     // Build the 35 attributes before reserving the runner and SMP futures.
     let (server, keys) = keyboard::init_gatt();
     run(server, keys)

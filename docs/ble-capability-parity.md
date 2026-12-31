@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T19:00:48+08:00"
+updated_at: "2026-12-31T19:24:13+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -339,10 +339,13 @@ The 15,296 B main frame alone exceeded it by 6,916 B. Direct paths reached
 28,048 / 28,064 B. This layout is `SRAM-limited` and was never flashed.
 
 For the documentation cross-check, all 25 CH592 release configurations
-in [CI](../.github/workflows/ci.yml) linked at `81023d77` with the
-[pinned siblings](../FAMILIES.md#ch592-builds). The separate `short-run,dle`
-rebuild placed `_ebss` at `0x200038cc` (12,084 B gap). Its peak has not
-been measured. The M1 row above describes the original board image.
+in [CI](../.github/workflows/ci.yml) linked at `81023d77` with
+[the sibling revisions pinned at that commit](https://github.com/ch32-rs/wchble/blob/81023d773548c2fa7150e59616e305b2fdbb45a1/.github/workflows/ci.yml).
+That `short-run,dle` rebuild placed `_ebss` at `0x200038cc` (12,084 B gap)
+without a matching watermark. The M1 row above describes the original
+board image. With the [V4C HAL](../FAMILIES.md#ch592-builds), a separate
+[BlueZ regression](../examples/ch592-trouble-adv/README.md#v4c-startup-regression)
+measured a 9,040 B peak and 3,044 B remaining in the same size gap.
 The connect-only and passive scanner builds enforce 6,144 B gaps and
 have no measured peak.
 

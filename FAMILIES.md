@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-05T11:53:58+08:00"
-updated_at: "2026-12-31T19:00:30+08:00"
+updated_at: "2026-12-31T19:24:13+08:00"
 ---
 
 # Chip and family navigation
@@ -52,10 +52,18 @@ hardware validation from a family name.
 ## CH592 builds
 
 Use [Rust 1.95.0](rust-toolchain.toml) and the sibling checkouts pinned by
-[firmware CI](.github/workflows/ci.yml). Place [ch5xx-hal](https://github.com/ch32-rs/ch5xx-hal/tree/10b3b5903f71ceaf0d3aee3a8f5d28aaa5679eeb) (`10b3b590`),
-[ch5xx-data](https://github.com/ch32-rs/ch5xx-data/tree/6f98541fdc1cdbabb2285b62ccedb9a4f1238582) (`6f98541f`)
+[firmware CI](.github/workflows/ci.yml). Place [ch5xx-hal](https://github.com/ch32-rs/ch5xx-hal/tree/68df425cbcfb0ffdbd503b312c995d3bee1b1831) (`68df425c`),
+[ch5xx-data](https://github.com/ch32-rs/ch5xx-data/tree/69a378607b4383343fb73535327cd9e1125fed39) (`69a37860`)
 and, for Host builds, [trouble](https://github.com/embassy-rs/trouble/tree/3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70) (`3aa6fd27`, `bt-hci` 0.11)
-alongside `wchble`. These paths matter even with a Cargo lockfile.
+alongside `wchble`.
+
+Update the HAL and data checkouts together. Cargo locks `ch5xx-metapac`
+at `3b9fb5a`. The HAL is a path dependency and reads the data tree at
+build time. [ch5xx-data #35](https://github.com/ch32-rs/ch5xx-data/pull/35)
+identifies CH592 as QingKe V4C. [ch5xx-hal #22](https://github.com/ch32-rs/ch5xx-hal/pull/22)
+selects the V4C runtime, which sets `CORECFGR` to `0x1f` during startup on
+both Rust targets. The examples rely on this initialization.
+
 Run Cargo **inside** the selected example so it reads that directory's
 target and linker configuration.
 
