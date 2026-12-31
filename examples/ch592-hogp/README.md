@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T23:09:57+08:00"
-updated_at: "2026-12-31T23:09:57+08:00"
+updated_at: "2026-12-31T23:24:57+08:00"
 ---
 
 # CH592 Central keyboard client
@@ -108,8 +108,11 @@ and profile qualification remain outside this result.
 
 The estimates use `-Zemit-stack-sizes` on an audit rebuild and prologues
 from the normal release. The Central figures start at the deepest task
-poll. Budgeting 128 B each for executor entry and timer ISR gives 6,480 B
-from the disassembled estimate. The peer path starts at main. Direct
-paths can miss indirect calls. Stack paint measures the exercised paths
-after initialization of the watermark. The contiguous SRAM code copies
-including memory routines end at `0x20000bd8` and `0x20000f00` respectively.
+poll. Adding 128 B for executor entry and a conservative 132 B for one
+timer interrupt gives a 6,484 B budget from the disassembled estimate.
+The timer allowance includes the 4 B assembly stub and reserves 128 B
+for the Rust handler path, which used 96 B in this disassembly.
+The peer path starts at main. Direct paths can miss indirect calls.
+Stack paint covers the paths exercised after the watermark was set.
+The contiguous SRAM code copies including memory routines end at
+`0x20000bd8` and `0x20000f00` respectively.

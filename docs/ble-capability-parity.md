@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T23:09:57+08:00"
+updated_at: "2026-12-31T23:24:17+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -379,8 +379,13 @@ for #108 and 2,188 B for #109. The 7,972 B peak belongs to the
 No matching watermark was recorded for the #109 Secure rebuild.
 
 Earlier HID enrollment peaked at 9,380 B with 2,112 B remaining, eight
-Host errors and one supervision timeout. Central needs another 128 B each for executor
-entry and timer ISR budgeting. Its paint excludes earlier startup frames.
+Host errors and one supervision timeout. For the Central task polls above,
+add 128 B for executor entry and budget 132 B for a timer interrupt,
+including 4 B for the assembly stub. This gives 3,316 B for M4 and
+6,484 B for the keyboard client using the disassembled paths. The
+[termination audit](../examples/ch592-central/README.md#audit-image-memory)
+uses the same allowances for a total of 3,348 B. Central stack paint
+excludes earlier startup frames.
 
 [Concurrent 1P+1C](../examples/ch592-central/README.md#concurrent-1p1c)
 now uses static task pools and in-place link storage. The opt-in release

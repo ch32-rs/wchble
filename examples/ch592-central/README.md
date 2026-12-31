@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2026-12-31T23:07:14+08:00"
+updated_at: "2026-12-31T23:24:17+08:00"
 ---
 
 # CH592 Central
@@ -164,7 +164,9 @@ response header `0x09` (NESN 0), and closed with `0x13`. The Central
 armed RX 37 µs after TX return. In B it rejected a CRC-failed packet
 whose observed header and length fit the expected empty ACK. Corrupt
 bits cannot authenticate the packet. In A and C it obtained no packet.
-There were no late sends, TX errors, RX arm errors or invalid PDUs.
+CH592 recorded zero late sends, TX errors, RX arm errors and invalid
+PDUs in all three runs. The CH582M peer recorded 15, 28 and 19 invalid
+PDUs (`STATS[9]`) in runs A, B and C respectively.
 The succeeding three recorded windows were misses in all three runs.
 The Central counted 66 terminate windows on each failed link.
 
@@ -190,9 +192,11 @@ stopped on `0x3e` after 0, 7 and 0 completed cycles.
 | CH582M | `0x20003ab8` | 17,736 / 14,500 | 10,400 / 10,400 | 9,936 / 7,800 |
 
 The direct estimates use `-Zemit-stack-sizes` and release prologues.
-For the Central add 128 B each for the executor entry and timer ISR to
-the deepest task poll. The peer path starts at main. The paint does
-not cover startup before the watermark loop.
+The CH592 budget totals 3,348 B within the 10,364 B gap. It includes
+the 3,088 B task poll, 128 B for executor entry and 132 B for one
+timer interrupt. The `TMR0` assembly stub saves the return address in
+4 B on the stack before calling the 128 B Rust handler path.
+The peer path starts at main. The paint excludes earlier startup frames.
 
 ## CH592 stack audit
 
@@ -200,8 +204,8 @@ The earlier single-link release and audit builds had `_ebss = 0x20003a2c` and a 
 11,732 B to `0x20006800`. The linker requires 6,144 B. With
 `-Zemit-stack-sizes`, the longest observed direct path from a task
 poll was 3,056 B in the controller. Disassembled prologues gave the
-same estimate. The executor entry path and timer ISR each account
-for another 128 B when budgeting across indirect calls and interrupts.
+same estimate. Adding 128 B for executor entry and 132 B for one
+timer interrupt including the assembly stub gives 3,316 B.
 These estimates exclude any unobserved indirect paths. Stack paint
 from board initialization inside the Embassy task measured 3,052 B,
 leaving 8,680 B. Earlier startup frames precede the paint.
