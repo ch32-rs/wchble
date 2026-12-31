@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T21:32:19+08:00"
+updated_at: "2026-12-31T21:32:48+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -222,9 +222,11 @@ Completed checks apply to the named image and peer. The
   allowed SCAN_RSP, completed 10/10 reconnects and closed locally with
   `0x16`, a termination ACK and no supervision loss in a single-link run.
   Separate timeout recovery checks reused the last written value.
-- [ ] **Basic Peripheral, second peer.** Repeat discovery, read, write,
-  notify and recovery on the same release with another peer type. Bleak
-  and direct ATT shared a Linux controller.
+- [ ] **Basic Peripheral, second peer.** On the same release as Linux,
+  [macOS](examples/ch592-trouble-adv/README.md#corebluetooth-on-the-same-release)
+  completed discovery, reads, writes and notifications across three
+  links after a supervision timeout. Reconcile the repeated losses and
+  capture a CRC-valid CONNECT_IND through GATT before closing this gate.
 - [ ] **Interrupted Linux hold.** Determine why three links reached
   supervision timeout on the scan response build. Two subsequent GATT
   exchanges demonstrated recovery within the same run.

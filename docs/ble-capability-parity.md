@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T21:26:18+08:00"
+updated_at: "2026-12-31T21:32:48+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -186,7 +186,9 @@ are tracked separately. Captures and raw telemetry stay local.
 Earlier [GATT fault tests](../examples/ch592-trouble-adv/README.md#board-regression-for-failed-responses-and-reconnects)
 with CH585 covered late response retry, an injected missing completion
 with peer receipt, and a silent Central followed by four fresh links.
-Natural completion loss and physical stop failure remain unverified.
+The later [hardware audit](../examples/ch592-trouble-adv/README.md#hardware-fault-checks)
+observed 42,664 confirmed stops. Natural completion loss and physical
+stop failure remain unverified.
 
 ### M1 · Peripheral GATT
 
@@ -220,8 +222,11 @@ returned the GATT service UUID in 34 captured SCAN_RSP pairs at 149–150 µs.
 It passed 10/10 Bleak reconnects and a separate single-link deadline
 check (`0x16`, one termination ACK, zero supervision loss). An interrupted
 hold recorded three supervision timeouts and two successful recoveries.
-Direct ATT and Bleak shared one Linux controller. A second peer type
-remains open.
+Direct ATT and Bleak shared one Linux controller. On the same release
+[macOS CoreBluetooth](../examples/ch592-trouble-adv/README.md#corebluetooth-on-the-same-release)
+recovered from a timeout and received 30 notifications across three
+cycles. Further attempts had repeated supervision losses. Air capture
+of the macOS connection and stable operation remain open.
 
 ### M2 · Security and privacy
 

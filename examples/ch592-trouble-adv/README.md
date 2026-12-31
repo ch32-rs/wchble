@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2026-12-31T21:22:50+08:00"
+updated_at: "2026-12-31T21:32:48+08:00"
 ---
 
 # ch592-trouble-adv
@@ -253,14 +253,14 @@ sections were 2,528 and 1,312 B, with `respond` in SRAM.
 
 ## Peripheral measurements
 
-CH592 board and Linux BlueZ, unencrypted.
+CH592 board and Linux BlueZ unless specified, unencrypted.
 
 ### Active scan response and reconnect checks
 
 The 2026-12-31 `scan-rsp,phy-peer` checks used a single release binary
 (SHA-256 `688d7a57c602bf6e66374f39afdfd8db2046aedaf097db614db9f6b014a53534`).
-Each 120 s run began with a reset and ended at stage 3. Both clients used
-one Linux controller, so this covers one peer type.
+Each 120 s run began with a reset and ended at stage 3. Both clients in
+this section shared one Linux controller. The macOS runs follow separately.
 
 - Bleak completed an initial connection and 10/10 reconnects without a
   reset. It checked the service and characteristic, previous value, write,
@@ -299,6 +299,49 @@ one Linux controller, so this covers one peer type.
   2400. Both packets passed CRC. The parked snapshot showed local
   `0x16` in both Host and link counters, one termination ACK, no
   supervision timeout and zero late TX, TX errors or bridge failures.
+
+### CoreBluetooth on the same release
+
+The macOS runs used the exact `scan-rsp,phy-peer` binary above (ELF
+`e5c502fe1171`), separate from the DLE radio audit. Build the existing
+[CoreBluetooth client](../ch585-trouble-gatt/tools/central.swift) as an
+app with `NSBluetoothAlwaysUsageDescription`, grant Bluetooth access and
+launch with `--name ch592-host --cycles 3 --timeout 45`. The standalone
+command first reported unauthorized before scanning. The app subsequently
+reported authorized and powered on. It matches the local name, locks the
+peripheral identifier for its cycles, requests service and characteristic
+discovery, checks properties and waits for both a Write Response and a
+notification for each subscribed write. No read is pending while subscribed.
+Check the initial values separately in the client log.
+
+- The first app run connected once, read four times and wrote four times.
+  The board queued a notification but the client received none before
+  the supervision timeout.
+- In a fresh 120 s run, the first connection again timed out waiting for
+  the notification for write 101. Restarting the client **without a board
+  reset** found the same peripheral. It completed three consecutive cycles,
+  each with five reads, 13 acknowledged writes and ten received notifications
+  (101 through 110). The initial reads were 101, 110 and 110. The board
+  counted four accepts, 19 reads, 43 writes, 31 queued notifications, zero
+  GATT errors and disconnect reasons `0x08`, `0x13`, `0x13`, `0x13`.
+  The last link used LE 2M. The sniffer missed a valid CONNECT_IND, so
+  the delivery and retention evidence here comes from the two endpoints.
+- A further boot had eight supervision timeouts on ten Host accepts.
+  With the sniffer fixed to channel 37, another boot had nine on nine.
+  With the sniffer fixed to channel 38 the board counted eight accepts
+  and six timeouts. After five failed attempts the client completed
+  three cycles and received all 30 notifications. Its initial reads were
+  1, 110 and 110. The board recorded only two termination ACKs for the
+  entire run, so three successful client disconnects cannot establish
+  three clean link terminations.
+- The channel 39 repeat had six accepts, five timeouts and 20 received
+  notifications. The sniffer channel settings refer to advertising only.
+  None of the six captures followed a CRC-valid CONNECT_IND for the
+  target into GATT. The repeated losses remain unexplained. Keep the
+  cross-peer gate open pending air confirmation and a reliable repeat.
+
+All six snapshots reached stage 3 with the same 8,832 B painted peak
+and 3,492 B remaining as the Linux runs.
 
 ### V4C startup regression
 
