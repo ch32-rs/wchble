@@ -38,6 +38,9 @@ use crate::rf::{Channel, PhyMode, Radio, Response, RfCallback, RfEvent};
 use crate::time::InstantUs;
 use crate::{Error, Result};
 
+#[cfg(feature = "ch592-radio-audit")]
+pub(crate) mod audit;
+
 /// Baseband register block base.
 pub const BB_BASE: usize = 0x4000_C100;
 /// Link-layer engine base (BB + 0x100).
@@ -604,7 +607,10 @@ impl Ch592Radio {
         self.set_phy_tx_mode(self.phy_tx, window, lle5_irq::RX_DONE | lle5_irq::TX_DONE);
         // Bit 0 also reports RX completion. Require it to clear between the
         // receive and transmit phases before treating a later assertion as TX.
-        if unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & lle5_irq::LINK_TX_DONE != 0 {
+        let after_clear = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+        if after_clear & lle5_irq::LINK_TX_DONE != 0 {
+            #[cfg(feature = "ch592-radio-audit")]
+            audit::uncleared(self.channel);
             return Ok(Response::Unconfirmed);
         }
         unsafe {
@@ -621,12 +627,16 @@ impl Ch592Radio {
         let earliest_end = rx_end.wrapping_add(tx_window / 2 - 8);
         loop {
             let now = clock.now_us();
-            if now.wrapping_sub(earliest_end) as i32 >= 0
-                && unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & lle5_irq::LINK_TX_DONE != 0
-            {
+            if (now.wrapping_sub(earliest_end) as i32) < 0 {
+                continue;
+            }
+            let irq = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+            if irq & lle5_irq::LINK_TX_DONE != 0 {
                 return Ok(Response::Completed);
             }
             if now.wrapping_sub(deadline) as i32 >= 0 {
+                #[cfg(feature = "ch592-radio-audit")]
+                audit::expired(self, frame, irq, now.wrapping_sub(rx_end));
                 return Ok(Response::Unconfirmed);
             }
         }

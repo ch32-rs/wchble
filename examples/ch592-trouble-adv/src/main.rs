@@ -6,6 +6,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "stop-sweep")]
+mod sweep;
+
 use ch5xx_hal as hal;
 use ch5xx_hal::rcc;
 use core::{cell::Cell, future::Future, pin::Pin};
@@ -145,6 +148,15 @@ impl LinkExtras for Extras {
     }
 
     fn stat_inc(&mut self, slot: usize) {
+        #[cfg(feature = "radio-audit")]
+        if slot == 62 && self.stat_get(slot) == 0 {
+            // First unconfirmed response, before any later event overwrites
+            // these slots. Match to a timeout only when no stale bit was seen.
+            stat(48, self.stat_get(51)); // event
+            stat(49, self.stat_get(52)); // channel
+            stat(50, self.stat_get(57)); // elapsed since RX end
+            stat(51, P5STATS[33].load(Ordering::Relaxed)); // admission number
+        }
         if let Some(s) = LINKSTATS.get(slot) {
             s.fetch_add(1, Ordering::Relaxed);
         }
@@ -448,6 +460,8 @@ fn main() -> ! {
     let scratch = SCRATCH.init(DmaBuf::zeroed());
     let mut radio = new_radio_with_dma(&mut scratch.0).unwrap();
     radio.init(&clock).unwrap();
+    #[cfg(feature = "stop-sweep")]
+    sweep::run(&mut radio, &clock);
     let resources = BleResources::init_in_place(BLE.uninit());
     let (controller, mut runner) = peripheral(resources);
     let soft = runner.soft_mut();

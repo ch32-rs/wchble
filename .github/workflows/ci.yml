@@ -33,6 +33,8 @@ jobs:
             features: controller,ch573-legacy-ll
           - profile: CH573 controller small-ram
             features: ch573,controller,small-ram
+          - profile: CH592 radio audit
+            features: ch592-radio-audit,controller,small-ram-highcode
           - profile: CH592 keyboard with bounded DLE
             features: ch592,controller,small-ram-highcode,ll-packet-128
           - profile: CH592 concurrent peripheral and central
@@ -62,7 +64,7 @@ jobs:
       - name: Test CH592 GATT discovery, notifications and reconnects
         if: matrix.features == 'ch592,controller,small-ram'
         working-directory: examples/ch592-trouble-adv/tools
-        run: python3 -m unittest test_att test_reconnect
+        run: python3 -m unittest test_att test_reconnect test_load
 
   wchble-trouble:
     name: Host crate (wchble-trouble)
@@ -150,6 +152,12 @@ jobs:
           - example: ch592-trouble-adv
             trouble: true
             features: scan-rsp,phy-peer
+          - example: ch592-trouble-adv
+            trouble: true
+            features: scan-rsp,dle,stop-sweep
+          - example: ch592-trouble-adv
+            trouble: true
+            features: scan-rsp,dle,stop-sweep,phy-peer
           - example: ch592-trouble-adv
             trouble: true
             features: dle,hold-1800

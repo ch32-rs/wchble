@@ -449,11 +449,20 @@ macro_rules! ch58x_common {
             fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
                 self.shut();
                 let start = clock.now_us();
-                while unsafe { regs::read(LLE_BASE, lle::CMD) } & 3 != 0 {
-                    if clock.now_us().wrapping_sub(start) >= 100 {
+                loop {
+                    let cmd = unsafe { regs::read(LLE_BASE, lle::CMD) };
+                    if cmd & 3 == 0 {
+                        break;
+                    }
+                    let elapsed = clock.now_us().wrapping_sub(start);
+                    if elapsed >= 100 {
+                        #[cfg(feature = "ch592-radio-audit")]
+                        audit::stop_timeout(cmd, elapsed, self.channel);
                         return false;
                     }
                 }
+                #[cfg(feature = "ch592-radio-audit")]
+                audit::stopped();
                 unsafe {
                     core::arch::asm!("fence iorw, iorw", options(nostack));
                 }

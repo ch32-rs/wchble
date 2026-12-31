@@ -18,6 +18,9 @@ dle = []
 phy-peer = []
 # Allow active scanners to fetch the vendor service UUID.
 scan-rsp = []
+# Passive hardware fault counters. Add stop-sweep to exercise armed RX stops.
+radio-audit = ["wchble/ch592-radio-audit"]
+stop-sweep = ["radio-audit"]
 
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = [
