@@ -9,30 +9,44 @@ from bleak import BleakClient, BleakScanner
 VALUE = "00001001-b0cd-11ec-871f-d45ddf138840"
 
 
+async def check_unchanged(client, notifications, value):
+    try:
+        await asyncio.wait_for(notifications.get(), 0.3)
+    except asyncio.TimeoutError:
+        pass
+    else:
+        raise RuntimeError("unexpected notification after rejected write")
+    if await client.read_gatt_char(VALUE) != value:
+        raise RuntimeError("rejected write changed the value")
+
+
 async def check_rejections(client, notifications, value):
-    # At MTU 247 BlueZ uses Prepare Write for 245 bytes. Queued writes
-    # are disabled, so the server rejects that procedure before execution.
     from bleak.exc import BleakGATTProtocolError, BleakGATTProtocolErrorCode as Code
 
-    for data, expected in (
-        (value[:3], Code.INVALID_ATTRIBUTE_VALUE_LENGTH),
-        (value + b"\xff", Code.REQUEST_NOT_SUPPORTED),
-    ):
+    # Invert every byte so even a partial commit changes the read-back.
+    invalid = bytes(b ^ 0xFF for b in value)
+    # Only a capture can rule out an unsolicited ATT response to a command.
+    await client.write_gatt_char(VALUE, invalid[:3], response=False)
+    await check_unchanged(client, notifications, value)
+    print("3 B command left the value unchanged", flush=True)
+
+    # At MTU 247 BlueZ uses Prepare Write for 245 bytes. A 5-byte
+    # request against the default value tests the ordinary overflow path.
+    overflow = (
+        Code.REQUEST_NOT_SUPPORTED
+        if len(value) == 244
+        else Code.INVALID_ATTRIBUTE_VALUE_LENGTH
+    )
+    for data, expected in ((invalid[:3], 0x80), (invalid + b"\xff", overflow)):
         try:
             await client.write_gatt_char(VALUE, data, response=True)
         except BleakGATTProtocolError as err:
             if err.code != expected:
                 raise
-            print(f"{len(data)} B rejected with {err.code.name}", flush=True)
+            print(f"{len(data)} B rejected with 0x{err.code:02x}", flush=True)
         else:
             raise RuntimeError(f"{len(data)} B write unexpectedly succeeded")
-        if await client.read_gatt_char(VALUE) != value:
-            raise RuntimeError("rejected write changed the value")
-        try:
-            await asyncio.wait_for(notifications.get(), 0.3)
-        except asyncio.TimeoutError:
-            continue
-        raise RuntimeError("unexpected notification after rejected write")
+        await check_unchanged(client, notifications, value)
 
 
 async def exercise(args):
@@ -61,6 +75,8 @@ async def exercise(args):
                 # With StartNotify, BlueZ also echoes reads to the callback.
                 bluez={"use_start_notify": not args.check_lengths},
             )
+            if args.check_lengths:
+                await check_rejections(client, notifications, previous)
             value = (
                 bytes((cycle + i) & 255 for i in range(244))
                 if args.dle
@@ -71,8 +87,6 @@ async def exercise(args):
                 raise RuntimeError(f"cycle {cycle} notification mismatch")
             if await client.read_gatt_char(VALUE) != value:
                 raise RuntimeError(f"cycle {cycle} read-back mismatch")
-            if args.check_lengths:
-                await check_rejections(client, notifications, value)
             previous = value
             print(f"cycle {cycle} read/write/notify passed", flush=True)
             start = time.monotonic()
@@ -100,14 +114,12 @@ if __name__ == "__main__":
     parser.add_argument("--address", required=True, help="example random-static address")
     parser.add_argument("--dle", action="store_true", help="expect the 244-byte test value")
     parser.add_argument("--check-lengths", action="store_true",
-                        help="also check rejected 3- and 245-byte writes with --dle")
+                        help="check a short command plus short and oversized requests")
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--hold", type=int, default=0, metavar="SECONDS")
     parser.add_argument("--wait-close", type=int, default=0, metavar="SECONDS",
                         help="wait for disconnect after the last read (reason unknown)")
     args = parser.parse_args()
-    if args.check_lengths and not args.dle:
-        parser.error("--check-lengths requires --dle")
     if not 1 <= args.cycles <= 0xFFFFFFFF or min(args.hold, args.wait_close) < 0:
         parser.error("use a positive cycle count and nonnegative timeouts")
     asyncio.run(exercise(args))

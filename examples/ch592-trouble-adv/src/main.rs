@@ -16,6 +16,7 @@ use portable_atomic::{AtomicU32, Ordering};
 use qingke_rt::entry;
 use static_cell::StaticCell;
 use trouble_host::advertise::{AdvFilterPolicy, Advertisement, AdvertisementParameters};
+use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 use wchble::crypto::Aes128;
 use wchble::hci::link::LinkExtras;
@@ -82,6 +83,8 @@ type Value = u32;
 #[cfg(not(feature = "dle"))]
 const INITIAL: Value = 0x2a;
 const SIZE: usize = core::mem::size_of::<Value>();
+// This characteristic requires replacement of the entire value.
+const INCOMPLETE_VALUE: AttErrorCode = AttErrorCode::new(0x80);
 static GATT_STORAGE: StaticCell<[u8; SIZE]> = StaticCell::new();
 static GATT_SERVER: StaticCell<GattServer> = StaticCell::new();
 static GATT_VALUE: StaticCell<Characteristic<Value>> = StaticCell::new();
@@ -280,29 +283,36 @@ async fn advertise_task(
                                 GattConnectionEvent::Gatt { event } => {
                                     let mut pending_read = false;
                                     let mut pending_write = None;
-                                    let mut reject_length = false;
-                                    match &event {
+                                    let response = match event {
                                         GattEvent::Read(read) if read.handle() == value.handle => {
                                             pending_read = true;
+                                            read.accept()
                                         }
                                         GattEvent::Write(write)
                                             if write.handle() == value.handle =>
                                         {
-                                            // Trouble accepts short arrays and pads the typed
-                                            // value. Reject before committing to the attribute.
-                                            reject_length = write.with_data(|offset, data| {
-                                                offset != 0 || data.len() != SIZE
-                                            });
-                                            if !reject_length {
-                                                pending_write = write.value(value).ok();
+                                            match write.payload().incoming() {
+                                                // This characteristic advertises Write only.
+                                                // Dropping the event would commit it, and
+                                                // reject() would answer a command.
+                                                AttClient::Command(_) => write.accept_unprocessed(),
+                                                AttClient::Request(AttReq::Write {
+                                                    data, ..
+                                                }) => {
+                                                    if data.len() > SIZE {
+                                                        write.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
+                                                    } else if data.len() < SIZE {
+                                                        write.reject(INCOMPLETE_VALUE)
+                                                    } else {
+                                                        pending_write = write.value(value).ok();
+                                                        write.accept()
+                                                    }
+                                                }
+                                                _ => write
+                                                    .reject(AttErrorCode::REQUEST_NOT_SUPPORTED),
                                             }
                                         }
-                                        _ => {}
-                                    }
-                                    let response = if reject_length {
-                                        event.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
-                                    } else {
-                                        event.accept()
+                                        other => other.accept(),
                                     };
                                     match response {
                                         Ok(reply) => {

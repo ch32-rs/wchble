@@ -54,12 +54,18 @@ at `0x2a` (little-endian u32). `dle` changes it to 244 zero bytes. With ATT
 MTU 247, a Write Request or notification then occupies 251 LL payload
 octets including the L2CAP and ATT headers. A Read Response occupies 249.
 The controller reserves four additional octets for a possible MIC.
-The value has a fixed length of 4 bytes by default or 244 bytes with
-`dle`. A Write Request of any other size returns ATT error `0x0D` before
-the value changes. Queued writes are disabled, so Prepare Write returns
-`0x06`. Use ATT MTU 247 for the full-length write and notification.
-Rejected writes leave the last value, successful write count and
-notification count unchanged.
+
+The characteristic supports whole-value Write Requests (4 bytes by
+default, 244 with `dle`). Only an exact-length request updates the
+attribute, successful write count and last value or length. It queues
+a notification if subscribed. Use ATT MTU 247 for the 244-byte value.
+
+| Incoming ATT operation | Result |
+| --- | --- |
+| Write Command (`0x52`) | Ignored silently. The characteristic does not offer Write Without Response. |
+| Short Write Request (`0x12`) | Application error `0x80` for an incomplete value |
+| Write Request exceeding attribute capacity | Invalid Attribute Value Length (`0x0D`) |
+| Prepare Write (`0x16`) | Request Not Supported (`0x06`). Queued writes are disabled. |
 
 For Linux BlueZ, install Bleak and set `ADDRESS` to the example random-static
 address. `RAND_ADDR` stores the six bytes in little-endian order. Reverse
@@ -67,13 +73,15 @@ the array and format each byte as two hex digits separated by colons for
 BlueZ. The script only normalizes letter case. Start each test
 after a fresh reset of the matching firmware. For example, build with
 `cargo build --locked --release --features long-run,dle`, flash it and run
-the first command. Use `hold-1800,dle` for the second. The third requires
-`short-run,dle`, Bleak 3.0 or newer and BlueZ with `AcquireNotify` so
-read responses do not appear as notifications.
+the first command. Use `hold-1800,dle` for the second. Use `short-run` and
+`short-run,dle` respectively for the two length checks. They require
+Bleak 3.0 or newer and BlueZ with `AcquireNotify` to keep read responses
+out of the notification callback.
 
 ```sh
 python3 tools/reconnect.py --address "$ADDRESS" --dle --cycles 11
 python3 tools/reconnect.py --address "$ADDRESS" --dle --hold 1800 --wait-close 45
+python3 tools/reconnect.py --address "$ADDRESS" --check-lengths --wait-close 40
 python3 tools/reconnect.py --address "$ADDRESS" --dle --check-lengths --wait-close 40
 ```
 
@@ -82,6 +90,20 @@ writes a new pattern, checks the notification and reads the value back.
 During a hold it checks the value every 30 s. Use an nRF Sniffer to verify
 PHY, LL lengths and inter-frame spacing independently of ATT. Check CSA #2
 against the access address, event counter and channel map at each instant.
+
+With `--check-lengths`, the client inverts the stored bytes and attempts
+a 3-byte command, a 3-byte request and a write one byte over capacity.
+After each attempt it checks for unexpected notifications and reads back
+the entire previous value. It then performs the normal successful write.
+At MTU 247, BlueZ sends 5 bytes as a Write Request and 245 bytes as a
+Prepare Write. Only the 5-byte test exercises ordinary request overflow.
+
+Check the capture as well. A client sending a command does not wait for
+an ATT response. After `0x52` the next ATT exchange should be the client's
+read (`0x0A`) and its response (`0x0B`). Require no intervening Error
+Response (`0x01`), Write Response (`0x13`) or notification (`0x1B`).
+For one cycle without a hold, expect five reads, one successful write and
+one notification in the firmware counters.
 
 ## Reading a completed run
 
@@ -103,7 +125,36 @@ timeouts (`LINKSTATS[29]`).
 
 ## Peripheral measurements
 
-CH592 board and Linux BlueZ, unencrypted. With the fixed-length check,
+CH592 board and Linux BlueZ, unencrypted.
+
+### Write Command and Write Request checks
+
+In a 30 s default-value run, the sniffer saw the 3-byte command followed
+by a read, with no intervening ATT response or notification. The 3-byte
+and 5-byte Write Requests returned `0x80` and `0x0D` respectively. All
+three read-backs retained the initial value. The subsequent 4-byte write,
+notification and read-back succeeded. The firmware counted five reads,
+one write, one notification and a local close (`0x16`).
+
+With `short-run,dle`, two LE 2M connections completed the same checks.
+The board counted ten reads, two writes and two notifications. The sniffer
+followed the second connection. The command was silent, the short request
+returned `0x80` and the 245-byte write used Prepare Write (`0x06`). The
+previous 244-byte pattern survived all three attempts. The next successful
+write and notification each occupied 251 LL payload octets.
+
+With `short-run,dle,phy-peer` on LE 1M, the same command and request
+checks passed. The board counted five reads, one write, one notification
+and one local close. The sniffer saw no response to the command. All
+three runs parked at stage 3 with zero late TX, supervision timeouts,
+bridge failures or Host errors.
+
+### Earlier fixed-length builds at `1ca34f9`
+
+These images still returned `0x0D` for short requests. The default build
+(`64b9b588c699`) also sent an Error Response to a 3-byte Write Command.
+
+With the first fixed-length check, the `4d45e8a7050b` image of
 `short-run,dle` accepted a 244-byte write and sent one matching notification.
 BlueZ received `0x0D` for a 3-byte Write Request and `0x06` for the Prepare
 Write used for 245 bytes. Both read-backs retained the full pattern. At
@@ -116,9 +167,9 @@ two 251-byte Write Requests, two 251-byte notifications and eight 249-byte
 Read Responses on LE 2M. The board counted two writes and two notifications.
 CSA #2 matched 207/207 captured events. Peripheral replies measured 149–151 µs.
 
-With `phy-peer` on LE 1M, the same length check produced four reads, one
-write and one notification, followed by a local close with one termination
-ACK. The sniffer recorded one 251-byte notification and 579 replies at
+With `phy-peer` (`5856886dc088`) on LE 1M, the same check produced four
+reads, one write and one notification, followed by a local close with one
+termination ACK. The sniffer recorded one 251-byte notification and 579 replies at
 149–150 µs. CSA #2 matched 534/534 captured events. The default four-byte
 build also passed two cycles after the change.
 
@@ -176,6 +227,9 @@ identifies each measured ELF by its SHA-256 prefix.
 
 | Image | ELF | `_ebss` | Gap | Peak | Remaining |
 | --- | --- | --- | ---: | ---: | ---: |
+| `short-run` command and request checks | `853f51ab7971` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
+| `short-run,dle` command and request checks | `3a50d01e2610` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+| `short-run,dle,phy-peer` command and request checks | `eaf4dc9b636e` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
 | `short-run` fixed-length check | `64b9b588c699` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
 | `short-run,dle` fixed-length check | `4d45e8a7050b` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
 | `short-run,dle,phy-peer` fixed-length check | `5856886dc088` | `0x200038ec` | 12,052 | 9,104 | 2,948 |
@@ -201,11 +255,13 @@ send (336). The corresponding prebuilt-core path totals 9,520 B. The earlier
 1M image's Host poll path reaches 9,760 B including the 2,192 B joined future
 poll and 880 B RX poll.
 
-For the fixed-length builds, `-Zemit-stack-sizes` with the prebuilt core and
-the disassembled prologues agree on a 9,296 B dispatch path for the default
-value and 9,520 B for `short-run,dle`. With `phy-peer` the sampled Host poll
-path totals 9,808 B including the 2,240 B joined future poll. These sums
-describe individual call paths. The watermark measures the actual run.
+For the command and request checks, `-Zemit-stack-sizes` with the prebuilt
+core and the disassembled prologues agree on a 9,296 B dispatch path for
+the default value and 9,520 B for both DLE images. The earlier fixed-length
+builds at `1ca34f9` had the same sampled sums for `short-run` and
+`short-run,dle`. The earlier `phy-peer` Host poll path totaled 9,808 B
+including the 2,240 B joined future poll. These sums describe individual
+call paths. The watermark measures the actual run.
 
 ## Board result for the register fixes through 591ef5e
 
