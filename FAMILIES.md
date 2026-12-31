@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-05T11:53:58+08:00"
-updated_at: "2026-12-31T18:47:44+08:00"
+updated_at: "2026-12-31T19:00:30+08:00"
 ---
 
 # Chip and family navigation
@@ -97,8 +97,13 @@ shared `PeripheralRunner` with idle work outside the response path.
 Secure and HID share [CH592 storage](examples/ch592-common/),
 [`p256-min`](crates/p256-min/) and the
 [`BondManager`, `SingleBond` and `BondIdleHook` integration](crates/wchble-trouble/).
-Central, DTM and extended advertising share [fixtures](examples/ch58x-common/)
-with CH582M. Each chip still needs its own timing and stack checks.
+CH592 and CH573 share the [Central controller](examples/ch58x-common/central.rs)
+and [GATT client](examples/ch58x-common/central_host.rs). CH582M has its
+[own Central implementation](examples/ch582-central/src/main.rs) and served
+as the [GATT Peripheral](examples/ch582-trouble-gatt/) in the CH592 Central
+tests. CH592 and CH582M share the [DTM fixture](examples/ch58x-common/dtm.rs)
+and [extended advertiser](examples/ch58x-common/ext_adv.rs). Each chip
+still needs its own timing and stack checks.
 
 ### Reproducing CH592 checks
 
