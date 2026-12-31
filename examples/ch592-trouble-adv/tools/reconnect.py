@@ -6,6 +6,7 @@ import time
 
 from bleak import BleakClient, BleakScanner
 
+SERVICE = "00001000-b0cd-11ec-871f-d45ddf138840"
 VALUE = "00001001-b0cd-11ec-871f-d45ddf138840"
 
 
@@ -55,7 +56,8 @@ async def exercise(args):
     for cycle in range(1, args.cycles + 1):
         device = await BleakScanner.find_device_by_filter(
             lambda dev, adv: adv.local_name == "ch592-host"
-            and dev.address.upper() == args.address.upper(),
+            and dev.address.upper() == args.address.upper()
+            and (not args.scan_rsp or SERVICE in adv.service_uuids),
             timeout=10,
         )
         if device is None:
@@ -65,6 +67,11 @@ async def exercise(args):
         async with BleakClient(
             device, disconnected_callback=lambda _: closed.set(), timeout=15
         ) as client:
+            service = client.services.get_service(SERVICE)
+            char = service.get_characteristic(VALUE) if service else None
+            if char is None or not {"read", "write", "notify"}.issubset(char.properties):
+                raise RuntimeError(f"cycle {cycle} missing service or characteristic properties")
+            print(f"cycle {cycle} service and characteristic found", flush=True)
             # Let the PHY update instant pass on cached-service reconnects.
             await asyncio.sleep(0.65)
             if await client.read_gatt_char(VALUE) != previous:
@@ -103,7 +110,7 @@ async def exercise(args):
                 if await client.read_gatt_char(VALUE) != value:
                     raise RuntimeError("read-back mismatch during hold")
                 print(f"hold read passed at {time.monotonic() - start:.2f} s", flush=True)
-            if args.wait_close:
+            if args.wait_close and cycle == args.cycles:
                 await asyncio.wait_for(closed.wait(), args.wait_close)
         await asyncio.wait_for(closed.wait(), 3)
         print(f"cycle {cycle} disconnected", flush=True)
@@ -112,13 +119,15 @@ async def exercise(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address", required=True, help="example random-static address")
+    parser.add_argument("--scan-rsp", action="store_true",
+                        help="require the vendor service UUID in the scan result")
     parser.add_argument("--dle", action="store_true", help="expect the 244-byte test value")
     parser.add_argument("--check-lengths", action="store_true",
                         help="check a short command plus short and oversized requests")
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--hold", type=int, default=0, metavar="SECONDS")
     parser.add_argument("--wait-close", type=int, default=0, metavar="SECONDS",
-                        help="wait for disconnect after the last read (reason unknown)")
+                        help="wait for disconnect on the final cycle only (reason unknown)")
     args = parser.parse_args()
     if not 1 <= args.cycles <= 0xFFFFFFFF or min(args.hold, args.wait_close) < 0:
         parser.error("use a positive cycle count and nonnegative timeouts")

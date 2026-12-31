@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T20:45:06+08:00"
+updated_at: "2026-12-31T21:03:58+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -174,8 +174,8 @@ are tracked separately. Captures and raw telemetry stay local.
   terminations. See the [subsequent BlueZ runs](#ch592-stack-audits) for
   connection timing and stack use on a newer 32-row image.
 - [PR #67](https://github.com/ch32-rs/wchble/pull/67) established LE 1M
-  Trouble GATT reads and writes with CH585 and Android. That example
-  filters scan requests. SCAN_RSP evidence comes from other images.
+  Trouble GATT reads and writes with CH585 and Android. That build
+  filtered scan requests. The default still does so.
 - [PR #70](https://github.com/ch32-rs/wchble/pull/70) used a CH585 source
   and [passive CH592 scanner](../examples/ch592-ext-scan/) with LE 1M
   primaries and a single 600 µs AuxPtr. On 1M and 2M secondary PHYs it
@@ -214,6 +214,14 @@ limit shorter time grants ([#107](https://github.com/ch32-rs/wchble/issues/107))
   Write Requests take 4 or 244 bytes by build. Commands are silent.
   Short requests get `0x80`, a 5-byte request on the 4-byte value
   gets `0x0D`, and the 245-byte attempt used unsupported Prepare Write (`0x06`).
+
+The later [active scan response build](../examples/ch592-trouble-adv/README.md#active-scan-response-and-reconnect-checks)
+returned the GATT service UUID in 34 captured SCAN_RSP pairs at 149–150 µs.
+It passed 10/10 Bleak reconnects and a separate single-link deadline
+check (`0x16`, one termination ACK, zero supervision loss). An interrupted
+hold recorded three supervision timeouts and two successful recoveries.
+Direct ATT and Bleak shared one Linux controller. A second peer type
+remains open.
 
 ### M2 · Security and privacy
 
@@ -313,6 +321,7 @@ worst-case bound. Use the per-example logs above for other builds.
 | Image or operation | `_ebss` | Gap | Floor | Emitted | Disassembled | Peak | Unused |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Connect-only, schema 2 (60 / 360 s) | `0x20004df8` | 6,664 | 6,144 | 3,984 | 4,000 | 3,964 | 2,700 |
+| Active scan response, four-byte value | `0x200037dc` | 12,324 | 11,264 | 9,312 | 9,328 | 8,832 | 3,492 |
 | M1 short DLE, revised write checks | `0x200038ec` | 12,052 | 11,264 | 9,520 | 9,520 | 9,040 | 3,012 |
 | M2 Secure pairing (`e307b49`) | `0x20003694` | 12,652 | 12,288 | — | — | 9,636 | 3,016 |
 | M2 Secure strict store (#108), no connection | `0x20003694` | 12,652 | 12,288 | 10,976 | 10,992 | 7,972 | 4,680 |

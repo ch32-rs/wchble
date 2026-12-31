@@ -91,7 +91,8 @@ static GATT_VALUE: StaticCell<Characteristic<Value>> = StaticCell::new();
 static GAP_NAME: [u8; 10] = *b"ch592-host";
 static GAP_APPEARANCE: [u8; 2] = [0, 0];
 /// 128-bit service the local CH585 central discovers.
-const SERVICE_UUID: Uuid = Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+const SERVICE_BYTES: [u8; 16] = 0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes();
+const SERVICE_UUID: Uuid = Uuid::new_long(SERVICE_BYTES);
 const VALUE_UUID: Uuid = Uuid::new_long(0x00001001_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 /// GATT counters: 0 reads, 1 writes, 2 notifies, 3 other ATT, 4 last write
 /// (length for dle), 5 disconnects, 6 errors, 7 last four disconnect reasons.
@@ -114,6 +115,7 @@ fn gatt_stat(slot: usize, value: u32) {
 // Read once after the finite run parks at stage 3.
 // Preserve the original Host accept and advertising counter offsets.
 // 0 stage, 4/5 ADV TX OK/error, 7 HCI failure, 16 Host state, 17..22 panic,
+// 40..44 scan requests allowed, responses completed/unconfirmed/late/failed.
 // 31 disconnect request, 32/33 CONNECT_IND seen/admitted,
 // 52 interval, 58 timeout, 64 Host accepts, 65 skipped events, 66 CSA,
 // 67/68 TX/RX PHY, 69/70 negotiated octets, 71/72 peak lengths, 73 elapsed us.
@@ -217,6 +219,11 @@ impl<F: Future> IdleHook for HostIdle<'_, F> {
         match event {
             PeripheralEvent::AdvTxOk => stat_add(4),
             PeripheralEvent::AdvTxErr => stat_add(5),
+            PeripheralEvent::ScanReqAllowed => stat_add(40),
+            PeripheralEvent::ScanRspSent(wchble::rf::Response::Completed) => stat_add(41),
+            PeripheralEvent::ScanRspSent(wchble::rf::Response::Unconfirmed) => stat_add(42),
+            PeripheralEvent::ScanRspLate => stat_add(43),
+            PeripheralEvent::ScanRspErr => stat_add(44),
             PeripheralEvent::ConnectIndSeen => stat_add(32),
             PeripheralEvent::ConnectAdmitted { params, .. } => {
                 stat_add(33);
@@ -243,7 +250,17 @@ async fn advertise_task(
     params.interval_min = Duration::from_millis(100);
     params.interval_max = Duration::from_millis(100);
     params.own_addr_kind = Some(AddrKind::RANDOM);
-    params.filter_policy = AdvFilterPolicy::FilterScan;
+    let mut scan_data = [0; 2 + SERVICE_BYTES.len()];
+    let scan_data: &[u8] = if cfg!(feature = "scan-rsp") {
+        params.filter_policy = AdvFilterPolicy::Unfiltered;
+        scan_data[0] = (1 + SERVICE_BYTES.len()) as u8;
+        scan_data[1] = 0x07; // Complete list of 128-bit service UUIDs.
+        scan_data[2..].copy_from_slice(&SERVICE_BYTES);
+        &scan_data
+    } else {
+        params.filter_policy = AdvFilterPolicy::FilterScan;
+        &[]
+    };
 
     loop {
         match peripheral
@@ -251,7 +268,7 @@ async fn advertise_task(
                 &params,
                 Advertisement::ConnectableScannableUndirected {
                     adv_data: &adv_data,
-                    scan_data: &[],
+                    scan_data,
                 },
             )
             .await
@@ -436,6 +453,7 @@ fn main() -> ! {
     let soft = runner.soft_mut();
     soft.set_le_features(LOCAL_FEATURES);
     soft.ll.adv.chsel = true;
+    #[cfg(not(feature = "scan-rsp"))]
     soft.require_empty_scan_filter();
     soft.set_bd_addr([0x00, 0x00, 0x00, 0xC2, 0xFF, 0xEE]);
     soft.set_random_addr(RAND_ADDR);

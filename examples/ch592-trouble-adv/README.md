@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2026-12-31T19:24:13+08:00"
+updated_at: "2026-12-31T21:07:52+08:00"
 ---
 
 # ch592-trouble-adv
@@ -12,13 +12,20 @@ An `IdleHook` pumps HCI and polls Trouble between events, leaving a 2 ms
 guard before radio deadlines. No timer interrupt drives the Host.
 
 The advertising loop sends legacy connectable and scannable `ADV_IND`.
-Trouble requests the scan-only advertising filter (policy `0x01`). The
-controller enables advertising only with an empty Filter Accept List,
+By default Trouble requests the scan-only advertising filter (policy
+`0x01`). The controller enables advertising only with an empty Filter Accept List,
 so all scan requests are filtered and valid `CONNECT_IND` requests remain
-eligible. Put discovery data in `ADV_IND`. The controller rejects policies
+eligible. Put discovery data in `ADV_IND`. In this configuration the
+controller rejects policies
 `0x00`, `0x02` and `0x03` with HCI status `0x11`. After Reset, configure
 policy `0x01` again before enabling advertising. Enabling with another
 policy or a nonempty list returns `0x0c`.
+
+With `scan-rsp`, Trouble instead requests unfiltered advertising (policy
+`0x00`) and the controller permits scan requests. The flags and name stay
+in `ADV_IND`. `SCAN_RSP` contains the complete list of 128-bit service UUIDs
+(AD type `0x07`), built from the same vendor UUID as the GATT server.
+Both configurations accept connections without an allowlist.
 
 The CH592 RX path selects RX in BB AUTOCFG, clears the TX trigger and
 redirects the previous TX DMA pointer before arming RX.
@@ -49,6 +56,7 @@ budget is 120 s. Select one duration per build.
 
 | Features | Budget | Purpose |
 | --- | ---: | --- |
+| `scan-rsp,phy-peer` | 120 s | Active scan responses and four-byte GATT checks with peer-selected PHY |
 | `short-run` | 30 s | Quick check of the original four-byte value |
 | `short-run,dle` | 30 s | Check fixed-length writes and notifications |
 | `short-run,dle,phy-peer` | 30 s | Long GATT values, peer selects the PHY |
@@ -113,6 +121,40 @@ Response (`0x01`), Write Response (`0x13`) or notification (`0x1B`).
 For one cycle without a hold, expect five reads, one successful write and
 one notification in the firmware counters.
 
+## Active scanning and reconnects
+
+Build once with `cargo build --release --locked --features scan-rsp,phy-peer`.
+Flash the release image and reset before each of the following independent
+runs. Begin the client after the advertiser appears. All runs start with
+the four-byte value 42. Leave the sniffer following the random advertiser.
+
+```sh
+python3 tools/reconnect.py --address "$ADDRESS" --scan-rsp --cycles 11 --wait-close 125
+python3 tools/att.py "$ADDRESS"
+python3 tools/reconnect.py --address "$ADDRESS" --scan-rsp --hold 90 --wait-close 40
+```
+
+The Bleak client checks the service and read/write/notify properties on
+every connection. `--scan-rsp` also requires the service UUID in the scan
+result. BlueZ may cache scan data or services. Confirm the scan response
+on air. With multiple cycles, the client disconnects between cycles and
+`--wait-close` applies only to the final link.
+
+The second command uses Linux Python with Bluetooth socket support.
+It connects by address on fixed ATT CID 4 and discovers the primary
+service, characteristic and CCCD on each socket. It uses the discovered
+handles, checks retention, subscribes and verifies the Write Response,
+notification and read-back. It closes the first two sockets eight seconds
+before opening the next and waits for disconnect on the third. Linux can
+keep the ACL alive across sockets. Count reconnects only if the board
+recorded distinct accepts and disconnects. To check recovery after losing
+a link that wrote 1, run the following without resetting. Both clients
+need the parked counters to identify a local deadline close.
+
+```sh
+python3 tools/att.py "$ADDRESS" --previous 1 --cycles 1
+```
+
 ## Reading a completed run
 
 Do not read SWD during radio activity. Reset, wait out the full budget and
@@ -122,7 +164,7 @@ from the exact ELF. Require `P5STATS[0] == 3` before accepting counters
 
 | Symbol | Word indices |
 | --- | --- |
-| `P5STATS` | 7 last HCI failure, 64 accepts, 65 skipped events, 66 CSA algorithm, 67/68 TX/RX PHY, 69/70 negotiated octets, 71/72 largest LL payloads, 73 elapsed µs. Words 66–72 describe the last link. |
+| `P5STATS` | 7 last HCI failure, 40 allowed scan requests, 41 completed responses, 42 unconfirmed responses, 43 late responses, 44 other response errors, 64 accepts, 65 skipped events, 66 CSA algorithm, 67/68 TX/RX PHY, 69/70 negotiated octets, 71/72 largest LL payloads, 73 elapsed µs. Words 66–72 describe the last link. |
 | `GATTSTATS` | 0 reads, 1 writes, 2 notifications queued, 3 other ATT, 4 last value or length, 5 disconnects, 6 errors, 7 last four reason codes (newest in low byte) |
 | `LINKSTATS` | 16 events, 19 late TX, 20 TX errors, 24 duplicates, 25 retransmissions, 28 termination ACKs, 29 supervision timeouts, 31 RX backpressure, 37 last close reason, 62 unconfirmed TX, 63 bridge failures |
 
@@ -134,6 +176,51 @@ timeouts (`LINKSTATS[29]`).
 ## Peripheral measurements
 
 CH592 board and Linux BlueZ, unencrypted.
+
+### Active scan response and reconnect checks
+
+The 2026-12-31 `scan-rsp,phy-peer` checks used a single release binary
+(SHA-256 `688d7a57c602bf6e66374f39afdfd8db2046aedaf097db614db9f6b014a53534`).
+Each 120 s run began with a reset and ended at stage 3. Both clients used
+one Linux controller, so this covers one peer type.
+
+- Bleak completed an initial connection and 10/10 reconnects without a
+  reset. It checked the service and characteristic, previous value, write,
+  notification and read-back each time. The board recorded 11 accepts,
+  11 disconnects, 22 reads, 11 writes, 11 queued notifications and no
+  supervision timeout. The last reason was `0x16`. The sniffer captured
+  notifications on eight links.
+- In that run the board completed 44 responses to 44 allowed scan
+  requests. The sniffer saw 35 CRC-valid addressed requests and 34
+  immediately adjacent, CRC-valid responses on the same channel. Each
+  carried the vendor service UUID. The gaps were 149 µs (10) and 150 µs
+  (24), with 14, 12 and 8 pairs on channels 37, 38 and 39 respectively.
+- The initial direct ATT check used a two-second socket gap. The board
+  counted two CONNECT_IND indications, one admission and one Host accept.
+  All three discoveries and value exchanges ran on that one link. It
+  closed locally with `0x16`, one termination ACK and no supervision loss.
+  The sniffer missed the successful connection.
+- With eight seconds between sockets, the direct ATT client completed
+  three discovery and value exchanges on three distinct links. The board
+  counted three Host accepts, six reads, three writes, three notifications
+  and disconnects `0x13`, `0x13`, `0x16` with no supervision loss. The
+  sniffer followed two links through discovery and notification. On the
+  last link it saw termination at event 2025 and the ACK at event 2026.
+- A separate Bleak hold ended before the first scheduled read. The board
+  reported three successive supervision timeouts (`0x08`) with no fault
+  injection. After each of the first two it resumed advertising. Direct
+  ATT read back 1 and wrote 2, then Bleak read back 2 and wrote 3. All
+  three links delivered notifications. The third timeout ended that
+  attempt. Its cause remains unknown. This run demonstrates recovery
+  only and is excluded from the deadline check.
+- A fresh single-link Bleak run passed reads at 30.08, 60.11 and 90.10 s
+  after the initial exchange. The board counted 2,401 events, five reads,
+  one write, one notification, 88 duplicates and 90 retransmissions.
+  The sniffer saw the Peripheral send `LL_TERMINATE_IND` (reason `0x13`,
+  SN 1) at event 2399. The Central advanced NESN from 1 to 0 at event
+  2400. Both packets passed CRC. The parked snapshot showed local
+  `0x16` in both Host and link counters, one termination ACK, no
+  supervision timeout and zero late TX, TX errors or bridge failures.
 
 ### V4C startup regression
 
@@ -256,6 +343,7 @@ identifies each measured ELF by its SHA-256 prefix.
 
 | Image | ELF | `_ebss` | Gap | Peak | Remaining |
 | --- | --- | --- | ---: | ---: | ---: |
+| `scan-rsp,phy-peer` | `e5c502fe1171` | `0x200037dc` | 12,324 | 8,832 | 3,492 |
 | `short-run,dle` V4C startup, both runs | `c8c9bc0c395c` | `0x200038cc` | 12,084 | 9,040 | 3,044 |
 | `short-run` command and request checks | `853f51ab7971` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
 | `short-run,dle` command and request checks | `3a50d01e2610` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
@@ -271,8 +359,8 @@ identifies each measured ELF by its SHA-256 prefix.
 
 The 360 s image used `-Zemit-stack-sizes` with a rebuilt core. Its
 `.highcode` and `.highcode_mem` were 2,452 and 1,240 bytes. The V4C
-regression image used 2,420 and 1,312 bytes. The remaining release
-images used the prebuilt core and 2,452 and 1,312 bytes. The
+regression and active scan response images used 2,420 and 1,312 bytes.
+The remaining release images used the prebuilt core and 2,452 and 1,312 bytes. The
 ELF places `transmit`, `respond`, `queue_next_host_fragment`, `memcpy`
 and `memset` in RAM.
 
@@ -285,6 +373,11 @@ dispatch (608), reset helpers (48), bridge retirement (1,152) and channel
 send (336). The corresponding prebuilt-core path totals 9,520 B. The earlier
 1M image's Host poll path reaches 9,760 B including the 2,192 B joined future
 poll and 880 B RX poll.
+
+For `scan-rsp,phy-peer`, a separate `-Zemit-stack-sizes` build gave
+9,312 B through HCI dispatch and bridge retirement. Disassembly of both
+that build and the measured release gave 9,328 B on the channel send
+path including a 16 B copy helper. Both include a 5,312 B main frame.
 
 For the command and request checks, `-Zemit-stack-sizes` with the prebuilt
 core and the disassembled prologues agree on a 9,296 B dispatch path for

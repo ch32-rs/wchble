@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T20:45:06+08:00"
+updated_at: "2026-12-31T21:07:08+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -218,10 +218,16 @@ Completed checks apply to the named image and peer. The
   link for 357.50 s, recorded 31 empty events out of 7,334 and closed at
   the run limit with a termination ACK, local `0x16` and no supervision
   timeout. All 7,453 sampled connection replies measured 149–150 µs.
-- [ ] **Basic Peripheral.** On one release, record discovery, read, write,
-  notify and recovery across two peer types. Check local deadline closure
-  with `0x16`, termination ACK and no supervision loss. Include an allowed
-  SCAN_RSP path. The M1 GATT configuration filters all scan requests.
+- [x] **Basic Peripheral, Linux.** One [GATT release](examples/ch592-trouble-adv/README.md#active-scan-response-and-reconnect-checks)
+  allowed SCAN_RSP, completed 10/10 reconnects and closed locally with
+  `0x16`, a termination ACK and no supervision loss in a single-link run.
+  Separate timeout recovery checks reused the last written value.
+- [ ] **Basic Peripheral, second peer.** Repeat discovery, read, write,
+  notify and recovery on the same release with another peer type. Bleak
+  and direct ATT shared a Linux controller.
+- [ ] **Interrupted Linux hold.** Determine why three links reached
+  supervision timeout on the scan response build. Two subsequent GATT
+  exchanges demonstrated recovery within the same run.
 - [ ] **Hardware faults.** Verify peer receipt after naturally lost TX
   completion and recovery from a physical stop failure. Injected LL results
   do not establish these cases.

@@ -16,6 +16,8 @@ hold-1800 = ["long-run-1800"]
 dle = []
 # Leave PHY selection to the peer.
 phy-peer = []
+# Allow active scanners to fetch the vendor service UUID.
+scan-rsp = []
 
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = [
