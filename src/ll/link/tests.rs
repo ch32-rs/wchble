@@ -305,6 +305,7 @@ struct RecHost {
     feature_request_allowed: bool,
     establishment_limit: Option<u16>,
     can_receive: bool,
+    capacity_requests: Vec<usize>,
     skipped: u32,
     rx_frames: Vec<usize>,
     idle_gaps: u32,
@@ -363,6 +364,7 @@ impl RecHost {
             feature_request_allowed: true,
             establishment_limit: None,
             can_receive: true,
+            capacity_requests: Vec::new(),
             skipped: 0,
             rx_frames: Vec::new(),
             idle_gaps: 0,
@@ -465,8 +467,9 @@ impl LinkHost for RecHost {
         self.skipped += 1;
     }
 
-    fn can_receive_acl(&mut self, _llid: u8, _len: usize) -> bool {
-        self.can_receive
+    fn can_receive_acl(&mut self, _llid: u8, len: usize) -> bool {
+        self.capacity_requests.push(len);
+        self.can_receive && len <= 251
     }
     fn receive_acl(&mut self, llid: u8, payload: &[u8]) -> bool {
         if !self.can_receive {
@@ -738,6 +741,12 @@ impl Harness {
     }
 }
 
+fn peer_frame(header: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = std::vec![header, payload.len() as u8];
+    frame.extend_from_slice(payload);
+    frame
+}
+
 /// An empty LL PDU (LLID 1, length 0).
 fn empty_pdu() -> Vec<u8> {
     std::vec![0x01, 0x00]
@@ -745,9 +754,7 @@ fn empty_pdu() -> Vec<u8> {
 
 /// A CRC-bad frame with a readable header/length only.
 pub(crate) fn bad_crc_frame(header: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = std::vec![header, payload.len() as u8];
-    frame.extend_from_slice(payload);
-    frame
+    peer_frame(header, payload)
 }
 
 fn close_reason(end: EventEnd) -> Option<u8> {
@@ -1224,7 +1231,7 @@ fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
         let mut arm = [0; 2];
         // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
         let result = unsafe {
-            receive_window(
+            receive(
                 &mut h.radio,
                 &h.clock,
                 &mut h.host,
@@ -1233,8 +1240,6 @@ fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
                 FINISH,
                 64,
                 &mut arm,
-                false,
-                usize::from(crate::ll::dle::MAX_LENGTH_FIELD),
             )
         };
         match result {
@@ -1273,7 +1278,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
                 64,
                 &mut arm,
                 true,
-                usize::from(crate::ll::dle::MAX_LENGTH_FIELD),
+                rx_air_limit(false),
             )
         };
         assert!(matches!(result, RxResult::Missed), "air_len {air_len}");
@@ -1299,7 +1304,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
             64,
             &mut arm,
             true,
-            usize::from(crate::ll::dle::MAX_LENGTH_FIELD),
+            rx_air_limit(false),
         )
     };
     assert!(matches!(result, RxResult::Stopped));
@@ -1428,14 +1433,23 @@ fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
     assert!(!h.session.link.has_outstanding());
     assert!(h.host.acked.is_empty());
 
+    // A control reply still outranks the staged ACL.
+    h.session.push_control(ControlPdu::unknown(0xff));
     h.radio.push(FakeRadio::frame(empty_with(false, false)));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
-    assert_eq!(&h.radio.sent[0][2..], &[0x5a; LEN]);
+    assert_eq!(h.radio.sent[0][0] & 3, 3);
+    assert_eq!(&h.radio.sent[0][2..], &[7, 0xff]);
+    assert!(h.session.pending_host.is_active());
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(&h.radio.sent[1][2..], &[0x5a; LEN]);
     assert!(h.host.acked.is_empty());
     assert_eq!(h.host.diag_tx.len(), 1);
 
-    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::frame(empty_with(false, false)));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.host.acked, std::vec![tag]);
@@ -1446,21 +1460,29 @@ fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
     not(feature = "ch573-legacy-ll")
 ))]
 #[test]
-fn dle_prefetch_skips_short_guards_and_encryption_capable_sessions() {
-    for encrypted in [false, true] {
+fn dle_prefetch_requires_more_than_100_us_before_both_deadlines() {
+    for (prepare_left, budget_left, encrypted, staged) in [
+        (100, 5000, false, false),
+        (101, 5000, false, true),
+        (500, 100, false, false),
+        (500, 101, false, true),
+        (500, 5000, true, false),
+    ] {
         let mut h = Harness::new_with_features([u8::from(encrypted), 0, 0, 0, 0, 0, 0, 0]);
         h.session.link.set_max_payloads(124, 124);
         let tag = crate::hci::connection::test_tag(0, 1, 8);
         h.host.acl_tx.push_back(queued_data_acl(tag));
-        if !encrypted {
-            h.clock
-                .now
-                .set(h.session.conn.rx_start_us().wrapping_sub(150));
-        }
+        let prepare = h.session.conn.rx_start_us().wrapping_sub(100);
+        let decision = prepare.wrapping_sub(prepare_left);
+        // The entry expiration check reads the clock once before prefetch.
+        h.clock.now.set(decision.wrapping_sub(h.clock.tick));
         h.radio.push(FakeRadio::missed());
-        assert_eq!(h.event(FINISH), EventEnd::Continue);
-        assert!(!h.session.pending_host.is_active());
-        assert_eq!(h.host.acl_tx.len(), 1);
+        assert_eq!(
+            h.event(decision.wrapping_add(budget_left)),
+            EventEnd::Continue
+        );
+        assert_eq!(h.session.pending_host.is_active(), staged);
+        assert_eq!(h.host.acl_tx.is_empty(), staged);
     }
 }
 
@@ -2597,37 +2619,82 @@ fn a_crc_error_retransmission_closes_a_pending_terminate() {
 }
 
 #[cfg(all(feature = "ch592", not(hci_packet_128)))]
+fn full_dle_peripheral(encrypted: bool) -> (Harness, Encryption<Aes128>) {
+    let mut h = Harness::new_at_with_features(
+        u32::MAX - 500,
+        Some(crate::ll::ctrl::feature_bits(&[
+            crate::ll::ctrl::FEATURE_LE_ENCRYPTION,
+            crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
+        ])),
+    );
+    let key = SessionKey::from_parts(&[1; 16], &[2; 8], &[3; 8], &[4; 4], &[5; 4]);
+    let mut peer = Encryption::new(key.clone(), EncRole::Central, Aes128::new(key.key()));
+    if encrypted {
+        peer.enable_tx();
+        peer.enable_rx();
+        let mut local = Encryption::new(key.clone(), EncRole::Peripheral, Aes128::new(key.key()));
+        local.enable_rx();
+        local.enable_tx();
+        h.session.enc = Some(local);
+        h.session.enc_active = true;
+        h.session.rx_encrypted = true;
+    }
+    let length = &mut h.session.control.data_length;
+    let params = length.local_params();
+    assert_eq!((params.max_tx_octets, params.max_rx_octets), (251, 251));
+    length.on_peer_length(params);
+    h.session.apply_data_length(&mut h.host);
+    (h, peer)
+}
+
+#[cfg(all(feature = "ch592", not(hci_packet_128)))]
+#[test]
+fn ch592_full_dle_encrypted_tx_retries_one_pdu_and_returns_one_credit() {
+    let (mut h, mut peer) = full_dle_peripheral(true);
+    let tag = crate::hci::connection::test_tag(0, 1, 9);
+    let mut acl = queued_data_acl(tag);
+    acl.bytes.fill(0x5a);
+    acl.len = 251;
+    h.host.acl_tx.push_back(acl);
+    for (i, (nesn, sn)) in [(false, false), (false, false), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(prefetch_encrypted(&mut h.host, &mut h.session), None);
+        h.radio.push(FakeRadio::frame(empty_with(nesn, sn)));
+        h.radio.push(FakeRadio::missed());
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+        assert_eq!(h.session.enc.as_ref().unwrap().tx_counter(), 1);
+        assert_eq!(h.host.acked.len(), usize::from(i >= 2));
+    }
+    let first = &h.radio.sent[0];
+    assert_eq!(first[0] & 3, 2);
+    assert_eq!(first[1], 255);
+    assert_eq!(&h.radio.sent[1], first);
+    assert_eq!(h.radio.sent[2][1], 0);
+    assert_eq!(h.host.acked, [tag]);
+    let mut plain = [0; 251];
+    assert_eq!(
+        peer.decrypt(first[0], &first[2..], &mut plain).unwrap(),
+        251
+    );
+    assert_eq!(plain, [0x5a; 251]);
+}
+
+#[cfg(all(feature = "ch592", not(hci_packet_128)))]
 #[test]
 fn ch592_full_dle_receives_251_octets_with_or_without_a_mic() {
     for encrypted in [false, true] {
-        let mut h = Harness::new_at(u32::MAX - 500);
+        let (mut h, mut peer) = full_dle_peripheral(encrypted);
         let plaintext = [0x5a; 251];
         let header = peer_header(2, false, false);
-        let mut frame = std::vec![header, 251];
-        if encrypted {
-            let key = SessionKey::from_parts(&[1; 16], &[2; 8], &[3; 8], &[4; 4], &[5; 4]);
-            let aes = Aes128::new(key.key());
-            let mut peer = Encryption::new(key.clone(), EncRole::Central, aes);
-            peer.enable_tx();
-            let mut local =
-                Encryption::new(key.clone(), EncRole::Peripheral, Aes128::new(key.key()));
-            local.enable_rx();
-            local.enable_tx();
-            h.session.enc = Some(local);
-            h.session.enc_active = true;
-            h.session.rx_encrypted = true;
+        let frame = if encrypted {
             let mut wire = [0; MAX_ENCRYPTED];
-            frame[1] = peer.encrypt(header, &plaintext, &mut wire).unwrap() as u8;
-            frame.extend_from_slice(&wire);
-            assert_eq!(frame[1], 255);
+            assert_eq!(peer.encrypt(header, &plaintext, &mut wire).unwrap(), 255);
+            peer_frame(header, &wire)
         } else {
-            frame.extend_from_slice(&plaintext);
-        }
-        let length = &mut h.session.control.data_length;
-        let params = length.local_params();
-        assert_eq!((params.max_tx_octets, params.max_rx_octets), (251, 251));
-        length.on_peer_length(params);
-        h.session.apply_data_length(&mut h.host);
+            peer_frame(header, &plaintext)
+        };
         h.radio.push(FakeRadio::frame(frame));
         h.radio.push(FakeRadio::missed());
         for _ in 0..10 {
@@ -2636,6 +2703,7 @@ fn ch592_full_dle_receives_251_octets_with_or_without_a_mic() {
                 break;
             }
         }
+        assert_eq!(h.host.capacity_requests, [251]);
         assert_eq!(h.host.acl_rx, std::vec![(2, plaintext.to_vec())]);
         assert_eq!(h.host.stats[STAT_INVALID_PDU], 0);
     }
@@ -3176,9 +3244,7 @@ impl CentralHarness {
     /// Push one peer PDU with the tracked NESN/SN and step once. The peer
     /// acknowledges our TX and its own SN advances.
     fn exchange(&mut self, llid: u8, payload: &[u8]) -> Control {
-        let mut frame = std::vec![peer_header(llid, !self.tx_sn, self.peer_sn)];
-        frame.push(payload.len() as u8);
-        frame.extend_from_slice(payload);
+        let frame = peer_frame(peer_header(llid, !self.tx_sn, self.peer_sn), payload);
         self.radio.push(FakeRadio::frame(frame));
         let control = self.step();
         self.tx_sn = !self.tx_sn;
@@ -3246,6 +3312,90 @@ impl CentralHarness {
         self.link.advance_one().unwrap();
         self.advance_to(self.prepare());
     }
+}
+
+#[cfg(all(feature = "ch592", not(hci_packet_128)))]
+#[test]
+fn central_discards_oversize_plaintext_without_establishing_or_acknowledging() {
+    for len in 252..=255 {
+        let mut h = CentralHarness::new_at(0);
+        h.link.negotiate_full_length(&mut h.host);
+        h.advance_to(h.prepare());
+        let deadline = h.link.conn.supervision_deadline_us();
+        let header = peer_header(2, true, false);
+        h.radio
+            .push(FakeRadio::frame(peer_frame(header, &std::vec![0x55; len])));
+        assert_eq!(h.event(), EventEnd::Continue);
+        assert!(h.host.log.contains(&"oversize"));
+        assert_eq!(h.host.stats[STAT_INVALID_PDU], 1);
+        assert_eq!(h.host.stats[STAT_EMPTY_EVENTS], 1);
+        assert!(!h.link.conn.established());
+        assert_eq!(h.link.conn.supervision_deadline_us(), deadline);
+        assert_eq!(h.host.connections, 0);
+        assert!(h.host.capacity_requests.is_empty());
+        // The same SN and NESN must work on the next valid frame.
+        h.complete();
+        h.radio
+            .push(FakeRadio::frame(peer_frame(header, &[0x5a; 251])));
+        assert_eq!(h.event(), EventEnd::Continue);
+        assert_eq!(h.radio.sent[1], h.radio.sent[0]);
+        assert_eq!(h.host.connections, 1);
+        assert_eq!(h.host.acl_rx, std::vec![(2, std::vec![0x5a; 251])]);
+        // Once established, the same miss must not refresh supervision
+        // or acknowledge our next transmission either.
+        h.complete();
+        let deadline = h.link.conn.supervision_deadline_us();
+        let header = peer_header(2, false, true);
+        h.radio
+            .push(FakeRadio::frame(peer_frame(header, &std::vec![0; len])));
+        assert_eq!(h.event(), EventEnd::Continue);
+        assert_eq!(h.link.conn.supervision_deadline_us(), deadline);
+        assert_eq!(h.host.stats[STAT_INVALID_PDU], 2);
+        h.complete();
+        h.radio.push(FakeRadio::frame(peer_frame(header, &[42])));
+        assert_eq!(h.event(), EventEnd::Continue);
+        assert_eq!(h.radio.sent[3], h.radio.sent[2]);
+        assert_eq!(h.host.capacity_requests, [251, 1]);
+        assert_eq!(h.host.acl_rx[1], (2, std::vec![42]));
+        assert_eq!(h.host.stats[STAT_SUPERVISION], 0);
+    }
+}
+
+#[cfg(feature = "ch592")]
+#[test]
+fn central_bad_crc_oversize_header_keeps_the_scheduled_anchor() {
+    let mut h = CentralHarness::new_at(0);
+    h.link.negotiate_full_length(&mut h.host);
+    h.advance_to(h.prepare());
+    let start = h.link.conn.event_start_us();
+    h.radio.push(FakeRadio::bad_frame(std::vec![0x06, 255]));
+    assert_eq!(h.event(), EventEnd::Continue);
+    assert!(h.link.conn.established());
+    assert_eq!(h.host.stats[STAT_FIRST_ANCHOR_US], start);
+    assert_eq!(h.host.stats[STAT_CRC_ERR], 1);
+    assert_eq!(h.host.stats[STAT_INVALID_PDU], 0);
+    assert!(h.host.capacity_requests.is_empty());
+    h.complete();
+    assert_eq!(
+        h.link.conn.event_start_us(),
+        start + u32::from(params().interval) * 1250
+    );
+    assert_eq!(h.exchange(2, &[42]), Control::Continue);
+    assert_eq!(h.host.acl_rx, std::vec![(2, std::vec![42])]);
+}
+
+#[cfg(all(feature = "ch592", not(hci_packet_128)))]
+#[test]
+fn central_accepts_255_encrypted_octets_with_251_bytes_of_host_capacity() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let mut peer = establish_encryption(&mut h);
+    h.link.negotiate_full_length(&mut h.host);
+    h.complete();
+    let mut wire = [0; 255];
+    assert_eq!(peer.encrypt(2, &[0x5a; 251], &mut wire).unwrap(), 255);
+    assert_eq!(h.exchange(2, &wire), Control::Continue);
+    assert_eq!(h.host.capacity_requests, [251]);
+    assert_eq!(h.host.acl_rx, std::vec![(2, std::vec![0x5a; 251])]);
 }
 
 #[test]

@@ -35,6 +35,8 @@ jobs:
             features: ch573,controller,small-ram
           - profile: CH592 controller small-ram
             features: ch592,controller,small-ram
+          - profile: CH592 small-ram with 128-byte HCI packets
+            features: ch592,controller,small-ram,hci-packet-128
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,6 +125,9 @@ jobs:
           - example: ch592-trouble-adv
             trouble: true
             features: dle,hold-1800
+          - example: ch592-trouble-adv
+            trouble: true
+            features: long-run,dle
           - example: ch592-trouble-adv
             trouble: true
             features: dle,phy-peer,short-run

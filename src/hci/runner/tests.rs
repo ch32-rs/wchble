@@ -801,12 +801,21 @@ fn dle_commands_report_the_maximum_and_store_the_suggestion() {
     pollster::block_on(async {
         inject_cmd(0x202f, &[]);
         runner.serve_one().await;
-        let max = LL_MAX_PLAINTEXT as u8;
-        expect_command_complete(
-            0x202f,
-            HCI_SUCCESS,
-            &[max, 0, 0x48, 0x08, max, 0, 0x48, 0x08],
-        );
+        let tx = if cfg!(feature = "ch573-legacy-ll") {
+            27
+        } else if cfg!(feature = "ch573-dle") {
+            124
+        } else if cfg!(feature = "ch592") {
+            251
+        } else {
+            247
+        };
+        let rx = if cfg!(hci_packet_128) {
+            tx.min(124)
+        } else {
+            tx
+        };
+        expect_command_complete(0x202f, HCI_SUCCESS, &[tx, 0, 0x48, 0x08, rx, 0, 0x48, 0x08]);
 
         inject_cmd(0x2060, &[]);
         runner.serve_one().await;
@@ -834,9 +843,8 @@ fn dle_commands_report_the_maximum_and_store_the_suggestion() {
         assert_eq!(runner.suggested_data_length(), (247, 2120));
         assert_eq!(runner.suggested_data_length_explicit(), Some((247, 2120)));
 
-        // 251 octets / 2120 us is wire-valid even though this controller
-        // negotiates 247: the suggestion is stored and clamped when a
-        // session applies it.
+        // Store the wire-valid suggestion. Each session clamps it to
+        // the local TX limit when applying it.
         inject_cmd(0x2024, &[0xfb, 0, 0x48, 0x08]);
         runner.serve_one().await;
         expect_command_complete(0x2024, HCI_SUCCESS, &[]);

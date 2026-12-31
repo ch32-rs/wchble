@@ -9,7 +9,7 @@ use bt_hci::transport::PacketKind;
 
 use crate::crypto::Aes128;
 use crate::ll::adv::DataOp;
-use crate::ll::dle::{LL_LEGACY_PAYLOAD, LL_LEGACY_TIME_US, LL_MAX_PLAINTEXT, LL_MAX_TIME_US};
+use crate::ll::dle::{DataLength, LL_LEGACY_PAYLOAD, LL_LEGACY_TIME_US};
 use crate::ll::dtm::{self as ll_dtm, DtmConfig, DtmMode};
 use crate::ll::privacy::{
     is_resolvable, Poll, Privacy, PrivacyStats, ResolvingEntry, MAX_FILTER_ACCEPT_LIST,
@@ -1681,17 +1681,19 @@ impl SoftRunner {
                 self.pending_reply = Some(transport::command_complete_packet(opcode, status, &[]));
                 return;
             }
-            // LE Read Maximum Data Length. The fields are payload octets, so
-            // the configured air ceiling minus the MIC is what we can grant.
+            // LE Read Maximum Data Length uses TX first. RX must also fit
+            // the Host transport, just as in our LL_LENGTH_REQ/RSP.
             0x202f if params.is_empty() => {
-                let octets = LL_MAX_PLAINTEXT.to_le_bytes();
-                let time = LL_MAX_TIME_US.to_le_bytes();
+                let limits = DataLength::new().local_params();
+                let [tx_lo, tx_hi] = limits.max_tx_octets.to_le_bytes();
+                let [tx_t_lo, tx_t_hi] = limits.max_tx_time.to_le_bytes();
+                let [rx_lo, rx_hi] = limits.max_rx_octets.to_le_bytes();
+                let [rx_t_lo, rx_t_hi] = limits.max_rx_time.to_le_bytes();
                 self.pending_reply = Some(transport::command_complete_packet(
                     opcode,
                     HCI_SUCCESS,
                     &[
-                        octets[0], octets[1], time[0], time[1], octets[0], octets[1], time[0],
-                        time[1],
+                        tx_lo, tx_hi, tx_t_lo, tx_t_hi, rx_lo, rx_hi, rx_t_lo, rx_t_hi,
                     ],
                 ));
                 return;

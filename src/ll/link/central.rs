@@ -23,15 +23,15 @@ use crate::rf::LinkRadio;
 use crate::time::InstantUs;
 
 use super::{
-    earlier, reached, receive, Control, DeferredRx, EncTx, EventEnd, LinkHost, RxResult,
-    LOCAL_VERSION, SEC_ACTIVE, SEC_ENCRYPTED_RX, SEC_ENCRYPTED_TX, SEC_ENC_REQ, SEC_ENC_RSP,
-    SEC_LTK_REPLY, SEC_LTK_REQUEST, SEC_MIC_FAILURE, SEC_PREPARED, SEC_START_REQ, SEC_START_RSP,
-    STAT_ACCEPTED, STAT_BRIDGE_FAIL, STAT_CHANNEL, STAT_CLOSE_REASON, STAT_CONNECT_FAIL,
-    STAT_CONTROL_RX, STAT_DUPLICATE, STAT_EMPTY_EVENTS, STAT_EVENTS, STAT_EVENT_NO,
-    STAT_FIRST_ANCHOR, STAT_FIRST_ANCHOR_US, STAT_INVALID_PDU, STAT_LAST_CONTROL, STAT_LAST_HEADER,
-    STAT_LAST_LEN, STAT_MAX_CONNECTION_US, STAT_RETRANSMIT, STAT_RX_BACKPRESSURE, STAT_RX_PDUS,
-    STAT_SUPERVISION, STAT_TERMINATED_ACK, STAT_TERMINATION_EXPIRED, STAT_TX_ERR, STAT_TX_LATE,
-    STAT_TX_OK,
+    earlier, reached, receive_window, rx_air_limit, Control, DeferredRx, EncTx, EventEnd, LinkHost,
+    RxResult, LOCAL_VERSION, SEC_ACTIVE, SEC_ENCRYPTED_RX, SEC_ENCRYPTED_TX, SEC_ENC_REQ,
+    SEC_ENC_RSP, SEC_LTK_REPLY, SEC_LTK_REQUEST, SEC_MIC_FAILURE, SEC_PREPARED, SEC_START_REQ,
+    SEC_START_RSP, STAT_ACCEPTED, STAT_BRIDGE_FAIL, STAT_CHANNEL, STAT_CLOSE_REASON,
+    STAT_CONNECT_FAIL, STAT_CONTROL_RX, STAT_DUPLICATE, STAT_EMPTY_EVENTS, STAT_EVENTS,
+    STAT_EVENT_NO, STAT_FIRST_ANCHOR, STAT_FIRST_ANCHOR_US, STAT_INVALID_PDU, STAT_LAST_CONTROL,
+    STAT_LAST_HEADER, STAT_LAST_LEN, STAT_MAX_CONNECTION_US, STAT_RETRANSMIT, STAT_RX_BACKPRESSURE,
+    STAT_RX_PDUS, STAT_SUPERVISION, STAT_TERMINATED_ACK, STAT_TERMINATION_EXPIRED, STAT_TX_ERR,
+    STAT_TX_LATE, STAT_TX_OK,
 };
 
 /// Response window after our event packet, as in the single-link example.
@@ -281,6 +281,13 @@ impl<E: AesEngine> CentralLink<E> {
     #[cfg(test)]
     pub(super) fn termination_deadline_us(&self) -> Option<u32> {
         self.control.termination_deadline_us()
+    }
+
+    #[cfg(all(test, feature = "ch592"))]
+    pub(super) fn negotiate_full_length(&mut self, host: &mut impl LinkHost) {
+        let length = &mut self.control.data_length;
+        length.on_peer_length(length.local_params());
+        self.apply_data_length(host);
     }
 
     /// Hard deadline of the next event, with the cause the table reports.
@@ -1227,7 +1234,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     let mut arm_times = [0; 2];
     // SAFETY: forwarded from this unsafe entry point's caller.
     let packet = match unsafe {
-        receive(
+        receive_window(
             radio,
             clock,
             host,
@@ -1236,6 +1243,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             rx_expires,
             capture_us,
             &mut arm_times,
+            false,
+            rx_air_limit(l.rx_encrypted),
         )
     } {
         RxResult::Packet(packet) => packet,

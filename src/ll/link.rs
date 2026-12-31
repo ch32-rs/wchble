@@ -1184,7 +1184,16 @@ impl<E: AesEngine> Session<E> {
     }
 }
 
-/// Arm RX, wait for this exchange's frame and stop after reception.
+// Only encrypted data can use the four extra MIC octets.
+fn rx_air_limit(rx_encrypted: bool) -> usize {
+    if rx_encrypted {
+        MAX_ENCRYPTED
+    } else {
+        usize::from(crate::ll::dle::MAX_LENGTH_FIELD)
+    }
+}
+
+/// Arm RX for an unencrypted frame and stop after reception.
 ///
 /// # Safety
 ///
@@ -1215,7 +1224,7 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
             capture_timeout_us,
             arm_times,
             false,
-            MAX_ENCRYPTED,
+            rx_air_limit(false),
         )
     }
 }
@@ -1533,7 +1542,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     let prepare = s.conn.rx_start_us().wrapping_sub(100);
     // On CH573 and CH592, staging a Host ACL and copying a long fragment
     // after RX can miss the response deadline. Use the existing pending slot while
-    // there is still at least 100 us of idle time before RF preparation.
+    // more than 100 us remain before both RF preparation and expiry.
     // Leave fragmentation, control priority and SN ownership to the usual
     // post-RX path. Encryption has its own prefetch and counter rules.
     #[cfg(all(
@@ -1586,12 +1595,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 capture_us,
                 &mut arm_times,
                 true,
-                // Only encrypted data can use the four extra MIC octets.
-                if s.rx_encrypted {
-                    MAX_ENCRYPTED
-                } else {
-                    usize::from(crate::ll::dle::MAX_LENGTH_FIELD)
-                },
+                rx_air_limit(s.rx_encrypted),
             )
         };
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]

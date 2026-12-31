@@ -1341,6 +1341,25 @@ mod tests {
         assert!(!ctrl.data_length.negotiated());
     }
 
+    #[cfg(feature = "ch592")]
+    #[test]
+    fn dle_wire_fields_exclude_extra_mic_storage() {
+        for (rx, tx) in [(252, 255), (255, 252)] {
+            let params = LengthParams {
+                max_rx_octets: rx,
+                max_rx_time: 2120,
+                max_tx_octets: tx,
+                max_tx_time: 2120,
+            };
+            for (opcode, pdu) in [
+                (0x14, ControlPdu::length_req(params)),
+                (0x15, ControlPdu::length_rsp(params)),
+            ] {
+                assert_eq!(pdu.as_bytes(), &[opcode, 251, 0, 0x48, 8, 251, 0, 0x48, 8]);
+            }
+        }
+    }
+
     #[test]
     fn dle_lengths_are_clamped_and_bad_lengths_rejected() {
         let mut c = connection();
@@ -1358,7 +1377,7 @@ mod tests {
             &[0x15, rx_lo, rx_hi, 0x48, 0x08, tx, 0, 0x48, 0x08]
         );
         // The peer's 1 us time field is clamped to the 328 us floor, which
-        // admits 31 octets on air; the 247-octet grant cannot widen that.
+        // admits 31 octets on air; a larger octet grant cannot widen that.
         assert_eq!(ctrl.data_length.rx_octets(true), 31);
         let mut ctrl = ControlState::new();
         ctrl.local_features = feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION]);
