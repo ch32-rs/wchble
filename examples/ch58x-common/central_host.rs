@@ -5,7 +5,6 @@ use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal}
 use embassy_time::Duration;
 use trouble_host::prelude::*;
 
-pub const LOCAL: [u8; 6] = [0x76, 0, 0, 0xee, 0xff, 0xc2];
 // The fixture advertises its random-static identity without privacy.
 const PEER: [u8; 6] = [0x83, 0, 0, 0xee, 0xff, 0xc1];
 const SERVICE: Uuid = Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());

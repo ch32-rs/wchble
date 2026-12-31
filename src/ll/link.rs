@@ -1229,14 +1229,14 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     }
 }
 
-/// Receive an advertising-channel request. Allow a backend to keep the
-/// engine primed for SCAN_RSP, as required by CH592.
+/// Receive a legacy advertising-channel PDU. Allow a backend to keep the
+/// engine primed for SCAN_RSP or CONNECT_IND, as required by CH592.
 ///
 /// # Safety
 /// As for [`receive`], but on a packet the caller must stop the engine
 /// before reusing the radio or either DMA buffer, including ignored PDUs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn receive_advertising<H: LinkHost, R: LinkRadio, C: InstantUs>(
+pub unsafe fn receive_advertising<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
     clock: &C,
     host: &mut H,

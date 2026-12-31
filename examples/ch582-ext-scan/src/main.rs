@@ -259,7 +259,15 @@ fn receive(
         }
     }
     let rssi = radio.rssi();
-    if !stop(radio, clock) {
+    if completed {
+        // CH582 receives into scratch. Only finish_rx copies the completed
+        // frame to the caller before stop discards the DMA destination.
+        if !radio.finish_rx(clock, false) {
+            inc(STOP_FAIL);
+            put(STAGE, STAGE_STOP_FAIL);
+            park();
+        }
+    } else if !stop(radio, clock) {
         park();
     }
     Some(RxWindow {

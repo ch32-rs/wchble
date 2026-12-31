@@ -163,6 +163,25 @@ jobs:
             trouble: true
             no_default: true
             features: long-run,demo-key
+          - example: ch592-central
+            trouble: true
+          - example: ch592-dtm
+          - example: ch592-dtm
+            no_default: true
+            features: role-tx,phy-1m
+          - example: ch592-dtm
+            no_default: true
+            features: role-rx,phy-2m
+          - example: ch592-dtm
+            no_default: true
+            features: role-tx,phy-2m
+          - example: ch592-ext-adv
+          - example: ch592-ext-adv
+            features: phy-2m
+          - example: ch592-ext-adv
+            features: periodic
+          - example: ch592-ext-adv
+            features: periodic,phy-2m
           - example: ch592-ext-scan
           - example: ch592-ext-scan
             features: sync
