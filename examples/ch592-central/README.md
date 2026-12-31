@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2026-12-31T22:56:48+08:00"
+updated_at: "2026-12-31T23:07:14+08:00"
 ---
 
 # CH592 Central
@@ -18,8 +18,9 @@ controller draws connection parameters from a deterministic boot seed.
 The fixture uses unencrypted LE 1M, CSA #1, a 30 ms interval and a 2 s
 supervision timeout. It advertises no optional LL features. The peer's
 PHY request gets an unknown response and the peer logs a PHY update
-failure (Host error stage 20) on each link. No secure Central, 2M data
-link or HOGP client coverage is implied.
+failure (Host error stage 20) on each link. For LE 1M pairing and encrypted Report mode see
+the separate [keyboard client](../ch592-hogp/README.md).
+Neither example verifies a 2M Central link.
 
 ## Reproduce the run
 

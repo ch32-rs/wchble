@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-05T11:53:58+08:00"
-updated_at: "2026-12-31T20:47:36+08:00"
+updated_at: "2026-12-31T23:07:14+08:00"
 ---
 
 # Chip and family navigation
@@ -76,12 +76,13 @@ target and linker configuration.
 | [Secure](examples/ch592-secure/) | Single bond, local RPA by default | `identity-adv,fal-filter` for static advertising with filtering |
 | [Keyboard](examples/ch592-hid-keyboard/) | Peripheral HID | Secure by default, `--no-default-features` for plain ATT. Use `demo-key` only in isolation. |
 | [Central](examples/ch592-central/) | One peer by address or experimental [1P+1C](examples/ch592-central/README.md#concurrent-1p1c) | Default for single-link. `--no-default-features --features cp` for the dual-role build, host audit only. |
+| [Keyboard client](examples/ch592-hogp/) | Non-bonding LESC Central with encrypted Report mode | Default. Use the [volatile CH582M keyboard](examples/ch592-hogp/README.md#build-and-run) as the peer. |
 | [DTM](examples/ch592-dtm/) | In-process HCI RX or TX | Default 1M RX. For other pairs use `--no-default-features` and one role and PHY. |
 | [Extended advertiser](examples/ch592-ext-adv/) | Single AUX | Add `periodic` for the train and `phy-2m` for 2M secondary packets |
 
 The first three examples select `riscv32imc-unknown-none-elf`. The other
-six use `riscv32imac-unknown-none-elf`. Use `cargo build --locked --release`
-for the eight examples with tracked lockfiles. For instance, from the
+seven use `riscv32imac-unknown-none-elf`. Use `cargo build --locked --release`
+for the nine examples with tracked lockfiles. For instance, from the
 repository root run one of these commands.
 
 ```sh
@@ -94,8 +95,8 @@ repository root run one of these commands.
 
 `small-ram` reduces HCI queues. `small-ram-highcode` also places
 time-critical response code in SRAM for T_IFS. Trouble GATT uses this
-profile with full packet buffers. Secure and Central add `hci-packet-128`.
-HID adds `ll-packet-128`, which also selects 128-byte HCI packets and
+profile with full packet buffers. Secure, Central and the keyboard client add `hci-packet-128`.
+The Peripheral keyboard adds `ll-packet-128`, which also selects 128-byte HCI packets and
 limits LL plaintext to 124 octets with space for the MIC. Recheck
 [stack headroom](docs/ble-capability-parity.md#ch592-stack-audits) after
 changing features, dependencies or compiler.

@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T22:56:48+08:00"
+updated_at: "2026-12-31T23:09:57+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -74,7 +74,7 @@ Rules:
 | Broadcaster | `EXAM/BLE/Broadcaster/APP/broadcaster.c` | `GAPRole_BroadcasterInit`; `GAP_ADTYPE_ADV_NONCONN_IND`; 100 ms interval | `board-verified` legacy `ADV_NONCONN_IND` on CH573/CH585 (`src/ll/adv.rs`, `examples/ch585-rf-smoke`, `examples/ch573-adv`) | None for legacy broadcaster |
 | Observer | `EXAM/BLE/Observer/APP/observer.c` | `GAPRole_ObserverInit`; active scan `TRUE`; 4.8 s scan duration | `board-verified` passive legacy observer (`src/ll/scan.rs`, `examples/ch573-observer`, `examples/ch585-observer`); active scan exists separately (`ch573-scanner`, `ch585-active-scanner`) | CH592 passively finds a legacy target in the Central fixture. Active scanning on CH592 remains unverified |
 | Peripheral | `EXAM/BLE/Peripheral/APP/peripheral.c` | `GAPRole_PeripheralInit`; `ADV_IND` + scan response; 2M request after connect | `board-verified` single-link peripheral (`src/ll/link.rs`, `examples/ch585-peripheral`, `examples/ch32v208-ble`) | LE 2M Peripheral verified on CH585, CH582M and [CH592](#ch592-evidence). V208 2M is `code` |
-| Central | `EXAM/BLE/Central/APP/central.c` | `GAPRole_CentralInit`; GATT client discovery/read/write; 2M request | `board-verified` single-link central + GATT client on [CH573 with a CH582 peer](../examples/ch573-central/README.md) (LE 1M), [CH592 with a CH582M peer](../examples/ch592-central/README.md) (LE 1M) and CH585 (`src/ll/link/central.rs`, `examples/ch585-central`); V208 uses scheduled `tx_basic` initiate (auto-TIFS `0xD9` dead on silicon; `CONNECT_OFFSET=120`) — Mac and Android short-run board-verified 3/3 (`examples/ch32v208-central`, 2026-12-16) | No multi-central yet. V208 and CH592 Central HOGP and LESC still open |
+| Central | `EXAM/BLE/Central/APP/central.c` | `GAPRole_CentralInit`; GATT client discovery/read/write; 2M request | `board-verified` single-link central + GATT client on [CH573 with a CH582 peer](../examples/ch573-central/README.md) (LE 1M), [CH592 with a CH582M peer](../examples/ch592-central/README.md) (LE 1M) and CH585 (`src/ll/link/central.rs`, `examples/ch585-central`); V208 uses scheduled `tx_basic` initiate (auto-TIFS `0xD9` dead on silicon; `CONNECT_OFFSET=120`) — Mac and Android short-run board-verified 3/3 (`examples/ch32v208-central`, 2026-12-16) | No multi-central yet. V208 Central HOGP and LESC still open. [CH592 encrypted keyboard client](../examples/ch592-hogp/README.md) verified with a CH582M peer |
 | Combined peripheral + central | `EXAM/BLE/CentPeri/APP/centPeri_main.c` | Calls both `GAPRole_PeripheralInit` and `GAPRole_CentralInit` | `board-verified` 1P+1C on CH585 (`examples/ch585-trouble-gatt --features cp`) and V208 outbound GATT (`examples/ch32v208-cp-gatt`, Mac `wch208-c1`/`FFF1`, `CONNECT_OFFSET=120`, 2026-12-16 combined image; crate split 2026-12-19 not re-run); V208 HOGP builds/links (binary), board not verified | V208 HOGP board round still open. CH592 1P+1C passes static sizing and awaits board checks |
 | Multiple central links | `EXAM/BLE/MultiCentral/APP/multiCentral.c`; `CONFIG.h` `CENTRAL_MAX_CONNECTION=3` | Up to 3 central links | `code`/`host-tested` 4-slot table behind `multi-link` (`src/ll/sched.rs`, `src/hci/transport.rs`) | CH585 round peer-limited at 1 outbound link |
 | Multiple peripheral + central | `EXAM/BLE/MultiCentPeri/APP/multiCentPeri_main.c`; `CONFIG.h` `PERIPHERAL_MAX_CONNECTION=1`, `CENTRAL_MAX_CONNECTION=3` | 1 peripheral + 3 central by default | `code`/`host-tested` 1P+3C (`examples/ch585-trouble-gatt --features multi-link`); V208 example builds (`ch32v208-cp-gatt --features multi-link`) but board round is **SRAM-limited** (SoftRunner ~32 KiB + 4×CpLink; Host never arms RF, 2026-12-16 combined image; crate split 2026-12-19 not re-run) | CH585 peer-limited; V208 SRAM-limited on 64 KiB |
@@ -141,7 +141,7 @@ connection. Coexistence must be tested separately.
 | CH585 BLE Host | CH585 EVT examples | Full vendor Host/GATT roles | `board-verified` Host/GATT/central/HOGP (`examples/ch585-trouble-gatt`, `ch585-central`) | Primary target |
 | CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`), SoftRunner DTM (`examples/ch32v208-dtm`), extended scan/sync (`examples/ch32v208-ext-scan`), raw-HCI extended/periodic advertising (`examples/ch32v208-ext-adv`), encrypted HID keyboard + privacy/FAL (`examples/ch32v208-hid-keyboard`, 2026-12-16; privacy/FAL re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix), Mac/Android central 3/3 via scheduled TX (`examples/ch32v208-central`, `CONNECT_OFFSET=120`, 2026-12-16), CP 1P+1C outbound GATT (`examples/ch32v208-cp-gatt`, 2026-12-16 combined image); HOGP builds/links (binary) on the 2026-12-19 split crate, board not verified; 1P+3C `multi-link` SRAM-limited | Secondary target; Coded explicitly rejected; PAwR not verified |
 | CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 Host/GATT Mac (2026-12-17) and Android ADV+GATT (2026-12-18) on `examples/ch573-trouble-adv`. Central discovery, read, write and reconnect with CH582 on `examples/ch573-central`. Unencrypted Peripheral HID on `examples/ch573-hid-keyboard` | [Linux BlueZ reconnect, deadline expiry and two 30-minute holds](../examples/ch573-trouble-adv/README.md#reconnect-checks) verified 2026-12-30/31. One intermediate hold timed out |
-| CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController. The local CH592 EVT has no PAwR folder | [Separate Peripheral, HID and Central examples](#ch592-evidence) are `board-verified` | [Open gates](../BACKLOG.md#ch592) include privacy, termination and concurrency |
+| CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController. The local CH592 EVT has no PAwR folder | [Separate Peripheral, HID and Central examples](#ch592-evidence) are `board-verified` | [Open gates](../BACKLOG.md#ch592) include Peripheral recovery, hardware faults and concurrency |
 | CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus RemoteController | Shared LinkRadio; CH582M Trouble GATT (`examples/ch582-trouble-gatt`, PR #74: 2M, LESC bonding, RPA/FAL, 251 B DLE, CSA #2), DTM/ext-adv/ext-scan (PR #75), Central (`examples/ch582-central`, PR #76), and Peripheral HID (`examples/ch582-hid-keyboard`, PR #78) are board-verified on CH582M | Concurrent 1P+1C / Central HOGP is `SRAM-limited` on 32 KiB SRAM (`>33.3 KiB`, PR #79); separate CH583M board validation deferred |
 | CH572 / CH595 | CH572/CH595 EVT examples | CH572: peripheral/HID/SpeedTest/RF_PHY; CH595: broad family | `absent`; both are `stub_radio!` backends | Out of scope until MMIO is ported and a board is available |
 
@@ -152,7 +152,7 @@ connection. Coexistence must be tested separately.
 | CH585 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Host/GATT, central, HID, NUS, HOGP | `board-verified` | Primary target; 128 KiB SRAM; Coded not listed |
 | CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM, extended scan/sync, raw-HCI ext/periodic adv, HID keyboard + privacy/FAL, central, CP 1P+1C | `board-verified` (HID/privacy/FAL/DTM/ext/periodic/central Mac+Android; CP outbound GATT) | Secondary target; 64 KiB SRAM; HOGP builds/links (binary), board not verified; 1P+3C multi-link SRAM-limited (`multi-link` Host links ~49 KiB BSS) |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable + Host GATT (Mac + Android + Linux BlueZ) and single-link Central GATT client (CH582), [1M DTM](../examples/ch573-dtm/README.md), [unencrypted keyboard](../examples/ch573-hid-keyboard/README.md), [124-octet DLE and volatile privacy](../examples/ch573-trouble-adv/README.md#dle-and-privacy-on-18-kib) | `board-verified` | P5 Mac GATT 2026-12-17; Android ADV+GATT 2026-12-18 (`d4c838c2…`); 18 KiB SRAM; `small-ram` HCI 128 B; RX polling, stop and timed TX in `.highcode` |
-| CH592 | 5.4 | 2M/1M | `LinkRadio` rejects Coded | [Nine board examples](../FAMILIES.md#ch592-builds) | `board-verified` [RF, GATT, security, keyboard, Central, DTM, extended and periodic TX/RX](#ch592-evidence) in separate runs | 26 KiB. The [1P+1C build](#ch592-stack-audits) fits statically. Board check pending. No four-link run |
+| CH592 | 5.4 | 2M/1M | `LinkRadio` rejects Coded | [Ten board examples](../FAMILIES.md#ch592-builds) | `board-verified` [RF, GATT, security, keyboard, Central, DTM, extended and periodic TX/RX](#ch592-evidence) in separate runs | 26 KiB. The [1P+1C build](#ch592-stack-audits) fits statically. Board check pending. No four-link run |
 | CH582M | 5.3 | 2M/1M (`board-verified`) | Shared CH582/CH583 LinkRadio | [Peripheral](../examples/ch582-peripheral/README.md), [Trouble GATT](../examples/ch582-trouble-gatt/README.md), [DTM](../examples/ch582-dtm/src/main.rs), [ext-adv](../examples/ch582-ext-adv/src/main.rs), [ext-scan](../examples/ch582-ext-scan/src/main.rs), [central](../examples/ch582-central/src/main.rs), [HID keyboard](../examples/ch582-hid-keyboard/README.md) | BlueZ GATT + LESC bonding/RPA/2M/DLE/CSA #2 (#74); dual-board 1M/2M DTM, ext/periodic adv & scan/sync (#75); dual-board Central GATT (#76); BlueZ HID keyboard (#78); 2-slot control FIFO & `.highcode` `respond()` halved `DUP`/`RETX` (#81); 10/10 bonded reconnect on `main` `70ed723` (`TX_LATE = 1`, `SUPV = 0`, `errors = 0`, ELF `89b2ce2b...`) & 1,800.0 s sustained encrypted run (`8117daa`) vs BlueZ + dual-board supervision-timeout recovery (#92) | Second peer type (macOS/Android/iOS), library-wide Issue #9 TX timeout quiescence audit, and optional `TX_LATE = 0` / 1M & 2M air `T_IFS` calibration open; concurrent 1P+1C & Central HOGP `SRAM-limited` on 32 KiB (#79) |
 | CH583M | 5.3 | Datasheet lists 2M/1M/500K/125K | Shares the `ch583` backend | Uses CH582M examples | Deferred (shares `ch583` backend and `LIBCH58xBLE.a` with CH582M) | Separate CH583M board validation deferred |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
@@ -311,8 +311,8 @@ The following results refer to the revised firmware.
   six connections, two in the first capture and three in the second.
   All five showed 149–150 µs from ADV_IND end to CONNECT_IND start
   and an acknowledged termination. The peer PHY request
-  received `LL_UNKNOWN_RSP`. Controller FAL initiation, 2M Central,
-  LESC and Central HOGP remain unverified. A missing ACK and `0x08` on
+  received `LL_UNKNOWN_RSP`. Controller FAL initiation and 2M Central
+  remain unverified. This image did not test security or HID. A missing ACK and `0x08` on
   `5d5aeb8` remain unexplained. Submitted but unconfirmed initiation
   has simulation evidence only.
 - A later [paired termination audit](../examples/ch592-central/README.md#paired-termination-audit)
@@ -320,6 +320,12 @@ The following results refer to the revised firmware.
   peer ACK. CH592 recorded two missed windows and one bad CRC in the
   corresponding events. The peer had closed before the retries.
   The physical cause remains open.
+- The separate [CH592 keyboard client](../examples/ch592-hogp/README.md#board-results)
+  used LESC Just Works without bonding. It discovered HID over the encrypted
+  link, checked the 63-byte map, wrote and read the LED value, and
+  verified two presses and releases in Report mode. Late transmissions
+  occurred. One run ended with supervision loss after the HID checks.
+  Boot mode and third-party keyboards remain unverified here.
 - [In-process DTM](../examples/ch592-dtm/README.md#board-results) used
   channel 19 and 37-byte PRBS9 packets. CH592 received 12,309 / 15,704
   CRC-valid packets on 1M / 2M. CH582M received 12,206 / 16,244 in
@@ -359,6 +365,7 @@ worst-case bound. Use the per-example logs above for other builds.
 | M3 plain HID | `0x20003054` | 14,252 | 11,456 | 6,976 | 6,976 | 6,956 | 7,296 |
 | M3 secure HID, bonded reconnect | `0x20003b1c` | 11,492 | 11,456 | 10,528 | 10,544 | 7,524 | 3,968 |
 | M4 Central, task poll | `0x20003a2c` | 11,732 | 6,144 | 3,056 | 3,056 | 3,052 | 8,680 |
+| Central keyboard client, task poll | `0x200043dc` | 9,252 | 8,704 | 6,208 | 6,224 | 5,276 | 3,976 |
 | M4 DTM RX / TX | `0x20001d04` | 19,196 | 6,144 | 5,344 | 5,360 | 4,136 / 4,144 | 15,060 / 15,052 |
 | M4 extended TX | `0x20001f7c` | 18,564 | 8,192 | 7,552 | 7,568 | 6,708 | 11,856 |
 | M4 periodic TX | `0x20002084` | 18,300 | 8,192 | 7,552 | 7,568 | 6,756 | 11,544 |

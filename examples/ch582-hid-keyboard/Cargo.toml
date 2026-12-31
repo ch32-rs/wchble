@@ -9,6 +9,8 @@ publish = false
 [features]
 default = ["privacy"]
 long-run = []
+# Dedicated short, non-bonding keyboard for the CH592 Central test.
+volatile-peer = ["secure"]
 # LE Secure Connections Just Works through Trouble's security feature.
 # p256-min supplies P-256 ECDH and the CH582 hardware AES block (with a
 # software fallback) supplies AES-128 ECB/CMAC.

@@ -1,13 +1,19 @@
-//! Single-peer Trouble Central. The peer is the non-secure CH582 example.
+//! Single-peer Trouble Central. The image selects one fixed CH582 fixture.
 use super::{count, fail, put, stat, Controller, Pool, Stack};
+#[cfg(not(ch592_hogp))]
 use embassy_futures::join::join;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::Duration;
 use trouble_host::prelude::*;
 
 // The fixture advertises its random-static identity without privacy.
+#[cfg(ch592_hogp)]
+const PEER: [u8; 6] = [0x85, 0, 0, 0xee, 0xff, 0xc1];
+#[cfg(not(ch592_hogp))]
 const PEER: [u8; 6] = [0x83, 0, 0, 0xee, 0xff, 0xc1];
+#[cfg(not(ch592_hogp))]
 const SERVICE: Uuid = Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+#[cfg(not(ch592_hogp))]
 const VALUE: Uuid = Uuid::new_long(0x00001001_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 static FOUND: Signal<CriticalSectionRawMutex, Address> = Signal::new();
 
@@ -45,6 +51,7 @@ pub async fn transmit(mut task: TxRunner<'static, Controller, Pool>) {
     fail(103)
 }
 
+#[cfg(not(ch592_hogp))]
 async fn gatt(client: &GattClient<'_, Controller, Pool, 1>, expected: u32) -> Result<(), u32> {
     let services = client.services_by_uuid(&SERVICE).await.map_err(|_| 21u32)?;
     let service = services.first().ok_or(22u32)?;
@@ -109,7 +116,11 @@ pub async fn client(stack: &'static Stack) {
                 max_latency: 0,
                 min_event_length: Duration::from_micros(0),
                 max_event_length: Duration::from_micros(0),
-                supervision_timeout: Duration::from_millis(2000),
+                supervision_timeout: Duration::from_millis(if cfg!(ch592_hogp) {
+                    4000
+                } else {
+                    2000
+                }),
             },
             scan_config: ScanConfig {
                 active: false,
@@ -121,9 +132,9 @@ pub async fn client(stack: &'static Stack) {
                 ..Default::default()
             },
         };
-        #[cfg(not(feature = "termination-audit"))]
+        #[cfg(not(any(feature = "termination-audit", ch592_hogp)))]
         let connection = central.connect(&params).await.unwrap_or_else(|_| fail(11));
-        #[cfg(feature = "termination-audit")]
+        #[cfg(any(feature = "termination-audit", ch592_hogp))]
         let connection = {
             // The audit peer has a fixed address and advertises again after
             // a failed establishment. LINKSTATS[30] still counts each 0x3e.
@@ -145,32 +156,38 @@ pub async fn client(stack: &'static Stack) {
         put(stat::PHASE, 4);
         #[cfg(feature = "cp")]
         super::cp::wait_for_matching_write().await;
-        let client = GattClient::<_, Pool, 1>::new(stack, &connection)
-            .await
-            .unwrap_or_else(|_| fail(12));
-        let (ended, result) = join(client.task(), async {
-            let result = gatt(&client, cycle).await;
-            connection.disconnect();
-            result
-        })
-        .await;
-        if let Err(stage) = result {
-            fail(stage)
-        }
-        if !matches!(
-            ended,
-            Err(trouble_host::BleHostError::BleHost(
-                trouble_host::Error::Disconnected
-            ))
-        ) {
-            fail(13)
-        }
-        // Trouble clears the event queue on disconnect, then publishes
-        // the HCI reason. A closed GATT queue alone is insufficient.
-        let trouble_host::connection::ConnectionEvent::Disconnected { reason } =
-            connection.next().await
-        else {
-            fail(14)
+        #[cfg(ch592_hogp)]
+        let reason = super::super::keyboard::run(stack, &connection).await;
+        #[cfg(not(ch592_hogp))]
+        let reason = {
+            let client = GattClient::<_, Pool, 1>::new(stack, &connection)
+                .await
+                .unwrap_or_else(|_| fail(12));
+            let (ended, result) = join(client.task(), async {
+                let result = gatt(&client, cycle).await;
+                connection.disconnect();
+                result
+            })
+            .await;
+            if let Err(stage) = result {
+                fail(stage)
+            }
+            if !matches!(
+                ended,
+                Err(trouble_host::BleHostError::BleHost(
+                    trouble_host::Error::Disconnected
+                ))
+            ) {
+                fail(13)
+            }
+            // Trouble clears the event queue on disconnect, then publishes
+            // the HCI reason. A closed GATT queue alone is insufficient.
+            let trouble_host::connection::ConnectionEvent::Disconnected { reason } =
+                connection.next().await
+            else {
+                fail(14)
+            };
+            reason
         };
         put(stat::HCI_REASON, u32::from(reason.into_inner()));
         if reason.into_inner() != super::LOCAL_CLOSE {

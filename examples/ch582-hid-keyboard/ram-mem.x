@@ -19,3 +19,6 @@ INSERT AFTER .highcode;
  * (~2.4 KiB above that peak). build.rs passes this script before link.x, so
  * LLD can resolve both symbols. */
 ASSERT(_stack_start - _ebss >= 14500, "CH582 hid-keyboard SRAM stack gap below 14,500 B");
+/* The split-runner keyboard fixture has a deeper pairing path. */
+ASSERT(!DEFINED(__volatile_peer) || _stack_start - _ebss >= 17000,
+       "CH582 volatile keyboard SRAM stack gap below 17,000 B");

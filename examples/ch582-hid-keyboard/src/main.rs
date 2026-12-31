@@ -5,6 +5,12 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(
+    feature = "volatile-peer",
+    any(feature = "privacy", feature = "accept-control", feature = "long-run")
+))]
+compile_error!("volatile-peer requires a standalone, non-persistent short run");
+
 // Registers the low-stack P-256 ECDH driver with embassy-crypto.
 #[cfg(feature = "secure")]
 extern crate p256_min as _;
@@ -68,7 +74,13 @@ static RESOURCES: StaticCell<BleResources> = StaticCell::new();
 
 #[no_mangle]
 #[used]
-pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 120 };
+pub static RUN_SECONDS: u32 = if cfg!(feature = "volatile-peer") {
+    30
+} else if cfg!(feature = "long-run") {
+    360
+} else {
+    120
+};
 
 /// `rpa-fast` rotates the RPA quickly; production privacy keeps 900 s.
 const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
@@ -499,6 +511,9 @@ fn flush_bonds(_: &mut Stores, _: &Clock, _: Option<u32>) {}
 
 #[cfg(feature = "secure")]
 fn flush_bonds(stores: &mut Stores, clock: &Clock, deadline: Option<u32>) {
+    if cfg!(feature = "volatile-peer") {
+        return;
+    }
     let store = &mut stores.bonds;
     let att_store = &mut stores.att;
     let signals = bond::signals();
@@ -1080,7 +1095,11 @@ fn main() -> ! {
     #[cfg(not(feature = "secure"))]
     let mut stores = Stores { bonds: () };
     #[cfg(feature = "secure")]
-    let privacy_irk = load_stores(&mut stores.bonds, &mut stores.att, &clock);
+    let privacy_irk = if cfg!(feature = "volatile-peer") {
+        None
+    } else {
+        load_stores(&mut stores.bonds, &mut stores.att, &clock)
+    };
     #[cfg(not(feature = "secure"))]
     let privacy_irk = None;
     let stack = host::init(
@@ -1110,7 +1129,32 @@ fn run_radio(
     stack: &host::HostStack,
 ) -> ! {
     let app_stats = host::HostStats::new();
+    #[cfg(not(feature = "volatile-peer"))]
     let mut app = core::pin::pin!(host::run(stack, &app_stats));
+
+    // Keep synchronous ECDH off the GATT application poll frame.
+    #[cfg(feature = "volatile-peer")]
+    let (mut rx, mut control, mut tx) = stack.runner().split();
+    #[cfg(feature = "volatile-peer")]
+    let mut tx = core::pin::pin!(tx.run());
+    #[cfg(feature = "volatile-peer")]
+    let mut rx = core::pin::pin!(rx.run());
+    #[cfg(feature = "volatile-peer")]
+    let mut control = core::pin::pin!(control.run());
+    #[cfg(feature = "volatile-peer")]
+    let mut service = core::pin::pin!(host::run(stack, &app_stats));
+    #[cfg(feature = "volatile-peer")]
+    let mut app = core::pin::pin!(core::future::poll_fn(|_| {
+        if poll_host(tx.as_mut())
+            || poll_host(rx.as_mut())
+            || poll_host(control.as_mut())
+            || poll_host(service.as_mut())
+        {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    }));
     let budget = *core::hint::black_box(&RUN_SECONDS) * 1_000_000;
     let started = clock.now_us();
     put(2, 2);

@@ -15,7 +15,7 @@ use embassy_futures::yield_now;
 use qingke_rt as _;
 use static_cell::StaticCell;
 use trouble_host::prelude::{Address, DefaultPacketPool, HostResources};
-#[cfg(not(feature = "cp"))]
+#[cfg(not(any(feature = "cp", ch592_hogp)))]
 use wchble::crypto::Aes128 as LinkAes;
 #[cfg(not(feature = "cp"))]
 use wchble::hci::connection::RadioRequest;
@@ -30,7 +30,7 @@ use wchble::ll::link::{
 };
 #[cfg(not(feature = "cp"))]
 use wchble::ll::sched::ScheduledLink;
-#[cfg(feature = "cp")]
+#[cfg(any(feature = "cp", ch592_hogp))]
 use wchble::rf::family::ch592::Ch592Aes as LinkAes;
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::Backend;
@@ -41,7 +41,7 @@ type Controller = wchble::hci::SoftController;
 type Pool = DefaultPacketPool;
 type Stack = trouble_host::Stack<'static, Controller, Pool>;
 
-pub(super) const CYCLES: u32 = if cfg!(feature = "cp") {
+pub(super) const CYCLES: u32 = if cfg!(any(feature = "cp", ch592_hogp)) {
     1
 } else if cfg!(feature = "termination-audit") {
     20
@@ -62,7 +62,9 @@ pub(super) mod stat {
     pub const DISCONNECTED: usize = 7;
     pub const COMPLETED: usize = 8;
     pub const FAILURE: usize = 9;
+    #[cfg(not(ch592_hogp))]
     pub const BEFORE: usize = 10;
+    #[cfg(not(ch592_hogp))]
     pub const AFTER: usize = 11;
     pub const QUEUED: usize = 12;
     pub const PREPARED: usize = 13;
@@ -96,7 +98,7 @@ pub(super) fn count(n: usize) {
     CENTRAL_STATS[n].fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(feature = "termination-audit")]
+#[cfg(any(feature = "termination-audit", ch592_hogp))]
 pub(super) fn establishment_failed() -> bool {
     // Consume only a new, unpublished connection failure. Never retry an
     // established link or spend the next counter value after a timeout.
@@ -106,7 +108,7 @@ pub(super) fn establishment_failed() -> bool {
 }
 
 pub(super) fn fail(code: u32) -> ! {
-    #[cfg(feature = "termination-audit")]
+    #[cfg(any(feature = "termination-audit", ch592_hogp))]
     if code == 33 || code == 35 || code == 37 {
         // These exits follow confirmed radio stop. PHASE and FAILURE
         // distinguish a failed parked run from a completed one.
@@ -131,6 +133,19 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 pub(super) struct Extras;
 impl LinkExtras for Extras {
     type Aes = LinkAes;
+
+    #[cfg(ch592_hogp)]
+    fn local_features(&self) -> [u8; 8] {
+        super::keyboard::FEATURES
+    }
+    #[cfg(ch592_hogp)]
+    fn sec_inc(&mut self, n: usize) {
+        super::keyboard::inc(n);
+    }
+    #[cfg(ch592_hogp)]
+    fn sec_put(&mut self, n: usize, v: u32) {
+        super::keyboard::put(n, v);
+    }
 
     #[cfg(feature = "termination-audit")]
     fn trace(
@@ -226,8 +241,7 @@ fn prepare(soft: &mut SoftRunner, now: u32) -> Option<Initiator> {
     } else {
         (u8::from(r.peer_random), r.peer_addr)
     };
-    // Draw fresh LL fields for each attempt. No security or privacy in
-    // this example. The runner's default DRBG is deterministic at boot.
+    // Only the keyboard client seeds the DRBG before scanning.
     let access_addr = (0..32)
         .map(|_| soft.rand_u32())
         .find(|&aa| valid_access_address(aa))
@@ -338,7 +352,12 @@ async fn controller(
                 if let Some(end) = scan(radio, clock, rx, tx, soft, init.as_ref()) {
                     soft.clear_pending_connect();
                     let params = init.take().unwrap().params;
-                    session = Some(CentralLink::new(params, end, clock.now_us(), [0; 8]));
+                    session = Some(CentralLink::new(
+                        params,
+                        end,
+                        clock.now_us(),
+                        Extras.local_features(),
+                    ));
                 }
             } else if CENTRAL_STATS[stat::PHASE].load(Ordering::Relaxed) == 5 {
                 stop(radio, clock);
@@ -362,7 +381,7 @@ pub(super) struct Dma {
 }
 static RADIO: StaticCell<Backend> = StaticCell::new();
 static CLOCK: StaticCell<Clock> = StaticCell::new();
-static RESOURCES: StaticCell<HostResources<Pool, MAX_LINKS, MAX_LINKS>> = StaticCell::new();
+static RESOURCES: StaticCell<HostResources<Pool, MAX_LINKS, MAX_LINKS, 1, 1>> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 static STACK: StaticCell<Stack> = StaticCell::new();
 
@@ -375,7 +394,7 @@ fn init_soft() -> &'static mut SoftRunner {
         &mut *dst
     };
     soft.set_random_addr(LOCAL);
-    soft.set_le_features([0; 8]);
+    soft.set_le_features(Extras.local_features());
     soft
 }
 
@@ -392,7 +411,10 @@ fn init_stack() -> &'static Stack {
 
 #[embassy_executor::main(entry = "ch5xx_hal::entry")]
 async fn main(spawner: Spawner) {
+    #[cfg(not(ch592_hogp))]
     init_board();
+    #[cfg(ch592_hogp)]
+    let adc = init_board();
     put(stat::PHASE, 1);
     STAGE.store(1, Ordering::Relaxed);
     let clock = CLOCK.init(Clock {
@@ -409,6 +431,10 @@ async fn main(spawner: Spawner) {
     let radio = RADIO.init(Backend::new(&mut dma.scratch.0).unwrap());
     radio.init(clock).unwrap();
     let soft = init_soft();
+    #[cfg(ch592_hogp)]
+    if !super::entropy::seed_entropy(adc, soft) {
+        fail(38)
+    }
     let stack = init_stack();
     let (rx, ctrl, tx) = stack.runner().split();
     spawner.spawn(host::receive(rx).unwrap());

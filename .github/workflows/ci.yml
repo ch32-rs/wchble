@@ -57,6 +57,13 @@ jobs:
         working-directory: examples/ch592-secure/tools
         run: python3 -m unittest test_links test_reconnect
 
+      - name: Check CH592 keyboard client input validation
+        if: matrix.features == 'ch592,controller,small-ram'
+        working-directory: examples/ch592-hogp
+        run: |
+          rustc --edition 2021 --test src/reports.rs -o "$RUNNER_TEMP/test-reports"
+          "$RUNNER_TEMP/test-reports"
+
       - name: Test CH592 connect-only ATT replies and hold client
         if: matrix.features == 'ch592,controller,small-ram'
         working-directory: examples/ch592-peripheral
@@ -201,6 +208,12 @@ jobs:
             trouble: true
             no_default: true
             features: long-run,demo-key
+          - example: ch592-hogp
+            trouble: true
+          - example: ch582-hid-keyboard
+            trouble: true
+            no_default: true
+            features: volatile-peer
           - example: ch592-central
             trouble: true
             features: termination-audit

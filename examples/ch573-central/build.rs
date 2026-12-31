@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(ch592_hogp)");
     // Only CH592 enables these options in shared central.rs.
     println!("cargo:rustc-check-cfg=cfg(feature, values(\"cp\", \"termination-audit\"))");
     let script = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("central.x");

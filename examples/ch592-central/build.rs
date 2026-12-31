@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(ch592_hogp)");
     println!(
         "cargo:rustc-link-search={}",
         std::env::var("CARGO_MANIFEST_DIR").unwrap()

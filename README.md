@@ -1,6 +1,6 @@
 ---
 created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2026-12-31T22:32:44+08:00"
+updated_at: "2026-12-31T23:09:57+08:00"
 ---
 
 # wchble
@@ -46,7 +46,7 @@ RF backends (cfg-per-family under `src/rf/family/`):
 | `ch573` | LE 1M with 18 KiB SRAM and DMA at `0x20004000..0x20008000`. Verified [advertising](examples/ch573-adv), [passive scanning](examples/ch573-observer), [Peripheral GATT and reconnect](examples/ch573-trouble-adv/README.md#reconnect-checks), [single-link Central](examples/ch573-central/README.md), [1M DTM](examples/ch573-dtm/README.md) and [unencrypted HID keyboard](examples/ch573-hid-keyboard/README.md). Separate P5 images verify [124-octet DLE](examples/ch573-trouble-adv/README.md#dle-response-timing) and [volatile RPA/FAL](examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering). [Trouble SMP and bonding](examples/ch573-trouble-adv/README.md#smp-stack-audit) are `SRAM-limited`. |
 | `ch583` | iSLER-based polling RF init/cal + LE 1M/2M TX/RX — **verified on CH582M** ([RF smoke](examples/ch582-rf-smoke)); LE 1M/2M, LESC bonding, RPA/FAL privacy, 251-byte DLE, CSA #2, 10/10 bonded reconnect (`TX_LATE = 1` / `1,514` events, `SUPV = 0`, `errors = 0`), and a 1,800 s sustained encrypted run verified on CH582M against Linux BlueZ ([Trouble GATT](examples/ch582-trouble-gatt/README.md)), plus dual-board DTM, extended/periodic adv & scan/sync, central GATT, and supervision-timeout recovery ([support matrix](docs/support-matrix.md)) |
 | `ch585` | DevInit/cal + channel/shut/tx_basic/rx_basic (carved CH585EVT lib) — **verified on air** (`examples/ch585-rf-smoke`) |
-| `ch592` | [CH592 on 26 KiB](#ch592-on-26-kib) · RF, Peripheral GATT and HID, single-link Central, DTM, extended advertising and passive sync. Separate board-tested images. |
+| `ch592` | [CH592 on 26 KiB](#ch592-on-26-kib) · RF, Peripheral GATT and HID, single-link Central including a keyboard client, DTM, extended advertising and passive sync. Separate board-tested images. |
 | `ch595` | Near-CH585 tables without `nCO2522` (`0x84` highs); MMIO TBD |
 
 CH573 RF checks cover [TX](examples/ch573-rf-smoke) and
@@ -83,6 +83,7 @@ qualification or support for every optional procedure.
 | [Secure Peripheral](examples/ch592-secure/README.md#board-checks) | LESC Just Works, one DataFlash bond, peer RPA resolution and FAL, 10/10 encrypted reconnects with a static advertiser | [Six local RPA reconnects](examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) passed with a BlueZ active scan refresh. Passive initiation timed out. |
 | [HID keyboard](examples/ch592-hid-keyboard/README.md) | Report and Boot reconnects with Linux BlueZ over encrypted and plain ATT | Direct ATT tests with released keys. Desktop input remains unverified. |
 | [Central](examples/ch592-central/README.md) and [DTM](examples/ch592-dtm/README.md) | One LE 1M GATT client link and separate bidirectional 1M/2M radio tests with a CH582M peer | [Concurrent 1P+1C](examples/ch592-central/README.md#concurrent-1p1c) passes static sizing. Board validation is pending. |
+| [Keyboard client](examples/ch592-hogp/README.md) | LESC pairing, encrypted HID discovery, LED write and read-back, key presses and releases | One CH582M keyboard in Report mode. No bonding. Late transmissions and a supervision close observed. |
 | [Advertiser](examples/ch592-ext-adv/README.md) and [scanner](examples/ch592-ext-scan/) | Single AUX and periodic packets with 1M/2M secondary PHYs | Passive scan only. The finite advertiser can announce a final anchor beyond its budget. |
 
 See the [image and build guide](FAMILIES.md#ch592-builds),

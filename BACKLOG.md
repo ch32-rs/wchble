@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T22:56:48+08:00"
+updated_at: "2026-12-31T23:09:57+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -47,7 +47,7 @@ CH592 identification was rechecked on 2026-12-22. The older 2026-11-08
 assignment was unreliable. The package variant and LED/button pins remain
 unrecorded.
 
-- **CH592 through PR #110.** The [nine examples](FAMILIES.md#ch592-builds)
+- **CH592.** The [ten examples](FAMILIES.md#ch592-builds)
   cover separate roles on 26 KiB SRAM. See the [M1–M4 results and stack
   audits](docs/ble-capability-parity.md#ch592-evidence), [open gates](#ch592)
   and [review follow-ups](#ch592-review-follow-ups). No readiness tier
@@ -254,8 +254,12 @@ Completed checks apply to the named image and peer. The
   missed two responses and reported a bad CRC on the third. The peer
   had closed before retries. The RF cause and the exact historical
   failure remain unverified. This is a reliability limitation.
-- [ ] **Central security and HOGP.** Verify Central pairing, encrypted GATT
-  and HID client operation. The M3 keyboard is the Peripheral.
+- [x] **Central security and HOGP.** The [CH592 keyboard client](examples/ch592-hogp/README.md)
+  paired with a CH582M Peripheral using non-bonding LESC Just Works.
+  Encrypted Report mode checks covered the map, LED write and read-back,
+  and key presses and releases. Late transmissions occurred. One link
+  ended with supervision loss after the HID checks. Central bonding
+  and third-party keyboards remain unverified.
 - [ ] **Concurrent 1P+1C.** The opt-in [CH592 build](examples/ch592-central/README.md#concurrent-1p1c)
   passes the 6 KiB link assertion with a 6,256 B release gap. Run the
   peripheral-first two-peer check, capture overlapping GATT traffic and

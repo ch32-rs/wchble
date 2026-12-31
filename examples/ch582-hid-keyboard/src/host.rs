@@ -10,6 +10,7 @@ use core::cell::Cell;
 use core::convert::Infallible;
 use core::future::pending;
 
+#[cfg(not(feature = "volatile-peer"))]
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -32,7 +33,11 @@ const APPEARANCE: u16 = 0x03C1;
 /// Bond capacity of the Host. Matches `storage::bond::MAX_BONDS` so the stored
 /// list always fits the Host's in-memory table.
 #[cfg(feature = "secure")]
-const BOND_CAPACITY: usize = crate::bond::MAX_BONDS;
+const BOND_CAPACITY: usize = if cfg!(feature = "volatile-peer") {
+    1
+} else {
+    crate::bond::MAX_BONDS
+};
 #[cfg(not(feature = "secure"))]
 const BOND_CAPACITY: usize = 10;
 
@@ -63,20 +68,9 @@ pub const BOND_CONTROL_UUID: Uuid =
 pub const MIRROR_UUID: Uuid =
     Uuid::new_long(0x00001a02_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 
-// HID Information: bcdHID 0x0111, country code 0. The flags byte stays zero:
-// this firmware has no suspend/wake path, so it must not advertise RemoteWake
-// (HOGP 1.1 §3.3.1: bit 0 is RemoteWake).
-const HID_INFORMATION: [u8; 4] = [0x11, 0x01, 0x00, 0x00];
-
-// Boot keyboard report map from the vendor `HID_Keyboard` example
-// (CH585EVT/EXAM/BLE/HID_Keyboard/Profile/hidkbdservice.c): 8 modifier bits,
-// one reserved byte, five LED bits plus three padding bits, six key bytes.
-const REPORT_MAP: [u8; 63] = [
-    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01,
-    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
-    0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
-];
+#[path = "../../ch58x-common/keyboard_map.rs"]
+mod keyboard_map;
+use keyboard_map::{HID_INFORMATION, REPORT_MAP};
 
 // Report Reference values: [report ID, report type]. Type 1 = input,
 // type 2 = output. The boot reports reuse the same IDs and map, as in the
@@ -256,8 +250,10 @@ pub const HOST_ERROR_WORDS: usize = 32;
 #[no_mangle]
 pub static mut HOST_ERROR: [u32; HOST_ERROR_WORDS] = [0; HOST_ERROR_WORDS];
 
+#[cfg(not(feature = "volatile-peer"))]
 struct ErrorSink;
 
+#[cfg(not(feature = "volatile-peer"))]
 impl core::fmt::Write for ErrorSink {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         // SAFETY: signal-free single-threaded example; only the Host poll writes here.
@@ -397,6 +393,7 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
             }
         }
     };
+    #[cfg(not(feature = "volatile-peer"))]
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
@@ -418,7 +415,12 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
     // GAP + GATT + DIS + HID + vendor control. `AttributeTable::push` panics
     // on overflow at the first poll, so the capacity is stated once here and
     // mirrored by the server's const generic below.
-    let mut table: AttributeTable<'_, NoopRawMutex, 64> = AttributeTable::new();
+    const ATTRS: usize = if cfg!(feature = "volatile-peer") {
+        44
+    } else {
+        64
+    };
+    let mut table: AttributeTable<'_, NoopRawMutex, ATTRS> = AttributeTable::new();
     let mut gap = table.add_service(Service::new(0x1800u16));
     gap.add_characteristic_ro(0x2a00u16, LOCAL_NAME);
     gap.add_characteristic_ro(0x2a01u16, &appearance);
@@ -571,8 +573,9 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
         .build();
     #[cfg(feature = "secure")]
     control_service.build();
-    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 64, 1>::new(table);
+    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, ATTRS, 1>::new(table);
 
+    #[cfg(not(feature = "volatile-peer"))]
     let runner_task = async {
         use core::fmt::Write;
         if let Err(error) = runner.run().await {
@@ -608,9 +611,9 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
         };
 
         // Per-peer client ATT shadow, seeded from the records read at boot.
-        #[cfg(feature = "secure")]
+        #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
         let mut att_shadow = crate::client_att::shadow_from_boot();
-        #[cfg(feature = "secure")]
+        #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
         crate::client_att::set(
             crate::client_att::STAT_SHADOW_RECORDS,
             att_shadow.len() as u32,
@@ -699,11 +702,19 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                 Ok(connection) => connection,
                 Err(_) => fatal(stats, 5).await,
             };
+            #[cfg(feature = "volatile-peer")]
+            if connection.peer_address() != Address::random([0x92, 0, 0, 0xee, 0xff, 0xc2]) {
+                connection.disconnect();
+                continue;
+            }
             // Bonding: without the bonding bit Android's SMP takes its
             // non-bonding path and never follows LL_ENC_RSP with
             // LL_START_ENC_REQ.
             #[cfg(feature = "secure")]
-            if connection.set_bondable(true).is_err() {
+            if connection
+                .set_bondable(!cfg!(feature = "volatile-peer"))
+                .is_err()
+            {
                 fatal(stats, 16).await;
             }
             let connection = match connection.with_attribute_server(&server) {
@@ -712,7 +723,7 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
             };
             // Restore the bonded peer's CCCD state now that the Host has
             // allocated this connection's client-table slot.
-            #[cfg(feature = "secure")]
+            #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
             crate::client_att::restore(&server, &connection, &att_shadow);
             stats.inc(STAT_CONNECTIONS);
             stats.phase(PHASE_CONNECTED);
@@ -732,7 +743,7 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
             // CCCD descriptors accept writes before the peer bonds, so a
             // subscription can exist while `snapshot` still refuses to record
             // it. Remember the write and persist it once pairing completes.
-            #[cfg(feature = "secure")]
+            #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
             let mut cccd_written = false;
             let mut hid_state = HidState::new();
             let mut next_report_at = Instant::now();
@@ -861,7 +872,7 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                         // drop clears it for non-bonded peers. A subscription
                         // written before pairing completed may only be
                         // recordable now that the peer is bonded.
-                        #[cfg(feature = "secure")]
+                        #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
                         crate::client_att::snapshot(
                             &server,
                             &connection,
@@ -905,7 +916,7 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                         }
                         // A CCCD write is the only GATT event that changes the
                         // client ATT table we persist.
-                        #[cfg(feature = "secure")]
+                        #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
                         let wrote_cccd = match &event {
                             GattEvent::Write(event) => {
                                 input_report.cccd_handle == Some(event.handle())
@@ -919,7 +930,7 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                             Ok(reply) => reply.send().await,
                             Err(_) => fatal(stats, 7).await,
                         }
-                        #[cfg(feature = "secure")]
+                        #[cfg(all(feature = "secure", not(feature = "volatile-peer")))]
                         if wrote_cccd {
                             cccd_written = true;
                             crate::client_att::snapshot(
@@ -1008,6 +1019,11 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                         if stats.word(STAT_SECURITY) != SECURITY_ENCRYPTED {
                             stats.set(STAT_SECURITY, SECURITY_PAIRED);
                         }
+                        #[cfg(feature = "volatile-peer")]
+                        if bond.is_some() {
+                            fatal(stats, 17).await;
+                        }
+                        #[cfg(not(feature = "volatile-peer"))]
                         if let Some(bond) = bond {
                             // Trouble already inserted it; hand the full list to
                             // the RF owner, which persists it between events.
@@ -1052,6 +1068,9 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
             }
         }
     };
+    #[cfg(not(feature = "volatile-peer"))]
     let _ = join(runner_task, app_task).await;
+    #[cfg(feature = "volatile-peer")]
+    app_task.await;
     match pending::<Infallible>().await {}
 }
