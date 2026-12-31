@@ -964,3 +964,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../examples/ch58x-common/adv_schedule.rs"]
 mod adv_schedule;
+
+#[cfg(test)]
+#[path = "../../examples/ch58x-common/tx_adv.rs"]
+mod tx_adv;

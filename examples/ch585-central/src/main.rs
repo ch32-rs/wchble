@@ -38,6 +38,10 @@ use portable_atomic as _;
 
 mod host;
 
+#[cfg(feature = "tx-probe")]
+#[path = "../../ch58x-common/tx_adv.rs"]
+mod tx_adv;
+
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 /// The LLE fetch appears to read 32-byte blocks; keep CONNECT_IND on a
@@ -1133,27 +1137,25 @@ static PROBE_FRAME: StaticCell<ProbeFrame> = StaticCell::new();
 
 #[cfg(feature = "tx-probe")]
 fn tx_probe(radio: &mut Ch585Radio, clock: &Clock) {
-    // 21 bytes on air: ADV_IND, AdvA, flags, complete name "wch585-p".
-    let mut small = [0u8; 21];
-    small[0] = 0xc0; // TxAdd + RxAdd bits set: does the LLE pass bit 7 through?
-    small[1] = 19;
-    small[2..8].copy_from_slice(&[0x02, 0x00, 0x00, 0xee, 0xff, 0xc1]);
-    small[8..11].copy_from_slice(&[0x02, 0x01, 0x06]);
-    small[11] = 9;
-    small[12] = 0x09;
-    small[13..21].copy_from_slice(b"wch585-p");
+    // TxAdd + RxAdd bits set: does the LLE pass bit 7 through?
+    let mut short_buf = [0u8; 21];
+    let small = tx_adv::build(
+        &mut short_buf,
+        0xc0,
+        [0x02, 0x00, 0x00, 0xee, 0xff, 0xc1],
+        &[],
+        b"wch585-p",
+    );
 
-    // 39 bytes on air: ADV_IND with a 26-character name in the last bytes, so
-    // a CoreBluetooth scan proves whether the tail survives the LLE.
-    const LONG_NAME: &[u8] = b"wch585-tail-check-ABCDEFGH";
-    let mut long = [0u8; 39];
-    long[0] = 0x40; // TxAdd: random
-    long[1] = 37;
-    long[2..8].copy_from_slice(&[0x03, 0x00, 0x00, 0xee, 0xff, 0xc1]);
-    long[8..11].copy_from_slice(&[0x02, 0x01, 0x06]);
-    long[11] = LONG_NAME.len() as u8 + 1;
-    long[12] = 0x09;
-    long[13..13 + LONG_NAME.len()].copy_from_slice(LONG_NAME);
+    // Fill all 31 advertising bytes to check whether the tail survives the LLE.
+    let mut long_buf = [0u8; 39];
+    let long = tx_adv::build(
+        &mut long_buf,
+        0x40,
+        [0x03, 0x00, 0x00, 0xee, 0xff, 0xc1],
+        &[],
+        b"wch585-tail-check-ABCDEFGH",
+    );
 
     // The same 36-byte CONNECT_IND the real initiator path uses.
     let params = ConnectParams {
@@ -1188,8 +1190,8 @@ fn tx_probe(radio: &mut Ch585Radio, clock: &Clock) {
         let _ = radio.set_channel(channel);
         radio.set_aa_crc(0x8e89_bed6, 0x00_55_5555);
         let (frame, kind): (&[u8], usize) = match i % 3 {
-            0 => (&small[..], 0),
-            1 => (&long[..], 1),
+            0 => (small, 0),
+            1 => (long, 1),
             _ => (&big.0 .0[..big_len], 2),
         };
         // SAFETY: the probe frame outlives this call; `tx_basic` starts no DMA on `Late`
