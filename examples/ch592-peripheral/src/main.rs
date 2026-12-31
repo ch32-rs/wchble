@@ -529,7 +529,9 @@ fn advertise(
 
 #[entry]
 fn main() -> ! {
-    // SAFETY: first operation at entry, before HAL init or interrupts.
+    // SAFETY: first operation after reset entry. No HAL, peripheral IRQ
+    // sources or DMA configured here yet. The linker reserves the gap
+    // between _ebss and the active stack for this stack alone.
     unsafe { startup::startup() };
     let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
     // HSE/PLL nominal is more accurate than the RC-referenced delay estimate.

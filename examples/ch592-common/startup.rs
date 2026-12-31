@@ -1,5 +1,11 @@
 //! Early entry for the finite CH592 radio examples.
-/// Call once at entry, before HAL initialization or enabling interrupts.
+
+/// # Safety
+/// Call once during reset startup, before HAL initialization and before
+/// configuring any peripheral interrupt source or DMA. The interval from
+/// aligned _ebss up to the current SP must be unused. Global interrupts
+/// may already be enabled by the runtime. The watermark covers stack use
+/// after painting, including any later interrupt handlers.
 #[inline(always)]
 pub unsafe fn startup() {
     // Leave a stack watermark for SWD inspection after the finite run. The
