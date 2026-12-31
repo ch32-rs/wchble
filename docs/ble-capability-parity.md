@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T21:26:13+08:00"
+updated_at: "2026-12-31T21:26:18+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -347,7 +347,7 @@ entry and timer ISR budgeting. Its paint excludes earlier startup frames.
 
 [Concurrent 1P+1C](../examples/ch592-central/README.md#concurrent-1p1c)
 now uses static task pools and in-place link storage. The opt-in release
-leaves 6,264 B, above the 6,144 B assertion. Its estimated direct stack
+leaves 6,256 B, above the 6,144 B assertion. Its estimated direct stack
 use including executor and timer is 2,996 B. The earlier CH585-derived
 port exceeded its gap in main alone. Neither image has a board watermark.
 

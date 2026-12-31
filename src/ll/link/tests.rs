@@ -75,6 +75,10 @@ pub(crate) struct FakeRadio {
     late: bool,
     /// Next transmit returns this error, with the engine stopped, once.
     tx_error: Option<crate::Error>,
+    /// Fail only the response, after a successful ADV_IND.
+    response_error: Option<crate::Error>,
+    tx_channels: Vec<u8>,
+    last_stop_us: u32,
     /// Next response has no completion evidence. The value says whether
     /// the frame reached the peer in the fixture.
     response_unconfirmed: Option<bool>,
@@ -114,6 +118,9 @@ impl FakeRadio {
             response: None,
             late: false,
             tx_error: None,
+            response_error: None,
+            tx_channels: Vec::new(),
+            last_stop_us: 0,
             response_unconfirmed: None,
             stall_capture: false,
             stop_ok: true,
@@ -198,6 +205,7 @@ impl Radio for FakeRadio {
         _timeout_half_us: u32,
         _start_cputime: Option<u32>,
     ) -> crate::Result<()> {
+        self.tx_channels.push(self.channel);
         self.tx_deadlines.push(_start_cputime);
         if let Some(error) = self.tx_error.take() {
             return Err(error);
@@ -268,6 +276,7 @@ impl LinkRadio for FakeRadio {
     fn note_capture(&mut self, _now_us: u32) {}
     fn stop<T: InstantUs>(&mut self, _clock: &T) -> bool {
         self.destination = None;
+        self.last_stop_us = self.clock.now();
         self.stops.set(self.stops.get() + 1);
         self.stop_ok
     }
@@ -280,6 +289,9 @@ impl LinkRadio for FakeRadio {
         self.response = self
             .last_end
             .map(|end| (self.channel, start, end, self.stops.get()));
+        if let Some(error) = self.response_error.take() {
+            return Err(error);
+        }
         if let Some(on_air) = self.response_unconfirmed.take() {
             if on_air {
                 self.sent.push(frame.to_vec());
@@ -5145,6 +5157,146 @@ fn unwritten_tx_acl_slot_leaves_pending_host_inactive() {
     assert!(!slot.stage(&mut host));
     assert!(!slot.is_active());
     assert!(slot.as_mut().is_none());
+}
+
+#[path = "../../../examples/ch592-central/src/advertise.rs"]
+mod advertise;
+
+impl CentralHarness {
+    fn advertise(
+        &mut self,
+        soft: &mut crate::hci::SoftRunner,
+        next: &mut u32,
+        random: impl FnOnce(&mut crate::hci::SoftRunner) -> u32,
+        stats: &advertise::Stats,
+    ) -> Result<Option<(ConnectParams, u32)>, advertise::StopFailed> {
+        let mut advertiser = advertise::Advertiser {
+            radio: &mut self.radio,
+            clock: &self.clock,
+            rx: &mut self.rx,
+            tx: &mut self.tx,
+            stats,
+        };
+        // SAFETY: the harness owns both buffers and stops testing on StopFailed.
+        unsafe {
+            advertiser.event(
+                soft,
+                self.clock.now(),
+                next,
+                random,
+                crate::hci::NoopExtras::<Aes128>::default,
+            )
+        }
+    }
+}
+
+#[test]
+fn cp_advertising_draws_once_per_due_event_across_wrap() {
+    let mut h = CentralHarness::new_at(u32::MAX - 500);
+    let mut soft = crate::hci::SoftRunner::new();
+    soft.ll.adv.channel_map = 0b101;
+    soft.ll.adv.interval_slots = 160;
+    let stats = advertise::Stats::new();
+    let mut next = h.clock.now();
+    h.advertise(&mut soft, &mut next, |_| panic!("disabled"), &stats)
+        .unwrap();
+    soft.ll.adv.enabled = true;
+    let mut draws = 0;
+    for (random, delay) in [(0, 0), (10_000, 10_000), (10_001, 0), (65_535, 5_529)] {
+        h.clock.advance(17); // Actual dispatch, potentially after the deadline.
+        let start = h.clock.now();
+        h.advertise(
+            &mut soft,
+            &mut next,
+            |_| {
+                draws += 1;
+                random
+            },
+            &stats,
+        )
+        .unwrap();
+        assert_eq!(next, start.wrapping_add(100_000 + delay));
+        assert_eq!(h.radio.tx_channels, [37, 39]);
+        h.radio.tx_channels.clear();
+        h.advance_to(next.wrapping_sub(1));
+        h.advertise(&mut soft, &mut next, |_| panic!("early"), &stats)
+            .unwrap();
+        assert!(h.radio.tx_channels.is_empty());
+        h.clock.advance(1);
+    }
+    assert_eq!(draws, 4);
+    assert!(stats.clean());
+}
+
+#[test]
+fn cp_advertising_keeps_tx_faults_after_a_later_connection() {
+    use crate::Error::{Late, Timeout};
+    use core::sync::atomic::Ordering::Relaxed;
+    for (tx_error, response_error, unconfirmed, expected) in [
+        (Some(Timeout), None, None, [0, 1, 0]),
+        (Some(Late), None, None, [1, 0, 0]),
+        (None, Some(Late), None, [1, 0, 0]),
+        (None, Some(Timeout), None, [0, 1, 0]),
+        (None, None, Some(true), [0, 0, 1]),
+        (None, None, None, [0, 0, 0]),
+    ] {
+        let mut h = CentralHarness::new_at(0);
+        let mut soft = crate::hci::SoftRunner::new();
+        soft.ll.adv.enabled = true;
+        soft.ll.adv.channel_map = 1;
+        soft.ll.adv.own_addr = [0xc0; 6];
+        soft.ll.adv.random_addr = true;
+        let stats = advertise::Stats::new();
+        let mut next = 0;
+        h.radio.set_primed(true);
+        h.radio.tx_error = tx_error;
+        h.radio.response_error = response_error;
+        h.radio.response_unconfirmed = unconfirmed;
+        if tx_error.is_none() {
+            let mut scan = connect_pdu()[..14].to_vec();
+            scan[..2].copy_from_slice(&[0x83, 12]);
+            h.radio.push(FakeRadio::frame(scan));
+        }
+        assert!(h
+            .advertise(&mut soft, &mut next, |_| 0, &stats)
+            .unwrap()
+            .is_none());
+        assert_eq!(h.radio.stops.get(), 1);
+        assert_eq!(h.radio.response.is_some(), tx_error.is_none());
+        if unconfirmed.is_some() {
+            let end = h.radio.response.unwrap().2;
+            assert!(h.radio.last_stop_us.wrapping_sub(end) >= 150 + 80 + 8 * 6 + 8);
+        }
+        h.advance_to(next);
+        h.radio.push(FakeRadio::frame(connect_pdu().to_vec()));
+        assert!(h
+            .advertise(&mut soft, &mut next, |_| 0, &stats)
+            .unwrap()
+            .is_some());
+        assert_eq!(h.radio.stops.get(), 2);
+        assert_eq!(
+            [
+                stats.late.load(Relaxed),
+                stats.errors.load(Relaxed),
+                stats.unconfirmed.load(Relaxed)
+            ],
+            expected
+        );
+        assert_eq!(stats.clean(), expected == [0; 3]);
+    }
+}
+
+#[test]
+fn cp_advertising_failed_stop_blocks_the_next_channel() {
+    let mut h = CentralHarness::new_at(0);
+    let mut soft = crate::hci::SoftRunner::new();
+    soft.ll.adv.enabled = true;
+    h.radio.tx_error = Some(crate::Error::Timeout);
+    h.radio.set_stop_ok(false);
+    assert!(h
+        .advertise(&mut soft, &mut 0, |_| 0, &advertise::Stats::new())
+        .is_err());
+    assert_eq!(h.radio.tx_channels, [37]);
 }
 
 #[path = "../../../examples/ch592-central/src/initiate.rs"]

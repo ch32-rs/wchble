@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2026-12-31T20:47:36+08:00"
+updated_at: "2026-12-31T21:13:15+08:00"
 ---
 
 # CH592 Central
@@ -118,10 +118,17 @@ The opt-in `cp` image fits the **26 KiB static budget** with the existing
 6 KiB link assertion. It has no board result or measured watermark.
 The [RF task](src/cp.rs) accepts one inbound Peripheral connection first.
 The Central then scans in scheduled gaps, connects to the CH582M peer
-and waits for an inbound GATT write before running one counter exchange.
+and waits for a matching inbound GATT write event before running one
+counter exchange.
 Both links use LE 1M without security. The test covers one connection
 order and a three-attribute server. It omits the CH585 UART service,
 second inbound acceptor, notification fan-out and trace ring.
+
+[Advertising](src/advertise.rs) draws one 0–10 ms advDelay per event.
+All enabled primary channels share the next deadline, measured from
+the event start. The host tests exercise this path across timer wrap,
+including both delay limits, failed stops and a successful connection
+after advertising faults.
 
 ### Memory layout
 
@@ -173,8 +180,8 @@ the initial SP at `0x20006800`. All sizes below are bytes.
 
 | ELF | `_ebss` | Static including RAM code | Gap | Main path | Longest task path | TMR0 | Sum |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Release, disassembly | `0x20004f88` | 20,360 | 6,264 | 128 | 2,736 | 132 | 2,996 |
-| Audit, metadata and disassembly | `0x20004f40` | 20,288 | 6,336 | 112 | 2,736 | 116 | 2,964 |
+| Release, disassembly | `0x20004f90` | 20,368 | 6,256 | 128 | 2,736 | 132 | 2,996 |
+| Audit, metadata and disassembly | `0x20004f48` | 20,296 | 6,328 | 112 | 2,736 | 116 | 2,964 |
 
 The audit prologues subtract `0x10` for `main`, `0x270` for the main task
 poll and `0x3f0` for the controller poll replacing `cp_loop`. The two
@@ -189,7 +196,7 @@ from main and one timer interrupt, including its 4 B assembly stub.
 This conservatively includes some mutually exclusive failure paths.
 The sum is an estimate. Other indirect calls, hardware context saves,
 nested interrupts and pre-main startup are outside the model.
-The release has 3,268 B beyond this estimate and only 120 B beyond the
+The release has 3,260 B beyond this estimate and only 112 B beyond the
 [linker floor](ram-mem.x). A temporary 6,400 B assertion rejected the
 release. Repeat both checks after any toolchain or profile change.
 
@@ -204,14 +211,36 @@ release. Repeat both checks after any toolchain or profile change.
    advertiser and repeatedly write a four-byte counter with response
    to `FFF1` until the CH592 closes. Capture both links to confirm
    overlap and check ADV_IND to CONNECT_IND timing near 150 µs.
+   While the outbound connection is live, require a successful
+   write-with-response result from the client on that same inbound
+   connection or a captured `ATT_WRITE_REQ` for the four-byte value
+   followed by its `ATT_WRITE_RSP`. Align timestamps with the outbound
+   connection and termination. Reject runs without this evidence.
 3. Allow the 60 s budget to elapse before reading results. Require
-   `STAGE = 3`, phase 9, failure 0, `CP_WRITES > 0`, one completed
-   Central cycle (two reads, one write, 0 to 1), local disconnect
-   reason `0x16` on both links and `LINKSTATS[28] = 2`. Reject late TX,
-   RF errors, establishment failures, supervision loss and overruns.
-   Failure 51 indicates early inbound close, 52 reset with a live link,
-   53 initiation timeout, 54 or 57 overrun, 55–56 link exit and 58–59
-   scheduler failure. Inspect both traces for missed events.
+   `STAGE = 3`, `CENTRAL_STATS[0] = 9`, `CENTRAL_STATS[9] = 0` and
+   `CP_WRITES > 0`. Check all of the following on the same run.
+
+   - `CP_WRITES` counts phase-4 `GattEvent::Write` events for the inbound
+     `FFF1` value handle that decode as `u32` and pass through the Host
+     reply path. Trouble groups Write Request, Write Command and pending
+     Execute Write here. The count alone cannot establish the ATT opcode,
+     peer receipt of a response or a monotonically increasing value.
+   - For the outbound cycle, require `CENTRAL_STATS[3..=8]` equal to
+     1, 1, 2, 1, 1, 1 and slots 10–11 equal to 0, 1. Require one
+     confirmed initiation (15), zeros in 16, 18 and 24, and Host close
+     reason `0x16` in 21. The server checks its own local close reason.
+   - Read `CP_ADV_STATS` as three 32-bit words. Require zero in slot 0
+     (late ADV_IND or SCAN_RSP), 1 (other TX errors) and 2 (SCAN_RSP
+     submitted without completion evidence). Any nonzero count blocks
+     success with failure 60 even after both links close normally.
+   - Require `LINKSTATS[28] = 2` for termination ACKs and zeros in
+     19–21 (late TX, TX error, RX arm error) and 29–30 (supervision,
+     establishment failure). This 40-word array excludes LL slot 62.
+     Inspect both traces for missed events and both local terminations.
+
+   Failure 30 indicates a failed stop, 51 early inbound close, 52 reset
+   with a live link, 53 initiation timeout, 54 or 57 overrun, 55–56 link
+   exit and 58–59 scheduler failure.
 4. Read the [stack paint](../ch592-common/startup.rs) from `_ebss`
    upwards. The untouched prefix of `0x5aa55aa5` words is the remaining
    margin. Subtract that margin from the gap for the observed peak.

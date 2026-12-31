@@ -125,7 +125,7 @@ pub async fn client(stack: &'static Stack) {
         count(stat::CONNECTED);
         put(stat::PHASE, 4);
         #[cfg(feature = "cp")]
-        super::cp::wait_for_write().await;
+        super::cp::wait_for_matching_write().await;
         let client = GattClient::<_, Pool, 1>::new(stack, &connection)
             .await
             .unwrap_or_else(|_| fail(12));

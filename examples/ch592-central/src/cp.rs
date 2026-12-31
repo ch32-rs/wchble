@@ -1,6 +1,7 @@
 //! Finite, peripheral-first CH592 experiment. The two links share a clock,
 //! one RF owner and one DMA set. Board timing and watermark are unverified.
 use super::*;
+use crate::advertise::{Advertiser, Stats};
 use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
@@ -9,9 +10,7 @@ use trouble_host::prelude::{
     CharacteristicProp, GattConnectionEvent, GattEvent, Service, BR_EDR_NOT_SUPPORTED,
     LE_GENERAL_DISCOVERABLE,
 };
-use wchble::ll::link::{
-    central::CentralLink, cp::CpLink, receive_advertising, Control, RxResult, Session,
-};
+use wchble::ll::link::{central::CentralLink, cp::CpLink, Control, Session};
 use wchble::ll::sched::{
     BackgroundKind, BackgroundWindow, CompleteResult, Decision, EventOutcome, LinkTable,
 };
@@ -20,11 +19,15 @@ const _: () = assert!(MAX_LINKS == 2);
 type Table = LinkTable<CpLink<LinkAes>, MAX_LINKS>;
 static TABLE: StaticCell<Table> = StaticCell::new();
 #[no_mangle]
+static CP_ADV_STATS: Stats = Stats::new();
+/// Matching phase-4 FFF1 write events. Trouble also reports Write Command
+/// and pending Execute Write here. Peer receipt needs independent evidence.
+#[no_mangle]
 static CP_WRITES: AtomicU32 = AtomicU32::new(0);
 
 static CLOSE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-pub(super) async fn wait_for_write() {
+pub(super) async fn wait_for_matching_write() {
     // Count only writes seen after the outbound link reached the Host.
     while CP_WRITES.load(Ordering::Relaxed) == 0 {
         yield_now().await;
@@ -109,69 +112,6 @@ pub(super) async fn server(stack: &'static Stack, spawner: Spawner) {
     }
 }
 
-#[inline(never)]
-fn advertise(
-    soft: &mut SoftRunner,
-    radio: &mut Backend,
-    clock: &Clock,
-    rx: &mut DmaBuf<RX_DMA_MIN>,
-    tx: &mut DmaBuf<MAX_PDU>,
-    ch: u8,
-) -> Option<(ConnectParams, u32)> {
-    let len = soft.build_adv_pdu(&mut tx.0)?;
-    radio.set_channel(ch).unwrap();
-    radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-    // SAFETY: static DMA under exclusive RF ownership until confirmed idle.
-    if unsafe { radio.tx_basic(clock, &tx.0[..len], 10_000, None) }.is_err() {
-        stop(radio, clock);
-        return None;
-    }
-    let until = clock.now_us().wrapping_add(600);
-    // SAFETY: on a primed response path we stop before reusing either buffer.
-    let outcome = unsafe {
-        receive_advertising(
-            radio,
-            clock,
-            &mut RunnerHost::new(soft, Extras),
-            rx,
-            until,
-            until.wrapping_add(700),
-            700,
-            &mut [0; 2],
-        )
-    };
-    let frame = match outcome {
-        RxResult::Stopped => fail(30),
-        RxResult::Missed => return None,
-        RxResult::Packet(frame) => frame,
-    };
-    let pdu = &rx.0[..frame.len];
-    if soft.ll.adv.validate_scan_req(pdu, frame.crc_ok)
-        && soft.scan_request_allowed(pdu[2..8].try_into().unwrap(), pdu[0] & 0x40 != 0)
-    {
-        if let Some(n) = soft.ll.adv.build_scan_rsp(&mut tx.0) {
-            // SAFETY: the completed advertising TX no longer owns tx.
-            if let Ok(wchble::rf::Response::Unconfirmed) =
-                unsafe { radio.respond(clock, &tx.0[..n], frame.end) }
-            {
-                // Let a submitted LE 1M response finish before stopping.
-                let air_end = 150 + 80 + 8 * (n as u32 - 2) + 8;
-                clock.delay_us(air_end.saturating_sub(clock.now_us().wrapping_sub(frame.end)));
-            }
-        }
-    }
-    stop(radio, clock);
-    let params = ConnectParams::parse(
-        pdu,
-        frame.crc_ok,
-        soft.ll.adv.own_addr,
-        soft.ll.adv.random_addr,
-    )
-    .ok()?;
-    soft.admit_connection(params.peer_addr, params.peer_random)
-        .then_some((params, frame.end))
-}
-
 // Separate construction from the event path so neither role's temporary
 // adds to the controller frame while it services the other link.
 #[inline(never)]
@@ -247,21 +187,26 @@ pub(super) async fn controller(
                 if LINKSTATS[TERMINATED_ACK].load(Ordering::Relaxed) != 2 {
                     fail(36)
                 }
+                if !CP_ADV_STATS.clean() {
+                    fail(60)
+                }
                 put(stat::PHASE, 9);
                 STAGE.store(3, Ordering::Relaxed);
                 return;
             }
-            if soft.adv_enabled() && reached(now, adv) {
-                for channel in 37..=39 {
-                    if soft.ll.adv.channel_map & (1 << (channel - 37)) == 0 {
-                        continue;
-                    }
-                    if let Some((params, end)) = advertise(soft, radio, clock, rx, tx, channel) {
-                        add_peripheral(links, params, end, clock, soft);
-                        break;
-                    }
-                }
-                adv = now.wrapping_add(soft.adv_interval_us());
+            let mut advertiser = Advertiser {
+                radio,
+                clock,
+                rx,
+                tx,
+                stats: &CP_ADV_STATS,
+            };
+            // SAFETY: this task owns static DMA and parks on a failed stop.
+            match unsafe { advertiser.event(soft, now, &mut adv, SoftRunner::rand_u32, || Extras) }
+            {
+                Ok(Some((params, end))) => add_peripheral(links, params, end, clock, soft),
+                Ok(None) => {}
+                Err(_) => fail(30),
             }
             continue;
         }

@@ -2,6 +2,8 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "cp")]
+mod advertise;
 #[path = "../../ch58x-common/central.rs"]
 mod central;
 mod initiate;
