@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T16:18:02+08:00"
-updated_at: "2026-12-31T22:14:01+08:00"
+updated_at: "2026-12-31T22:33:15+08:00"
 ---
 
 # CH592 secure peripheral
@@ -62,7 +62,7 @@ Flash the image and reset. Within the 30 s window run
 python3 tools/reconnect.py --pair
 ```
 
-For the reconnect run, build and flash without clearing DataFlash, reset,
+For the static advertiser reconnect run, build and flash without clearing DataFlash, reset,
 then run the client without `--pair`.
 
 ```sh
@@ -74,7 +74,7 @@ python3 tools/reconnect.py --count 10
 ```
 
 The default budget is 120 s. `long-run` selects 360 s. `rpa-fast` changes
-the local RPA timeout from 900 s to 5 s. For the bonded reconnect test,
+the local RPA timeout from 900 s to 5 s. For the static advertiser test,
 `identity-adv` explicitly advertises the static random identity while
 retaining peer RPA resolution. This makes the peripheral trackable. It
 cannot be combined with `rpa-fast`.
@@ -220,12 +220,104 @@ and TX 251 B. The Central answered with 251 B both ways. Linux reported
 the same effective **Peripheral TX 251 B, RX 124 B**, both 2,120 µs,
 on enrollment and reconnect. These limits do not establish a full-length
 encrypted transfer. The plain M1 251-byte exchanges used a different build.
-Bonded reconnect to an advertiser using a local RPA remains open.
+See [local RPA reconnects](#bonded-reconnect-to-a-local-rpa) for the rotating builds.
 
 Both regular images had the static stack figures above. The local
 deletion build (ELF `dfffa45301ee`) had `_ebss = 0x200022cc`, a 17,716 B
 gap, 3,504 B emitted and 3,520 B disassembled path estimates and a
 3,492 B peak with 14,224 B unused on both boots.
+
+### Bonded reconnect to a local RPA
+
+On 2026-12-31 Linux BlueZ reconnected six times to five different CH592
+advertiser RPAs using the same stored identity and bond. Two connections
+targeted the second address of a boot. All six followed a fresh active
+scan during a pending connection. Ordinary initiation still timed out in
+the control below. These results cover one Linux Central.
+
+#### Reproduction with a stored bond
+
+Keep the strict enrollment above on both sides. Flash without erasing
+DataFlash. Use `short-run,fal-filter` for a 30 s test with a 900 s address
+timeout. Add `rpa-fast` for a 5 s timeout. Omit `identity-adv` in both
+cases. Use one controller and one matching board. Start the nRF Sniffer
+and the following initiator HCI observer before reset. Keep the output
+private because it includes addresses.
+
+```sh
+tshark -n -l -i bluetooth-monitor -a duration:40 -T fields \
+  -Y 'bthci_cmd.opcode in {0x2041,0x2042,0x200d,0x2043,0x2019} ||
+      btcommon.eir_ad.entry.device_name == "ch592-secure" ||
+      bthci_evt.code in {0x05,0x08,0x59} ||
+      (bthci_evt.code == 0x3e && bthci_evt.le_meta_subevent in {0x01,0x0a,0x29})' \
+  -e frame.time_relative -e bthci_cmd.opcode -e bthci_cmd.le_scan_type \
+  -e bthci_cmd.le_scan_filter_policy -e bthci_cmd.le_scan_enable \
+  -e bthci_cmd.le_initiator_filter_policy -e bthci_cmd.le_peer_address_type \
+  -e bthci_cmd.bd_addr -e bthci_evt.code -e bthci_evt.le_meta_subevent \
+  -e bthci_evt.le_peer_address_type -e bthci_evt.bd_addr -e bthci_evt.le_peer_rpa \
+  -e bthci_evt.connection_handle -e bthci_evt.status \
+  -e bthci_evt.encryption_enable -e bthci_evt.reason
+```
+
+Follow the current advertiser on the sniffer. For the rotation check,
+wait for a second distinct RPA in CRC-valid ADV_IND packets, follow that
+address and immediately start the client. Set `ADDRESS` to the previously
+bonded **static identity** in BlueZ order, as for enrollment.
+
+```sh
+python3 tools/reconnect.py --bonded-rpa "$ADDRESS"
+```
+
+The client requires the named discovery to map to that random-address
+BlueZ Device1 with Paired and Bonded set and Connected clear. It connects
+using this device object. If the connect is still pending after 2 s, it
+requests active scanning for up to 3 s, stopping on connection. The mode
+excludes `--pair`. To check two successive links on the 900 s build, add
+`--count 2`. Use the same capture and parked telemetry checks each time.
+
+#### Initiator and air evidence
+
+On the 900 s build a control with the same identity check and no scan
+refresh found the bonded device. HCI showed an advertising report for
+the on-air RPA, then passive scanning with filter policy `0x03`. The 10 s
+connect expired without LE Create Connection or LE Extended Create
+Connection. Neither the sniffer nor the board saw an addressed CONNECT_IND.
+
+With the refresh, each pending connect switched from that passive scan
+to active scanning with policy `0x00`. The next target report was followed
+within 2 ms by LE Extended Create Connection (`0x2043`, direct peer,
+random address). On each link the report, command, CRC-valid CONNECT_IND
+AdvA and successful LE Enhanced Connection Complete peer address matched
+the same current RPA. Check the random address flags and the high bits
+`01` of the advertiser address. The HCI peer RPA field was zero and the
+peer address type was random. The identity mapping was visible at the
+BlueZ host interface. Controller-side resolution is unproven.
+
+| Release features | ELF SHA-256 prefix | Boots | Links by boot | Local address targeted | LL encryption starts followed |
+| --- | --- | ---: | --- | --- | ---: |
+| `short-run,fal-filter` | `33be85bb1ec7` | 2 | 2, 1 | First on both boots | 2/3 |
+| `short-run,rpa-fast,fal-filter` | `e3b48a501890` | 3 | 1, 1, 1 | First, second, second | 3/3 |
+
+These verification runs used release firmware from `b3eccd6`, unchanged
+at `7ae9c0a`. Each fast boot recorded five rotations. Following the
+assigned access addresses, the sniffer captured LL_ENC_REQ, LL_ENC_RSP
+and LL_START_ENC_REQ on five links with no preceding SMP pairing observed. The second link of the two-link boot yielded only six
+CRC-valid data packets and missed encryption startup.
+
+On **all six** links HCI recorded encryption enabled and a local Central
+close (`0x16`). Each client read the protected four bytes, wrote their
+inverse with response and verified the full read-back. The board counted
+six peer RPA hits, six admissions, six LTK requests and replies, six
+bonded encryption events, 12 reads, six writes, six closes and zero new
+pairings. The last reason each boot was peer close (`0x13`). The two-link
+boot recorded three RX backpressure events. There were no MIC failures,
+security errors or supervision timeouts.
+
+Every boot reached stage 3 with one loaded and one verified bond. Both
+images matched the stack audit above (12,652 B gap, 10,448 B emitted,
+10,464 B disassembled). The painted peak was 7,444 B with 5,208 B unused.
+The scan refresh is a client workaround. The passive scan failure remains
+unexplained and no change to the radio or bond store was needed.
 
 ### Enrollment recovery checks before the keyboard port
 

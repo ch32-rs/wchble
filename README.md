@@ -1,6 +1,6 @@
 ---
 created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2026-12-31T20:47:36+08:00"
+updated_at: "2026-12-31T22:32:44+08:00"
 ---
 
 # wchble
@@ -80,7 +80,7 @@ qualification or support for every optional procedure.
 | Image | What ran on hardware | Boundary |
 | --- | --- | --- |
 | [Peripheral GATT](examples/ch592-trouble-adv/README.md#peripheral-measurements) | LE 1M/2M, 251-octet DLE, CSA #2, 10/10 reconnects, a 30-minute hold and recovery from injected RX loss | Unencrypted. Short 2M time grants remain [open](https://github.com/ch32-rs/wchble/issues/107). |
-| [Secure Peripheral](examples/ch592-secure/README.md#board-checks) | LESC Just Works, one DataFlash bond, peer RPA resolution and FAL, 10/10 encrypted reconnects with a static advertiser | Local RPA rotation worked separately. Bonded reconnect to that rotating address timed out. |
+| [Secure Peripheral](examples/ch592-secure/README.md#board-checks) | LESC Just Works, one DataFlash bond, peer RPA resolution and FAL, 10/10 encrypted reconnects with a static advertiser | [Six local RPA reconnects](examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) passed with a BlueZ active scan refresh. Passive initiation timed out. |
 | [HID keyboard](examples/ch592-hid-keyboard/README.md) | Report and Boot reconnects with Linux BlueZ over encrypted and plain ATT | Direct ATT tests with released keys. Desktop input remains unverified. |
 | [Central](examples/ch592-central/README.md) and [DTM](examples/ch592-dtm/README.md) | One LE 1M GATT client link and separate bidirectional 1M/2M radio tests with a CH582M peer | [Concurrent 1P+1C](examples/ch592-central/README.md#concurrent-1p1c) passes static sizing. Board validation is pending. |
 | [Advertiser](examples/ch592-ext-adv/README.md) and [scanner](examples/ch592-ext-scan/) | Single AUX and periodic packets with 1M/2M secondary PHYs | Passive scan only. The finite advertiser can announce a final anchor beyond its budget. |

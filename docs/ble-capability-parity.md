@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T22:14:01+08:00"
+updated_at: "2026-12-31T22:32:44+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -91,7 +91,7 @@ claim that every chip has the RAM to hold it in wchble.
 | LE Coded (500K/125K) | `CH583EVT/EXAM/BLE/LIB/CH58xBLE_LIB.h` exposes Coded; `CH583DS1` lists 500K/125K. No CH585/CH592/V208 example enables it; one CH585 PAwR line is commented out | Vendor library can expose Coded on CH583; official examples do not demonstrate it | **Rejected explicitly** in `set_phy` on CH32V208, CH585 and CH592: a Coded request keeps 1M and never programs coded registers; SoftRunner HCI rejects Coded masks/commands (`HCI_UNSUPPORTED_FEATURE`) | Phase 7 closed as rejection; no Coded board claim |
 | DLE | `CONFIG.h` `BLE_BUFF_MAX_LEN=251` on CH585/CH583/CH592/CH595; `27` on CH573/CH572 | Vendor buffer can hold 251-byte ACL; examples negotiate MTU | `board-verified` DLE path (`src/ll/dle.rs`, `examples/ch32v208-ble --features dle`) | CH592 plain GATT verified at 251 octets on 1M/2M. [Short grants](https://github.com/ch32-rs/wchble/issues/107) open. [CH573](../examples/ch573-trouble-adv/README.md#dle-response-timing) verified at 124 octets with 117-byte GATT values. The CH573 251-octet trial is `SRAM-limited`. Throughput unverified |
 | CSA #2 | Vendor library uses channel selection algorithm #2; `CONFIG.h` has no explicit switch | Official stack uses CSA #2 by default | `board-verified` CSA #2 (`src/ll/conn.rs`) including [CH592 Peripheral captures](#ch592-evidence) | CH573 on-air CSA #2 remains unverified |
-| Privacy / RPA / FAL | Vendor `GAPBondMgr` + privacy examples; `CONFIG.h` `BLE_SNV` | Bond storage, RPA, filter accept list | `board-verified` on CH585 (`examples/ch585-trouble-gatt --features privacy`) and CH32V208 (`examples/ch32v208-hid-keyboard --features privacy[,rpa-fast\|fal-filter]`, `tools/privacy_run.py`, 2026-12-16; re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix) | [CH592](../examples/ch592-secure/README.md#board-checks) verified local rotation separately from bonded peer RPA resolution and FAL. Reconnect to a local RPA timed out. [CH573](../examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering) verified volatile local RPA rotation and connection filtering separately from SMP. The CH32V208 keyboard privacy images omit live HOGP so Android releases the ACL for RPA rotation; non-privacy secure builds keep full HOGP |
+| Privacy / RPA / FAL | Vendor `GAPBondMgr` + privacy examples; `CONFIG.h` `BLE_SNV` | Bond storage, RPA, filter accept list | `board-verified` on CH585 (`examples/ch585-trouble-gatt --features privacy`) and CH32V208 (`examples/ch32v208-hid-keyboard --features privacy[,rpa-fast\|fal-filter]`, `tools/privacy_run.py`, 2026-12-16; re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix) | [CH592](../examples/ch592-secure/README.md#board-checks) verified local rotation, bonded peer RPA resolution, FAL and [local RPA reconnects](../examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) with a BlueZ active scan refresh. [CH573](../examples/ch573-trouble-adv/README.md#volatile-privacy-and-filtering) verified volatile local RPA rotation and connection filtering separately from SMP. The CH32V208 keyboard privacy images omit live HOGP so Android releases the ACL for RPA rotation; non-privacy secure builds keep full HOGP |
 | LE Secure Connections / bonding | Vendor `GAPBondMgr`; HID/ANCS examples pair | LESC, bonding, key storage | `board-verified` (`src/ll/enc.rs`, `examples/ch585-trouble-gatt --features secure`) | [CH592](../examples/ch592-secure/README.md#board-checks) verified Just Works, DataFlash and ten encrypted reconnects with a static advertiser. [CH573 stack audit](../examples/ch573-trouble-adv/README.md#smp-stack-audit) found Trouble LESC and Legacy-enabled SMP `SRAM-limited` before DataFlash, even without GATT. Platform-specific pairing UI still peer-limited |
 
 ### Extended, periodic and PAwR advertising
@@ -260,7 +260,14 @@ provides no MITM protection and ADC entropy quality is unqualified.
   advertising and peer RPA resolution. Enrollment changed the interval
   from 48.75 to 40 ms and the timeout from 420 ms to 2 s. LE 1M TX/RX
   limits were 251/124 B on the Peripheral. The encrypted GATT test used
-  four bytes. Bonded reconnect to a local RPA is still open.
+  four bytes.
+- With a fresh active scan during a pending connect, BlueZ completed six
+  [local RPA reconnects](../examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) using one stored
+  identity across five boots. Initiator HCI matched all six CRC-valid
+  CONNECT_IND packets, twice after an address change within a boot.
+  The sniffer followed five encryption starts. HCI and the board confirmed
+  encryption on all six links with no new pairing. The passive scan
+  control timed out before a connection command.
 
 ### M3 · Peripheral HID keyboard
 
@@ -343,6 +350,7 @@ worst-case bound. Use the per-example logs above for other builds.
 | Secure rebuilt during M3 (#109) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | — | — |
 | Secure strict enrollment, static identity (30 s) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | 9,300 | 3,352 |
 | Secure strict reconnects (120 s) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | 7,444 | 5,208 |
+| Secure local RPA reconnects (30 s, both timeouts) | `0x20003694` | 12,652 | 12,288 | 10,448 | 10,464 | 7,444 | 5,208 |
 | M3 plain HID | `0x20003054` | 14,252 | 11,456 | 6,976 | 6,976 | 6,956 | 7,296 |
 | M3 secure HID, bonded reconnect | `0x20003b1c` | 11,492 | 11,456 | 10,528 | 10,544 | 7,524 | 3,968 |
 | M4 Central, task poll | `0x20003a2c` | 11,732 | 6,144 | 3,056 | 3,056 | 3,052 | 8,680 |

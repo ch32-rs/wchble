@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T22:14:01+08:00"
+updated_at: "2026-12-31T22:32:44+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -243,10 +243,11 @@ Completed checks apply to the named image and peer. The
   reconnects after reboot and captured connection updates. On LE 1M
   the Peripheral negotiated TX/RX limits of 251/124 B. GATT used four
   bytes. The advertiser used its static identity.
-- [ ] **Bonded reconnect to a local RPA.** BlueZ found a name match after
-  reset, then timed out without an observed addressed CONNECT_IND. Capture
-  initiator HCI and air traces with another Central. Require proof of
-  identity resolution and encrypted GATT without pairing.
+- [x] **Bonded reconnect to a local RPA.** [Linux BlueZ with active scan refresh](examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa)
+  mapped five advertiser RPAs to the saved identity. Initiator HCI and
+  six CRC-valid CONNECT_IND packets matched. All six encrypted GATT
+  checks passed without pairing, including two after rotation. Ordinary
+  passive initiation timed out on this Central.
 - [ ] **Central termination.** One [earlier run](examples/ch592-central/README.md#board-results)
   closed through supervision after the second exchange. Later passes did
   not explain the missing ACK. Capture a failure from both sides.
@@ -531,7 +532,7 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
   central short-run; CP dual-role (pre-split); extended scan/sync/adv; DTM;
   encrypted HID keyboard.
 - **CH592** · [RF, Peripheral, Central, DTM and extended procedures](docs/ble-capability-parity.md#ch592-evidence)
-  through #110. [Remaining gates](#ch592) include local RPA reconnect and 1P+1C.
+  through #110. [Remaining gates](#ch592) include hardware fault recovery and 1P+1C.
 - **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
   251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);
   Central GATT (PR #76); Peripheral HID keyboard (PR #78); 2-slot control FIFO
