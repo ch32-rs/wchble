@@ -28,10 +28,20 @@ pub unsafe fn window<'a>(
     clock: &impl InstantUs,
     host: &mut impl LinkHost,
     rx: &'a mut DmaBuf<RX_DMA_MIN>,
-    tx: &DmaBuf<MAX_PDU>,
-    target: Option<&ConnectParams>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    target: Option<(&ConnectParams, ([u8; 6], bool))>,
+    until: u32,
 ) -> Outcome<'a> {
-    let until = clock.now_us().wrapping_add(15_000);
+    // The previous event on either link may have overwritten TX. Rebuild
+    // before RX, outside T_IFS, without changing the pending LL parameters.
+    if let Some((params, (own, random))) = target {
+        if params.build_connect_ind(&mut tx.0, own, random) != Some(36) {
+            return Outcome::Rejected;
+        }
+    }
+    if clock.now_us().wrapping_sub(until) as i32 >= 0 {
+        return Outcome::Idle;
+    }
     let result = unsafe {
         receive_advertising(
             radio,
@@ -52,7 +62,7 @@ pub unsafe fn window<'a>(
     let packet = Pdu::parse(&rx.0[..frame.len], frame.crc_ok).filter(|_| frame.air_len <= 37);
     let outcome = match (packet, target) {
         (Some(packet), None) => Outcome::Report(packet, radio.rssi()),
-        (Some(packet), Some(peer))
+        (Some(packet), Some((peer, _)))
             if packet.pdu_type() == PduType::AdvInd
                 && packet.tx_add() == peer.peer_random
                 && packet.adv_a() == Some(&peer.peer_addr) =>

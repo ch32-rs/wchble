@@ -2718,7 +2718,7 @@ fn initiator_policy_one_uses_the_accept_list() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
 fn cancel_with_a_live_link_reports_on_the_free_slot() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2854,7 +2854,7 @@ fn scan_enable_rejects_reserved_filter_duplicates() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
 fn one_connected_link_still_allows_scanning_and_initiating() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2877,7 +2877,7 @@ fn one_connected_link_still_allows_scanning_and_initiating() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
 fn a_full_link_set_refuses_scanning_and_initiating() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3556,7 +3556,7 @@ fn connect_two(runner: &mut SoftRunner) {
     drain_controller(runner);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
 fn connect_all(runner: &mut SoftRunner) {
     for slot in 0..MAX_LINKS {
         runner
@@ -4130,6 +4130,48 @@ fn reset_while_only_a_background_role_runs_waits_for_the_radio() {
         assert!(!runner.adv_enabled());
         assert!(!runner.scan.enabled);
     }
+}
+
+#[cfg(all(feature = "dual-link", feature = "ll-packet-128"))]
+#[test]
+fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut storage = core::mem::MaybeUninit::uninit();
+    // SAFETY: exclusively owned, aligned storage, initialized before use.
+    let runner = unsafe {
+        SoftRunner::new_in_place(storage.as_mut_ptr());
+        storage.assume_init_mut()
+    };
+    assert_eq!(
+        (MAX_LINKS, ACL_CREDITS, ACL_DATA_PACKET_LENGTH),
+        (2, 1, 124)
+    );
+    open(runner);
+    let mut central = info_h(2);
+    central.role = crate::ll::Role::Central;
+    runner.bridge_slot_mut(1).connected(central).unwrap();
+    drain_controller(runner);
+
+    for slot in [1u8, 0, 1] {
+        let handle = u16::from(slot) + 1;
+        let data = [slot; 124];
+        transport::try_send_host_packet(acl(handle, 0, &data)).unwrap();
+        assert!(runner.pump_once());
+        let tx = runner.bridge_slot_mut(slot).take_tx_acl().unwrap();
+        assert_eq!(&tx.bytes[..tx.len], &data);
+        assert!(!runner.bridge_slot_mut(1 - slot).ack_tx(tx.tag));
+        assert_eq!(runner.acl_outstanding(), 1);
+        assert!(runner.bridge_slot_mut(slot).ack_tx(tx.tag));
+        assert!(runner.pump_once());
+        let event = transport::try_receive_controller_packet().unwrap();
+        assert_eq!(event.payload(), &[0x13, 5, 1, handle as u8, 0, 1, 0]);
+        assert_eq!(runner.acl_outstanding(), 0);
+    }
+    runner.close_link_slot(1, 0x16);
+    drain_controller(runner);
+    assert_eq!(runner.bridge.handle(), Some(1));
+    assert!(!runner.bridge_slot(1).is_connected());
 }
 
 #[cfg(all(feature = "small-ram", not(feature = "dual-link")))]

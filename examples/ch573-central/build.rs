@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 fn main() {
+    // Only CH592 enables the optional dual-role task in shared central.rs.
+    println!("cargo:rustc-check-cfg=cfg(feature, values(\"cp\"))");
     let script = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("central.x");
     // CH573 DMA decodes only the last 16 KiB of the 18 KiB SRAM.
     std::fs::write(

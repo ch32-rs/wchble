@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-05T11:53:58+08:00"
-updated_at: "2026-12-31T19:24:13+08:00"
+updated_at: "2026-12-31T20:47:36+08:00"
 ---
 
 # Chip and family navigation
@@ -75,7 +75,7 @@ target and linker configuration.
 | [Trouble GATT](examples/ch592-trouble-adv/) | Full-size Peripheral data path | `dle` for 244-byte values, `long-run,dle` for reconnects, `hold-1800,dle` for a sustained link |
 | [Secure](examples/ch592-secure/) | Single bond, local RPA by default | `identity-adv,fal-filter` for static advertising with filtering |
 | [Keyboard](examples/ch592-hid-keyboard/) | Peripheral HID | Secure by default, `--no-default-features` for plain ATT. Use `demo-key` only in isolation. |
-| [Central](examples/ch592-central/) | One peer by address | Default |
+| [Central](examples/ch592-central/) | One peer by address or experimental [1P+1C](examples/ch592-central/README.md#concurrent-1p1c) | Default for single-link. `--no-default-features --features cp` for the dual-role build, host audit only. |
 | [DTM](examples/ch592-dtm/) | In-process HCI RX or TX | Default 1M RX. For other pairs use `--no-default-features` and one role and PHY. |
 | [Extended advertiser](examples/ch592-ext-adv/) | Single AUX | Add `periodic` for the train and `phy-2m` for 2M secondary packets |
 

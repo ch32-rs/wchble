@@ -3640,7 +3640,7 @@ fn cp_link_forwards_the_scheduled_contract_of_either_role() {
     assert!(link.as_central().is_none());
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
 #[test]
 fn a_two_slot_table_dispatches_cp_links_by_their_windows() {
     let stops = Rc::new(Cell::new(0));
@@ -4466,13 +4466,20 @@ fn central_without_the_encryption_bit_answers_ll_enc_req_with_unknown_rsp() {
     assert!(h.host.closes.is_empty());
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
 #[test]
 fn a_two_slot_table_dispatches_one_peripheral_and_one_central() {
     let stops = Rc::new(Cell::new(0));
     let host = RecHost::new(stops);
     let features = host.local_features();
-    let mut table = LinkTable::<CpLink<crate::crypto::aes::Aes128>, 2>::new(300);
+    type Table = LinkTable<CpLink<crate::crypto::aes::Aes128>, 2>;
+    let mut storage = core::mem::MaybeUninit::<Table>::uninit();
+    // SAFETY: the fixture owns the complete slot, as in the static RF task.
+    let table = unsafe {
+        Table::new_in_place(storage.as_mut_ptr(), 300);
+        storage.assume_init_mut()
+    };
+    assert!(table.is_empty());
     let peripheral = table
         .insert(CpLink::peripheral(Session::new(
             params(),
@@ -5150,7 +5157,8 @@ impl CentralHarness {
         adv.extend_from_slice(&peer.peer_addr);
         self.radio.set_primed(true);
         self.radio.push(FakeRadio::frame(adv));
-        self.tx.0[..36].copy_from_slice(&connect_pdu());
+        // Stale data from the other role.
+        self.tx.0.fill(0xa5);
         // SAFETY: the harness keeps both buffers through stop. A failed
         // stop ends the test without further RF calls.
         unsafe {
@@ -5159,11 +5167,39 @@ impl CentralHarness {
                 &self.clock,
                 &mut self.host,
                 &mut self.rx,
-                &self.tx,
-                Some(&peer),
+                &mut self.tx,
+                Some((&peer, ([0xc0; 6], true))),
+                self.clock.now_us().wrapping_add(15_000),
             )
         }
     }
+}
+
+#[test]
+fn shared_tx_is_rebuilt_before_initiating_and_expired_windows_do_not_arm() {
+    let mut h = CentralHarness::new_at(u32::MAX - 50);
+    let until = h.clock.now();
+    // SAFETY: the harness owns the buffers through stop.
+    let result = unsafe {
+        initiate::window(
+            &mut h.radio,
+            &h.clock,
+            &mut h.host,
+            &mut h.rx,
+            &mut h.tx,
+            None,
+            until,
+        )
+    };
+    assert!(matches!(result, initiate::Outcome::Idle));
+    assert!(h.radio.windows_armed.is_empty());
+    assert!(matches!(h.initiate(), initiate::Outcome::Submitted { .. }));
+    let mut expected = [0; 36];
+    params()
+        .build_connect_ind(&mut expected, [0xc0; 6], true)
+        .unwrap();
+    assert_eq!(h.radio.sent[0], expected);
+    assert_eq!(h.radio.stops.get(), 1);
 }
 
 #[test]
@@ -5263,8 +5299,17 @@ fn passive_window_reports_and_stops_without_initiating() {
     h.radio
         .push(FakeRadio::frame(std::vec![0, 6, 1, 2, 3, 4, 5, 6]));
     // SAFETY: the harness holds both buffers through the confirmed stop.
-    let outcome =
-        unsafe { initiate::window(&mut h.radio, &h.clock, &mut h.host, &mut h.rx, &h.tx, None) };
+    let outcome = unsafe {
+        initiate::window(
+            &mut h.radio,
+            &h.clock,
+            &mut h.host,
+            &mut h.rx,
+            &mut h.tx,
+            None,
+            15_000,
+        )
+    };
     let initiate::Outcome::Report(pdu, rssi) = outcome else {
         panic!()
     };

@@ -35,6 +35,8 @@ jobs:
             features: ch573,controller,small-ram
           - profile: CH592 keyboard with bounded DLE
             features: ch592,controller,small-ram-highcode,ll-packet-128
+          - profile: CH592 concurrent peripheral and central
+            features: ch592,controller,dual-link,small-ram-highcode,ll-packet-128
           - profile: CH592 controller small-ram
             features: ch592,controller,small-ram
           - profile: CH592 small-ram with 128-byte HCI packets
@@ -182,6 +184,10 @@ jobs:
             features: long-run,demo-key
           - example: ch592-central
             trouble: true
+          - example: ch592-central
+            trouble: true
+            no_default: true
+            features: cp
           - example: ch592-dtm
           - example: ch592-dtm
             no_default: true

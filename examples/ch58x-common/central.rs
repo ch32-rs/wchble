@@ -1,25 +1,37 @@
-//! Single-link Central with a Trouble GATT client. The board supplies
+//! Central with a Trouble GATT client. The board supplies
 //! the timer direction, DMA placement and initiating turnaround.
+#[cfg(feature = "cp")]
+#[path = "../ch592-central/src/cp.rs"]
+mod cp;
 #[path = "central_host.rs"]
 mod host;
 use super::{init_board, scan, ticks, DMA, LOCAL};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "cp")]
+use cp::controller;
 use embassy_executor::Spawner;
 use embassy_futures::yield_now;
 use qingke_rt as _;
 use static_cell::StaticCell;
 use trouble_host::prelude::{Address, DefaultPacketPool, HostResources};
-use wchble::crypto::Aes128;
+#[cfg(not(feature = "cp"))]
+use wchble::crypto::Aes128 as LinkAes;
+#[cfg(not(feature = "cp"))]
 use wchble::hci::connection::RadioRequest;
 use wchble::hci::link::{LinkExtras, RunnerHost};
+use wchble::hci::transport::MAX_LINKS;
 use wchble::hci::SoftRunner;
 use wchble::ll::conn::{valid_access_address, ConnectParams};
+#[cfg(not(feature = "cp"))]
 use wchble::ll::link::{
     central::{self, CentralLink},
     Control,
 };
+#[cfg(not(feature = "cp"))]
 use wchble::ll::sched::ScheduledLink;
+#[cfg(feature = "cp")]
+use wchble::rf::family::ch592::Ch592Aes as LinkAes;
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::Backend;
 use wchble::rf::{LinkRadio, Radio};
@@ -29,7 +41,7 @@ type Controller = wchble::hci::SoftController;
 type Pool = DefaultPacketPool;
 type Stack = trouble_host::Stack<'static, Controller, Pool>;
 
-const CYCLES: u32 = 3;
+const CYCLES: u32 = if cfg!(feature = "cp") { 1 } else { 3 };
 const LOCAL_CLOSE: u8 = 0x16;
 const TERMINATED_ACK: usize = 28; // Shared LL counter in ll/link.rs.
 
@@ -97,7 +109,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 pub(super) struct Extras;
 impl LinkExtras for Extras {
-    type Aes = Aes128;
+    type Aes = LinkAes;
     fn stat_inc(&mut self, n: usize) {
         if let Some(slot) = LINKSTATS.get(n) {
             slot.fetch_add(1, Ordering::Relaxed);
@@ -152,10 +164,11 @@ pub(super) fn stop(radio: &mut Backend, clock: &Clock) {
 
 pub(super) struct Initiator {
     pub(super) params: ConnectParams,
+    pub(super) own: ([u8; 6], bool),
     deadline: u32,
 }
 
-fn prepare(soft: &mut SoftRunner, tx: &mut DmaBuf<MAX_PDU>, now: u32) -> Option<Initiator> {
+fn prepare(soft: &mut SoftRunner, now: u32) -> Option<Initiator> {
     let r = soft.pending_connect()?;
     let (kind, peer) = if r.use_accept_list {
         // Only a single entry is supported if a Host selects the list policy.
@@ -187,17 +200,15 @@ fn prepare(soft: &mut SoftRunner, tx: &mut DmaBuf<MAX_PDU>, now: u32) -> Option<
         hop: 5 + (soft.rand_u32() % 12) as u8,
         sca: 0,
     };
-    let (own, random) = soft.initiator_addr(&r);
-    if params.build_connect_ind(&mut tx.0, own, random) != Some(36) {
-        fail(32)
-    }
     count(stat::PREPARED);
     Some(Initiator {
         params,
+        own: soft.initiator_addr(&r),
         deadline: now.wrapping_add(6_000_000),
     })
 }
 
+#[cfg(not(feature = "cp"))]
 #[embassy_executor::task]
 async fn controller(
     soft: &'static mut SoftRunner,
@@ -208,7 +219,7 @@ async fn controller(
 ) {
     STAGE.store(2, Ordering::Relaxed);
     let finish = clock.now_us().wrapping_add(60_000_000);
-    let mut session: Option<CentralLink<Aes128>> = None;
+    let mut session: Option<CentralLink<LinkAes>> = None;
     let mut init = None;
     let mut ch = 37;
     loop {
@@ -264,7 +275,7 @@ async fn controller(
             if soft.pending_connect().is_none() {
                 init = None
             } else if init.is_none() {
-                init = prepare(soft, tx, now)
+                init = prepare(soft, now)
             }
             if init.as_ref().is_some_and(|i| reached(now, i.deadline)) {
                 soft.clear_pending_connect();
@@ -304,7 +315,7 @@ pub(super) struct Dma {
 }
 static RADIO: StaticCell<Backend> = StaticCell::new();
 static CLOCK: StaticCell<Clock> = StaticCell::new();
-static RESOURCES: StaticCell<HostResources<Pool, 1, 1>> = StaticCell::new();
+static RESOURCES: StaticCell<HostResources<Pool, MAX_LINKS, MAX_LINKS>> = StaticCell::new();
 static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 static STACK: StaticCell<Stack> = StaticCell::new();
 
@@ -319,6 +330,17 @@ fn init_soft() -> &'static mut SoftRunner {
     soft.set_random_addr(LOCAL);
     soft.set_le_features([0; 8]);
     soft
+}
+
+// Keep HostResources construction off the SoftRunner initialization path.
+#[inline(never)]
+fn init_stack() -> &'static Stack {
+    let resources = RESOURCES.init_with(HostResources::new);
+    STACK.init_with(|| {
+        trouble_host::new(wchble::hci::new(), resources)
+            .set_random_address(Address::random(LOCAL))
+            .build()
+    })
 }
 
 #[embassy_executor::main(entry = "ch5xx_hal::entry")]
@@ -339,19 +361,16 @@ async fn main(spawner: Spawner) {
     };
     let radio = RADIO.init(Backend::new(&mut dma.scratch.0).unwrap());
     radio.init(clock).unwrap();
-    let c = wchble::hci::new();
     let soft = init_soft();
-    let resources = RESOURCES.init_with(HostResources::new);
-    let stack = STACK.init_with(|| {
-        trouble_host::new(c, resources)
-            .set_random_address(Address::random(LOCAL))
-            .build()
-    });
+    let stack = init_stack();
     let (rx, ctrl, tx) = stack.runner().split();
     spawner.spawn(host::receive(rx).unwrap());
     spawner.spawn(host::control(ctrl).unwrap());
     spawner.spawn(host::transmit(tx).unwrap());
+    #[cfg(not(feature = "cp"))]
     spawner.spawn(host::client(stack).unwrap());
+    #[cfg(feature = "cp")]
+    spawner.spawn(cp::server(stack, spawner).unwrap());
     spawner.spawn(controller(soft, radio, clock, &mut dma.rx, &mut dma.tx).unwrap());
     core::future::pending::<()>().await;
 }

@@ -6,6 +6,15 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+default = ["single"]
+single = ["trouble-host/default-packet-pool-size-2", "trouble-host/default-packet-pool-mtu-27"]
+cp = [
+    "wchble/dual-link", "wchble/ll-packet-128", "trouble-host/peripheral",
+    "trouble-host/default-packet-pool-size-4", "trouble-host/default-packet-pool-mtu-128",
+    "trouble-host/att-queued-writes", "trouble-host/prepare-write-buffer-size-128",
+]
+
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = [
     "ch592",
@@ -21,8 +30,6 @@ wchble = { path = "../..", features = ["ch592", "controller", "small-ram-highcod
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
     "central", "scan",
     "gatt",
-    "default-packet-pool-size-2",
-    "default-packet-pool-mtu-27",
 ] }
 embassy-executor = { version = "0.10.0", features = [
     "platform-spin",

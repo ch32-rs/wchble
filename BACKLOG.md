@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T21:07:08+08:00"
+updated_at: "2026-12-31T21:26:13+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -244,9 +244,10 @@ Completed checks apply to the named image and peer. The
   not explain the missing ACK. Capture a failure from both sides.
 - [ ] **Central security and HOGP.** Verify Central pairing, encrypted GATT
   and HID client operation. The M3 keyboard is the Peripheral.
-- [ ] **Concurrent 1P+1C.** The tested layout is `SRAM-limited`. Its
-  15,296 B main frame exceeds the 8,380 B gap. Reduce stack use and
-  repeat the static audit before any board run.
+- [ ] **Concurrent 1P+1C.** The opt-in [CH592 build](examples/ch592-central/README.md#concurrent-1p1c)
+  passes the 6 KiB link assertion with a 6,264 B release gap. Run the
+  peripheral-first two-peer check, capture overlapping GATT traffic and
+  both termination ACKs, and measure the stack watermark.
 
 ### CH582M (CH583M deferred)
 

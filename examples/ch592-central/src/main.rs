@@ -1,4 +1,4 @@
-//! Single-link CH592 Central with a Trouble GATT client.
+//! CH592 Trouble GATT client and optional concurrent server.
 #![no_std]
 #![no_main]
 
@@ -10,6 +10,7 @@ use ch5xx_hal as hal;
 use initiate::Outcome;
 use wchble::hci::SoftRunner;
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
+#[cfg(not(feature = "cp"))]
 use wchble::time::InstantUs;
 #[path = "../../ch592-common/startup.rs"]
 mod startup;
@@ -36,10 +37,13 @@ fn scan(
     radio: &mut Backend,
     clock: &Clock,
     rx: &mut DmaBuf<RX_DMA_MIN>,
-    tx: &DmaBuf<MAX_PDU>,
+    tx: &mut DmaBuf<MAX_PDU>,
     soft: &mut SoftRunner,
     init: Option<&Initiator>,
+    #[cfg(feature = "cp")] until: u32,
 ) -> Option<u32> {
+    #[cfg(not(feature = "cp"))]
+    let until = clock.now_us().wrapping_add(15_000);
     // SAFETY: the RF task owns static DMA and parks on a failed stop.
     let outcome = unsafe {
         initiate::window(
@@ -48,7 +52,8 @@ fn scan(
             &mut RunnerHost::new(soft, central::Extras),
             rx,
             tx,
-            init.map(|i| &i.params),
+            init.map(|i| (&i.params, i.own)),
+            until,
         )
     };
     match outcome {

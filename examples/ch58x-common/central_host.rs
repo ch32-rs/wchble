@@ -124,6 +124,8 @@ pub async fn client(stack: &'static Stack) {
         let connection = central.connect(&params).await.unwrap_or_else(|_| fail(11));
         count(stat::CONNECTED);
         put(stat::PHASE, 4);
+        #[cfg(feature = "cp")]
+        super::cp::wait_for_write().await;
         let client = GattClient::<_, Pool, 1>::new(stack, &connection)
             .await
             .unwrap_or_else(|_| fail(12));
@@ -160,4 +162,6 @@ pub async fn client(stack: &'static Stack) {
     }
     // Let the RF owner confirm all termination ACKs and idle before success.
     put(stat::PHASE, 5);
+    #[cfg(feature = "cp")]
+    super::cp::close_server();
 }

@@ -43,10 +43,16 @@ fn scan(
     radio: &mut Ch573Radio,
     clock: &Clock,
     rx: &mut DmaBuf<RX_DMA_MIN>,
-    tx: &DmaBuf<MAX_PDU>,
+    tx: &mut DmaBuf<MAX_PDU>,
     soft: &mut SoftRunner,
     init: Option<&Initiator>,
 ) -> Option<u32> {
+    if let Some(i) = init {
+        let (own, random) = i.own;
+        if i.params.build_connect_ind(&mut tx.0, own, random) != Some(36) {
+            central::fail(32)
+        }
+    }
     radio.clear_rx_status();
     let limit = clock.now_us().wrapping_add(15_000);
     // SAFETY: static buffers, single RF owner. A failed stop parks forever.
