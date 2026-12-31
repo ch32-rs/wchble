@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2026-12-31T21:07:52+08:00"
+updated_at: "2026-12-31T21:20:10+08:00"
 ---
 
 # ch592-trouble-adv
@@ -194,7 +194,7 @@ one Linux controller, so this covers one peer type.
   requests. The sniffer saw 35 CRC-valid addressed requests and 34
   immediately adjacent, CRC-valid responses on the same channel. Each
   carried the vendor service UUID. The gaps were 149 µs (10) and 150 µs
-  (24), with 14, 12 and 8 pairs on channels 37, 38 and 39 respectively.
+  (24), with 14, 8 and 12 pairs on channels 37, 38 and 39 respectively.
 - The initial direct ATT check used a two-second socket gap. The board
   counted two CONNECT_IND indications, one admission and one Host accept.
   All three discoveries and value exchanges ran on that one link. It
