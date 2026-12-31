@@ -4,18 +4,17 @@
 
 #[path = "../../ch58x-common/central.rs"]
 mod central;
-use central::{count, put, stat, stop, Clock, Dma, Initiator};
+mod initiate;
+use central::{count, put, stat, Clock, Dma, Initiator};
 use ch5xx_hal as hal;
+use initiate::Outcome;
 use wchble::hci::SoftRunner;
-use wchble::ll::scan::{Pdu, PduType};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
-use wchble::rf::{LinkRadio, Radio};
 use wchble::time::InstantUs;
 #[path = "../../ch592-common/startup.rs"]
 mod startup;
 use wchble::hci::link::RunnerHost;
-use wchble::ll::link::{receive_advertising, RxResult};
-use wchble::rf::{Backend, Response};
+use wchble::rf::Backend;
 
 const LOCAL: [u8; 6] = [0x92, 0, 0, 0xee, 0xff, 0xc2];
 static mut DMA: core::mem::MaybeUninit<Dma> = core::mem::MaybeUninit::uninit();
@@ -41,52 +40,43 @@ fn scan(
     soft: &mut SoftRunner,
     init: Option<&Initiator>,
 ) -> Option<u32> {
-    let until = clock.now_us().wrapping_add(15_000);
-    // SAFETY: the sole RF task owns static DMA. No reuse after a failed stop.
-    let result = unsafe {
-        receive_advertising(
+    // SAFETY: the RF task owns static DMA and parks on a failed stop.
+    let outcome = unsafe {
+        initiate::window(
             radio,
             clock,
             &mut RunnerHost::new(soft, central::Extras),
             rx,
-            until,
-            until.wrapping_add(500),
-            500,
-            &mut [0; 2],
+            tx,
+            init.map(|i| &i.params),
         )
     };
-    let frame = match result {
-        RxResult::Missed => return None,
-        RxResult::Stopped => central::fail(30),
-        RxResult::Packet(frame) => frame,
-    };
-    let mut connected = None;
-    if let Some(packet) =
-        Pdu::parse(&rx.0[..frame.len], frame.crc_ok).filter(|_| frame.air_len <= 37)
-    {
-        if let Some(i) = init {
-            if packet.pdu_type() == PduType::AdvInd
-                && packet.tx_add() == i.params.peer_random
-                && packet.adv_a() == Some(&i.params.peer_addr)
-            {
-                // SAFETY: both buffers remain live and untouched until stop.
-                let result = unsafe { radio.respond(clock, &tx.0[..36], frame.end) };
-                let done = clock.now_us();
-                count(stat::ATTEMPTS);
-                put(stat::TX_END_US, done.wrapping_sub(frame.end));
-                match result {
-                    Ok(Response::Completed) => {
-                        count(stat::SENT);
-                        connected = Some(done);
-                    }
-                    Err(wchble::Error::Late) => count(stat::LATE),
-                    _ => count(stat::RADIO_ERRORS),
-                }
+    match outcome {
+        Outcome::Idle => return None,
+        Outcome::StopFailed => central::fail(30),
+        Outcome::Report(packet, rssi) => {
+            if soft.push_adv_report(&packet, rssi) {
+                count(stat::QUEUED);
             }
-        } else if soft.push_adv_report(&packet, radio.rssi()) {
-            count(stat::QUEUED)
+            return None;
+        }
+        Outcome::Late => count(stat::LATE),
+        Outcome::Rejected => count(stat::RADIO_ERRORS),
+        Outcome::Submitted {
+            end,
+            confirmed,
+            elapsed,
+        } => {
+            count(stat::ATTEMPTS);
+            count(if confirmed {
+                stat::SENT
+            } else {
+                stat::UNCONFIRMED
+            });
+            put(stat::TX_END_US, elapsed);
+            return Some(end);
         }
     }
-    stop(radio, clock);
-    connected
+    count(stat::ATTEMPTS);
+    None
 }

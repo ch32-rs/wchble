@@ -271,15 +271,12 @@ impl ExtAdvState {
     }
 
     /// AuxPtr field bytes for the given auxiliary channel: Channel Index,
-    /// CA=0, Units=0 (30 µs), offset 600 µs, AUX PHY per Table 2.14.
-    fn aux_ptr(&self, aux_channel: u8) -> [u8; 3] {
+    /// CA=0, Units=0 (30 µs), AUX PHY per Table 2.14.
+    fn aux_ptr(&self, aux_channel: u8, units: u16) -> [u8; 3] {
         // Table 2.14 values: 0b000 = LE 1M, 0b001 = LE 2M.
         let phy = if self.aux_phy & 0x02 != 0 { 1u32 } else { 0 };
-        let bits = u32::from(aux_channel)
-            | (0 << 6)
-            | (0 << 7)
-            | (u32::from(AUX_OFFSET_UNITS) << 8)
-            | (phy << 21);
+        let bits =
+            u32::from(aux_channel) | (0 << 6) | (0 << 7) | (u32::from(units) << 8) | (phy << 21);
         bits.to_le_bytes()[..3].try_into().unwrap()
     }
 
@@ -314,10 +311,20 @@ impl ExtAdvState {
     ///
     /// Returns `None` when disabled or `out` is too small.
     pub fn build_adv_ext_ind(&self, out: &mut [u8], aux_channel: u8) -> Option<usize> {
-        if !self.enabled {
-            return None;
-        }
-        if out.len() < 9 {
+        self.build_adv_ext_ind_at(out, aux_channel, u32::from(AUX_OFFSET_UNITS) * 30)
+    }
+
+    /// Build a primary pointing to one scheduled AUX start, relative to
+    /// this primary's start. Round down into the 30 µs AuxPtr window.
+    pub fn build_adv_ext_ind_at(
+        &self,
+        out: &mut [u8],
+        aux_channel: u8,
+        offset_us: u32,
+    ) -> Option<usize> {
+        let units = offset_us / 30;
+        // This 1M primary occupies 136 µs. Allow at least T_MAFS after it.
+        if !self.enabled || aux_channel >= 37 || !(15..=8191).contains(&units) || out.len() < 9 {
             return None;
         }
         // Header: ADV_EXT_IND (0b0111), TxAdd; payload: ExtHdrLen byte + 6.
@@ -326,7 +333,7 @@ impl ExtAdvState {
         out[2] = 0x06; // AdvMode 00b, Extended Header Length 6.
         out[3] = 0x18; // Flags: ADI | AuxPtr.
         out[4..6].copy_from_slice(&self.adi());
-        out[6..9].copy_from_slice(&self.aux_ptr(aux_channel));
+        out[6..9].copy_from_slice(&self.aux_ptr(aux_channel, units as u16));
         Some(9)
     }
 
@@ -791,8 +798,18 @@ mod tests {
     fn aux_offset_reserves_the_mafs_margin() {
         // Core 2.3.4.5: AuxOffset >= primary air time (136 us) + T_MAFS (300 us).
         assert!(u32::from(AUX_OFFSET_UNITS) * 30 >= 136 + 300);
-        // All data sizes fit the 13-bit AuxPtr field.
-        assert!(u32::from(AUX_OFFSET_UNITS) < (1 << 13));
+        let s = ext();
+        let mut out = [0xcc; 9];
+        // 449 us rounds down to 420 us, inside the forbidden gap.
+        for (channel, offset) in [(0, 449), (36, 8192 * 30), (37, 600), (0, u32::MAX)] {
+            assert_eq!(s.build_adv_ext_ind_at(&mut out, channel, offset), None);
+            assert_eq!(out, [0xcc; 9]);
+        }
+        for offset in [450, 8192 * 30 - 1] {
+            assert_eq!(s.build_adv_ext_ind_at(&mut out, 36, offset), Some(9));
+            let units = u16::from_le_bytes([out[7], out[8]]) & 0x1fff;
+            assert_eq!(u32::from(units), offset / 30);
+        }
     }
 
     #[test]
@@ -943,3 +960,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../examples/ch58x-common/adv_schedule.rs"]
+mod adv_schedule;

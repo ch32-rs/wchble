@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T17:48:56+08:00"
-updated_at: "2026-12-31T17:48:56+08:00"
+updated_at: "2026-12-31T18:23:16+08:00"
 ---
 
 # CH592 Direct Test Mode
@@ -42,12 +42,16 @@ failures, Test End count, stop failures and last command status.
 
 | PHY | Transmitter | TX completed | Receiver | CRC OK | CRC errors | RX Test End |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
-| 1M | CH582M | 13,851 | CH592 | 12,320 | 43 | 12,320 |
-| 1M | CH592 | 14,020 | CH582M | 12,168 | 38 | 12,168 |
-| 2M | CH582M | 18,608 | CH592 | 16,578 | 30 | 16,578 |
-| 2M | CH592 | 18,867 | CH582M | 16,505 | 12 | 16,505 |
+| 1M | CH582M | 13,844 | CH592 | 12,309 | 45 | 12,309 |
+| 1M | CH592 | 14,030 | CH582M | 12,206 | 46 | 12,206 |
+| 2M | CH582M | 18,528 | CH592 | 15,704 | 39 | 15,704 |
+| 2M | CH592 | 18,864 | CH582M | 16,244 | 38 | 16,244 |
 
-Both boards parked without arm, command or stop errors. The windows
+These reruns used CH592 stack audit images. Both boards parked without
+arm, command or stop errors. The receiver counts CRC-valid completions
+without checking PRBS9 contents. The host regression injects good, bad
+and missing completions into the same counting path and checks both
+the diagnostic slots and the HCI Test End response. The windows
 start separately, so TX and RX totals include different time intervals.
 All four CH592 audit images linked with `_ebss = 0x20001d04` and a
 19,196 B gap to `0x20006800`. The linker requires 6,144 B. The

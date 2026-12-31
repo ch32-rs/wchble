@@ -86,6 +86,9 @@ pub(crate) struct FakeRadio {
     stops: Rc<Cell<u32>>,
     channel: u8,
     armed: Option<Window>,
+    /// Model CH582 scratch DMA. Only finish_rx copies into the RX buffer.
+    defer_copy: bool,
+    destination: Option<*mut u8>,
     /// RX completion time the engine will read as `end` (clock + 150 us).
     last_end: Option<u32>,
     /// RX window widths requested by the engine, in half microseconds.
@@ -118,6 +121,8 @@ impl FakeRadio {
             stops,
             channel: 0,
             armed: None,
+            defer_copy: false,
+            destination: None,
             last_end: None,
             windows_armed: Vec::new(),
             tx_deadlines: Vec::new(),
@@ -215,7 +220,12 @@ impl Radio for FakeRadio {
         self.rx_entries.push(self.clock.now());
         let window = self.windows.pop_front().unwrap_or_else(FakeRadio::missed);
         if let Some(frame) = &window.frame {
-            rxbuf[..frame.len()].copy_from_slice(frame);
+            if self.defer_copy {
+                assert!(frame.len() <= rxbuf.len());
+                self.destination = Some(rxbuf.as_mut_ptr());
+            } else {
+                rxbuf[..frame.len()].copy_from_slice(frame);
+            }
         }
         self.armed = Some(window);
         Ok(())
@@ -257,6 +267,7 @@ impl LinkRadio for FakeRadio {
     }
     fn note_capture(&mut self, _now_us: u32) {}
     fn stop<T: InstantUs>(&mut self, _clock: &T) -> bool {
+        self.destination = None;
         self.stops.set(self.stops.get() + 1);
         self.stop_ok
     }
@@ -280,6 +291,13 @@ impl LinkRadio for FakeRadio {
     }
 
     fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
+        if let Some(destination) = self.destination.take() {
+            assert!(!for_response);
+            let frame = self.armed.as_ref().unwrap().frame.as_ref().unwrap();
+            // SAFETY: rx_basic checked capacity and its caller keeps the
+            // destination live and exclusive through this completion.
+            unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), destination, frame.len()) };
+        }
         (for_response && self.primed) || self.stop(clock)
     }
 }
@@ -5120,4 +5138,138 @@ fn unwritten_tx_acl_slot_leaves_pending_host_inactive() {
     assert!(!slot.stage(&mut host));
     assert!(!slot.is_active());
     assert!(slot.as_mut().is_none());
+}
+
+#[path = "../../../examples/ch592-central/src/initiate.rs"]
+mod initiate;
+
+impl CentralHarness {
+    fn initiate(&mut self) -> initiate::Outcome<'_> {
+        let peer = params();
+        let mut adv = std::vec![u8::from(peer.peer_random) << 6, 6];
+        adv.extend_from_slice(&peer.peer_addr);
+        self.radio.set_primed(true);
+        self.radio.push(FakeRadio::frame(adv));
+        self.tx.0[..36].copy_from_slice(&connect_pdu());
+        // SAFETY: the harness keeps both buffers through stop. A failed
+        // stop ends the test without further RF calls.
+        unsafe {
+            initiate::window(
+                &mut self.radio,
+                &self.clock,
+                &mut self.host,
+                &mut self.rx,
+                &self.tx,
+                Some(&peer),
+            )
+        }
+    }
+}
+
+#[test]
+fn submitted_connect_ind_uses_air_end_and_waits_for_peer() {
+    for delivered in [false, true] {
+        let mut h = CentralHarness::new_at(u32::MAX - 350);
+        h.radio.response_unconfirmed = Some(delivered);
+        let initiate::Outcome::Submitted {
+            end,
+            confirmed,
+            elapsed,
+        } = h.initiate()
+        else {
+            panic!("a submitted CONNECT_IND cannot be retried as a scan miss");
+        };
+        assert!(!confirmed && elapsed < 502);
+        let (_, request, rx_end, stops) = h.radio.response.unwrap();
+        assert_eq!((request, stops), (rx_end, 0));
+        assert_eq!(h.radio.stops.get(), 1);
+        assert_eq!(end, rx_end.wrapping_add(502));
+        assert!(h.clock.now().wrapping_sub(end) < 20);
+        assert_eq!(h.radio.sent.len(), usize::from(delivered));
+        h.link = CentralLink::new(params(), end, h.clock.now(), [0; 8]);
+        if delivered {
+            h.advance_to(h.prepare());
+            h.radio.push(FakeRadio::frame(empty_with(true, false)));
+            assert_eq!(h.step(), Control::Continue);
+            assert_eq!(h.host.connections, 1);
+            assert_eq!(h.host.stats[STAT_FIRST_ANCHOR], 1);
+        } else {
+            let mut result = Control::Continue;
+            for _ in 0..8 {
+                h.advance_to(h.prepare());
+                result = h.step();
+                if result != Control::Continue {
+                    break;
+                }
+                h.complete();
+            }
+            assert_eq!(result, Control::Closed(0x3e));
+            assert_eq!(h.host.connections, 0);
+            assert_eq!(h.host.stats[STAT_EMPTY_EVENTS], 6);
+        }
+    }
+}
+
+#[test]
+fn initiating_late_is_retryable_but_failed_stop_is_terminal() {
+    let mut h = CentralHarness::new_at(0);
+    h.radio.late = true;
+    assert!(matches!(h.initiate(), initiate::Outcome::Late));
+    assert_eq!(h.radio.stops.get(), 1);
+    assert!(h.radio.sent.is_empty());
+    h.radio.response_unconfirmed = Some(true);
+    h.radio.set_stop_ok(false);
+    assert!(matches!(h.initiate(), initiate::Outcome::StopFailed));
+    assert_eq!(h.radio.stops.get(), 2);
+}
+
+#[path = "../../../examples/ch582-ext-scan/src/window.rs"]
+mod scanner_window;
+
+#[test]
+fn scanner_delivers_scratch_only_after_completion_and_requires_idle() {
+    for (complete, idle) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut h = CentralHarness::new_at(0);
+        h.radio.defer_copy = true;
+        h.radio.set_stop_ok(idle);
+        let frame = std::vec![7, 2, 1, 0];
+        h.radio.push(if complete {
+            FakeRadio::frame(frame.clone())
+        } else {
+            FakeRadio::missed()
+        });
+        // SAFETY: the test owns the backing buffer, including on a failed
+        // stop where we return without reading or reusing it.
+        unsafe { h.radio.rx_basic(&h.clock, &mut h.rx.0, 500).unwrap() };
+        let result = scanner_window::finish(&mut h.radio, &h.clock, 250);
+        assert_eq!(h.radio.stops.get(), 1);
+        assert_eq!(result.is_some(), idle);
+        if let Some(window) = result {
+            assert_eq!((window.completed, window.crc_ok), (complete, complete));
+            assert_eq!((window.rssi, window.captured_at), (0, 0));
+            if complete {
+                assert_eq!(&h.rx.0[..4], &frame);
+            } else {
+                assert_eq!(&h.rx.0[..4], &[0; 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn passive_window_reports_and_stops_without_initiating() {
+    let mut h = CentralHarness::new_at(0);
+    h.radio.set_primed(true);
+    h.radio
+        .push(FakeRadio::frame(std::vec![0, 6, 1, 2, 3, 4, 5, 6]));
+    // SAFETY: the harness holds both buffers through the confirmed stop.
+    let outcome =
+        unsafe { initiate::window(&mut h.radio, &h.clock, &mut h.host, &mut h.rx, &h.tx, None) };
+    let initiate::Outcome::Report(pdu, rssi) = outcome else {
+        panic!()
+    };
+    assert_eq!(pdu.adv_a(), Some(&[1, 2, 3, 4, 5, 6]));
+    assert_eq!(rssi, 0);
+    assert_eq!(h.radio.stops.get(), 1);
+    assert!(h.radio.sent.is_empty());
 }

@@ -211,6 +211,9 @@ jobs:
           - example: ch573-trouble-adv
             trouble: true
             features: fal-filter
+          - example: ch582-dtm
+          - example: ch582-ext-adv
+            features: periodic,phy-2m
           - example: ch582-ext-scan
           - example: ch582-ext-scan
             features: sync

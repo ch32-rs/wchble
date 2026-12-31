@@ -12,6 +12,6 @@ SECTIONS
 }
 INSERT AFTER .highcode;
 
-/* opt-level=s. Require 6 KiB between BSS and stack on the 26 KiB part.
+/* opt-level=s. Require 8 KiB between BSS and stack on the 26 KiB part.
  * build.rs passes this script before link.x, so LLD resolves both symbols. */
-ASSERT(_stack_start - _ebss >= 6144, "CH592 ext-adv SRAM gap below 6 KiB");
+ASSERT(_stack_start - _ebss >= 8192, "CH592 ext-adv SRAM gap below 8 KiB");

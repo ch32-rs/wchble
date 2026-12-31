@@ -4990,10 +4990,37 @@ fn periodic_adv_commands_configure_and_enable() {
         inject_cmd(0x203f, &[0, 3, 2, 0xaa, 0xbb]);
         runner.serve_one().await;
         expect_command_complete(0x203f, HCI_SUCCESS, &[]);
+        let did = runner.ll.periodic.did;
+        let initial_aa = runner.ll.periodic.access_addr;
+        runner.ll.ext_adv.did = did ^ 1;
         // Enable with IncludeADI (bit 1).
         inject_cmd(0x2040, &[3, 0]);
         runner.serve_one().await;
         expect_command_complete(0x2040, HCI_SUCCESS, &[]);
+        let train = runner.ll.periodic;
+        assert_eq!(train.did, did);
+        assert_ne!(train.access_addr, initial_aa);
+        assert!(crate::ll::conn::valid_access_address(train.access_addr));
+        runner.ll.periodic.packet_sent();
+        runner.set_periodic_adv_enable(&[3, 0]).unwrap();
+        assert_eq!(runner.ll.periodic.event_counter, 1);
+        assert_eq!(runner.ll.periodic.access_addr, train.access_addr);
+        let ext_did = runner.ll.ext_adv.did;
+        runner.set_periodic_adv_data(&[0, 3, 2, 9, 8]).unwrap();
+        assert_eq!(runner.ll.ext_adv.did, ext_did);
+        let next_did = runner.ll.periodic.did;
+        assert_ne!(did, next_did);
+        assert_eq!(runner.set_ext_adv_data(&[0, 3, 0, 1, 7]), HCI_SUCCESS);
+        assert_eq!(runner.ll.periodic.did, next_did);
+        runner.set_periodic_adv_enable(&[0, 0]).unwrap();
+        runner.set_periodic_adv_enable(&[3, 0]).unwrap();
+        assert_eq!(runner.ll.periodic.did, next_did);
+        assert_eq!(runner.ll.periodic.event_counter, 0);
+        assert_ne!(runner.ll.periodic.access_addr, train.access_addr);
+        assert_ne!(runner.ll.periodic.crc_init, train.crc_init);
+        assert!(crate::ll::conn::valid_access_address(
+            runner.ll.periodic.access_addr
+        ));
     });
     let periodic = runner.ll.periodic;
     assert!(periodic.enabled);
@@ -5384,6 +5411,9 @@ fn small_ram_reports_one_acl_credit() {
     });
 }
 
+#[path = "../../../examples/ch58x-common/dtm_rx.rs"]
+mod dtm_rx;
+
 #[test]
 fn dtm_classic_rx_tx_end_and_bounds() {
     let _guard = test_lock();
@@ -5412,8 +5442,18 @@ fn dtm_classic_rx_tx_end_and_bounds() {
         runner.serve_one().await;
         expect_command_complete(0x201e, HCI_COMMAND_DISALLOWED, &[]);
 
-        runner.dtm_note_packet();
-        runner.dtm_note_packet();
+        let mut stats = [0; 12];
+        for crc in [
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+        ] {
+            dtm_rx::record(&mut runner, crc, |slot| stats[slot] += 1);
+        }
+        assert_eq!(stats[10..], [2, 3]);
         inject_cmd(0x201f, &[]);
         runner.serve_one().await;
         expect_command_complete(0x201f, HCI_SUCCESS, &[2, 0]);

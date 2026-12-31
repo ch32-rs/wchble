@@ -7,6 +7,8 @@
 //! Features: `role-rx` (default) or `role-tx`; `phy-1m` (default) or `phy-2m`.
 //! Flash the RX board first, then the TX board.
 
+#[path = "dtm_rx.rs"]
+mod dtm_rx;
 use core::cell::Cell;
 
 use ch5xx_hal as hal;
@@ -52,8 +54,6 @@ const PHY: usize = 6;
 const RF_CH: usize = 7;
 const BLE_CH: usize = 8;
 const TX_COUNT: usize = 9;
-const RX_OK: usize = 10;
-const RX_CRC_ERR: usize = 11;
 const ARM_ERRORS: usize = 12;
 const COMMAND_FAIL: usize = 13;
 const TEST_END_COUNT: usize = 14;
@@ -309,14 +309,7 @@ pub fn run() -> ! {
                     inc(ARM_ERRORS);
                     continue;
                 }
-                match rx_once(&mut radio, &clock, rx_buf) {
-                    Some(true) => {
-                        soft.dtm_note_packet();
-                        inc(RX_OK);
-                    }
-                    Some(false) => inc(RX_CRC_ERR),
-                    None => {}
-                }
+                dtm_rx::record(soft, rx_once(&mut radio, &clock, rx_buf), inc);
             }
         }
     }

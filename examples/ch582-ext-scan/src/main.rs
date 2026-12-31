@@ -41,7 +41,6 @@ const AUX_ARM_LEAD_US: u32 = 400;
 /// Extra search time after the expected packet start.
 const AUX_SEARCH_MARGIN_US: u32 = 800;
 const NO_CAPTURE_MARGIN_US: u32 = 1_000;
-const POST_CAPTURE_US: u32 = 2_500;
 const AUX_ATTEMPTS: usize = 3;
 const CHAIN_DEPTH: usize = 3;
 const REPORT_DATA_MAX: usize = 512;
@@ -197,13 +196,8 @@ fn stop(radio: &mut Ch583Radio, clock: &Clock) -> bool {
     true
 }
 
-struct RxWindow {
-    completed: bool,
-    crc_ok: bool,
-    rssi: i8,
-    /// Clock reading at the BB capture of the packet start (0 = no capture).
-    captured_at: u32,
-}
+mod window;
+use window::RxWindow;
 
 /// One arm/capture/stop cycle. The DMA buffer is untouched until stop.
 #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
@@ -231,51 +225,12 @@ fn receive(
         return None;
     }
     inc(WINDOWS);
-    let armed = clock.now_us();
-    let mut capture_at = 0u32;
-    let mut completed = false;
-    let mut crc_ok = false;
-    loop {
-        let st = radio.rx_state();
-        if st.done {
-            completed = true;
-            crc_ok = st.crc_ok;
-            break;
-        }
-        let now = clock.now_us();
-        if capture_at == 0 && st.captured {
-            // Extend the window to a full-PDU budget for the packet that just
-            // started; without this, a late capture would be cut short.
-            radio.note_capture(now);
-            capture_at = now;
-        }
-        let expired = if capture_at != 0 {
-            now.wrapping_sub(capture_at) >= POST_CAPTURE_US
-        } else {
-            now.wrapping_sub(armed) >= wait_us
-        };
-        if expired {
-            break;
-        }
-    }
-    let rssi = radio.rssi();
-    if completed {
-        // CH582 receives into scratch. Only finish_rx copies the completed
-        // frame to the caller before stop discards the DMA destination.
-        if !radio.finish_rx(clock, false) {
-            inc(STOP_FAIL);
-            put(STAGE, STAGE_STOP_FAIL);
-            park();
-        }
-    } else if !stop(radio, clock) {
+    let Some(result) = window::finish(radio, clock, wait_us) else {
+        inc(STOP_FAIL);
+        put(STAGE, STAGE_STOP_FAIL);
         park();
-    }
-    Some(RxWindow {
-        completed,
-        crc_ok,
-        rssi,
-        captured_at: capture_at,
-    })
+    };
+    Some(result)
 }
 
 fn phy_kind(phy: u8) -> Option<(PhyMode, u8)> {

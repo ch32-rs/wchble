@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T17:58:41+08:00"
+updated_at: "2026-12-31T18:24:59+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -221,7 +221,8 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 - [x] **CH582M interoperability.** [Single-link Central](examples/ch592-central/README.md)
   exercised LE 1M Trouble GATT. [DTM](examples/ch592-dtm/README.md) ran in
   both directions on 1M and 2M. [Extended and periodic advertising](examples/ch592-ext-adv/README.md)
-  used both secondary PHYs with one AUX packet per primary.
+  used both secondary PHYs with one common AUX packet for all three
+  primaries, variable event spacing and independent periodic anchors.
 - [ ] **Central termination reliability.** One [CH592 Central run](examples/ch592-central/README.md#board-results)
   closed through supervision after the second GATT exchange. Two more
   runs passed. Capture a failing termination and check the return ACK.

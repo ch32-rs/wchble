@@ -58,13 +58,15 @@ pub(super) mod stat {
     pub const HCI_REASON: usize = 21;
     pub const PANIC_LINE: usize = 22;
     pub const PANIC_COLUMN: usize = 23;
+    pub const UNCONFIRMED: usize = 24;
 }
 
 // Retained for probe readout after the run. See README for the slot map.
 #[no_mangle]
 static STAGE: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
-static CENTRAL_STATS: [AtomicU32; 24] = [const { AtomicU32::new(0) }; 24];
+static CENTRAL_STATS: [AtomicU32; stat::UNCONFIRMED + 1] =
+    [const { AtomicU32::new(0) }; stat::UNCONFIRMED + 1];
 #[no_mangle]
 static LINKSTATS: [AtomicU32; 40] = [const { AtomicU32::new(0) }; 40];
 
@@ -156,7 +158,7 @@ pub(super) struct Initiator {
 fn prepare(soft: &mut SoftRunner, tx: &mut DmaBuf<MAX_PDU>, now: u32) -> Option<Initiator> {
     let r = soft.pending_connect()?;
     let (kind, peer) = if r.use_accept_list {
-        // The Host requests exactly one random-static peer.
+        // Only a single entry is supported if a Host selects the list policy.
         if soft.filter_accept_entry(1).is_some() {
             fail(31)
         }

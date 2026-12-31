@@ -331,19 +331,24 @@ impl SoftRunner {
             // Periodic advertising rides on an enabled extended set.
             return Err(HCI_COMMAND_DISALLOWED);
         }
-        let (sid, did, own_addr, random_addr) = (
-            self.ll.ext_adv.adv_sid,
-            self.ll.ext_adv.did,
-            self.ll.ext_adv.own_addr,
-            self.ll.ext_adv.random_addr,
-        );
+        // The train owns its DID. Only a disabled -> enabled transition
+        // creates a new train, with independent AA, CRCInit and counter.
+        if !self.ll.periodic.enabled {
+            let previous = self.ll.periodic.access_addr;
+            let aa = (0..64)
+                .map(|_| self.rand_u32())
+                .find(|&aa| aa != previous && crate::ll::conn::valid_access_address(aa))
+                .ok_or(HCI_HARDWARE_FAILURE)?;
+            self.ll.periodic.access_addr = aa;
+            self.ll.periodic.crc_init = self.rand_u32() & 0x00ff_ffff;
+            self.ll.periodic.event_counter = 0;
+        }
+        let ext = &self.ll.ext_adv;
         let periodic = &mut self.ll.periodic;
-        periodic.adv_sid = sid;
-        periodic.did = did;
+        periodic.adv_sid = ext.adv_sid;
         periodic.include_adi = p[0] & 0x02 != 0;
-        periodic.own_addr = own_addr;
-        periodic.random_addr = random_addr;
-        periodic.event_counter = 0;
+        periodic.own_addr = ext.own_addr;
+        periodic.random_addr = ext.random_addr;
         periodic.enabled = true;
         Ok(&[])
     }
