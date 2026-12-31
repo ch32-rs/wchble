@@ -1,3 +1,8 @@
+---
+created_at: "2026-12-22T11:30:43+08:00"
+updated_at: "2026-12-31T20:33:42+08:00"
+---
+
 # CH592 connect-only peripheral
 
 Finite LE 1M peripheral for the CH592. It is a port of
@@ -5,8 +10,8 @@ Finite LE 1M peripheral for the CH592. It is a port of
 on channels 37/38/39, `CONNECT_IND`, and the shared link engine
 (`src/ll/link.rs`) through `Ch592Radio`. There is no HCI Host, GATT database,
 pairing, or encryption. ATT requests other than Exchange MTU get Request Not
-Supported. The advertised name is `wch592-p3` and the address is
-`c1:ff:ee:00:00:92` (random).
+Supported. The advertised name is `wch592-p3`. Use the example's random-static
+`own_addr` in reverse byte order for Linux BlueZ.
 
 The default image runs for 60 seconds, then stops the radio and parks.
 `--features long-run` runs for 360 seconds. `main` stays in flash. The
@@ -16,30 +21,58 @@ RAM. A flash-resident advertising loop missed `CONNECT_IND`. `memcpy` and
 
 The release profile uses `opt-level = "s"` to limit SRAM use. In the
 2026-12-22 build, `opt-level = 3` overflowed SRAM by 6536 bytes of `.bss`.
-The link requires at least 6 KiB between `_ebss` and `_stack_start`. The
-measured connection frames sum to 4288 bytes. With Rust 1.95.0, `cc49cc7` left 5464 bytes with the
-64-row trace. Reducing the trace to 32 rows frees 1024 bytes and leaves
-6488 bytes with the same assertion and radio code. This is the stack
-space available at link time. `build.rs` passes `ram-mem.x` before
-`link.x`.
+The linker requires at least 6 KiB between `_ebss` and `_stack_start`.
 
 ## Build and run
 
-```sh
-cd examples/ch592-peripheral
-cargo build --release
-swiftc -O tools/central.swift -o /tmp/ch592-p3-central
-```
-
-Confirm the probe and chip before flashing. The CH592 probe is
-`1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`.
+Use the [pinned siblings](../../FAMILIES.md#ch592-builds). In this directory
+build one profile at a time and retain its exact ELF for the audit.
 
 ```sh
-ELF=target/riscv32imc-unknown-none-elf/release/ch592-peripheral
-probe-rs info --probe 1a86:8010:2FC58F06B4A9
-probe-rs download --probe 1a86:8010:2FC58F06B4A9 --chip CH592 --verify $ELF
-probe-rs reset --probe 1a86:8010:2FC58F06B4A9 --chip CH592
+cargo build --locked --release
+cargo build --locked --release --features long-run
 ```
+
+Flash the selected image on a confirmed CH592 board. Start an nRF
+Sniffer before reset and follow the random advertiser. With a Linux
+Bluetooth controller and Python 3 with Bluetooth socket support, start
+the matching client as soon as the sniffer follows the advertiser.
+Set `ADDRESS` to the example's address in BlueZ byte order.
+
+```sh
+python3 tools/hold.py "$ADDRESS"
+python3 tools/hold.py "$ADDRESS" --long-run
+```
+
+The client uses fixed ATT CID 4. It checks the MTU response and
+periodically reads handle 1, expecting Request Not Supported. Leave
+the link open until the Peripheral terminates. A disconnect at the
+client cannot establish the reason. The separate macOS
+[connect-only client](tools/central.swift) does no ATT exchanges.
+
+## Reading a parked image
+
+After reset wait the full 60 or 360 s plus startup and shutdown margin.
+Never halt or inspect a live radio. Read SRAM once after parking, then
+reset. Use `llvm-nm` on the exact ELF to locate `STATS`, `TRACE`, `_ebss`
+and `_stack_start`. In schema 2, require `STATS[1] = 2` and `STATS[2] = 3`
+with the elapsed time in slot 32 at least the budget in microseconds and
+the low two command bits in slot 33 clear. Stage 4 means connected.
+Legacy schema 1 used stage 3 while connected and 9 after parking.
+
+For a single run-limit close require one accepted CONNECT_IND (14), one
+owner termination request (61), one termination ACK (28), local reason
+`0x16` (37), and no supervision (29), establishment (30), termination
+expiry (60) or stop (22) failures. Check TX and RX errors, late responses
+and empty events separately. Verify the on-air `LL_TERMINATE_IND`
+reason `0x13` and the peer NESN change. Measure T_IFS only on adjacent,
+CRC-valid Central and Peripheral packets in the same connection event
+and channel.
+
+The entry code paints from aligned `_ebss` up to the current stack
+pointer. Count contiguous `0x5aa55aa5` words from that lower boundary.
+Subtract their byte count from the link gap to estimate peak use.
+Startup before painting and untouched frame space can escape detection.
 
 `STATS` is a 65-word counter block. Slots 0–63 follow the CH585 peripheral
 runner except where this example assigns its own counters. Slot 10 counts
@@ -53,9 +86,16 @@ connection responses rejected as late when entry to `transmit` was more than
 still holds eight 32-bit words. `STATS[39]` counts rows written and
 `STATS[40]` counts tail overwrites.
 
-Read the block after the image parks. Reads on a running board can freeze
-advertising, and reset clears the block. The address is build-specific.
-The 2026-12-25 image below has `STATS` at `0x20004b5c`.
+## Static stack audit
+
+With Rust 1.95.0 and the CI pins, both 32-row profiles placed `_ebss`
+at `0x20004df8`, leaving 6,664 B up to `0x20006800`. The advertising
+loop, connection pump and copy helpers linked in SRAM. The
+`-Zemit-stack-sizes` audit gave a 3,984 B direct path through pending
+control processing. Disassembly of the normal release and the separate
+audit build gave 4,000 B including a 16 B compiler copy helper.
+The two builds differ in code layout. These estimates exclude indirect
+calls and interrupts and do not bound runtime stack use.
 
 ## Response path
 
@@ -68,8 +108,7 @@ trigger and redirects the previous TX DMA pointer to cleared SRAM.
 On data channels, the backend installs the staged response after RX
 completes. The link treats a fresh LLE completion in the TX phase as a
 local TX result and uses a CRC-valid peer NESN for acknowledgement.
-Silicon validation of the receive-phase TX gate and response timing
-remains open.
+Natural loss of a completion after peer receipt remains unverified.
 
 ## Board result for the 32-row trace
 
@@ -86,8 +125,7 @@ The historical results below describe earlier images that preloaded responses.
 
 ## Board result, 2026-12-22
 
-Probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`. Sniffer serial
-`8D4391AA608D9EE4`. Raw logs and captures are local-only.
+Raw logs and captures are local-only.
 
 ### Peripheral T_IFS (SCAN_REQ end to SCAN_RSP start)
 
@@ -103,9 +141,7 @@ verified. Wide capture, four runs.
 
 ## Board result, 2026-12-25
 
-Initiator: CH585, local central image, not in this repository. Initiator
-random address `c1:ff:ee:00:00:21`. Peripheral address `c1:ff:ee:00:00:92`.
-CH592 probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`.
+The CH585 initiator used a local Central image.
 
 Earlier image `cd362b60`: several runs connected, held, and closed with
 reason 8. Those are firmware counters. Connection-event T_IFS has two on-air
