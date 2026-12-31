@@ -120,6 +120,19 @@ class GateTests(unittest.TestCase):
         self.assertTrue(evaluate(hogp_words=hogp(reports=99)))
         self.assertTrue(evaluate(hogp_words=hogp(motion=99)))
         self.assertTrue(evaluate(hogp_words=hogp(buttons=0)))
+        self.assertTrue(evaluate(hogp_words=hogp(buttons=100)))
+        self.assertEqual(
+            evaluate(
+                hogp_words=hogp(
+                    buttons=100,
+                    req_min=6,
+                    req_max=9,
+                    interval=6,
+                ),
+                require_params=True,
+            ),
+            [],
+        )
 
     def test_wrong_map_hash_fails(self):
         self.assertTrue(evaluate(hogp_words=hogp(map_hash=1)))

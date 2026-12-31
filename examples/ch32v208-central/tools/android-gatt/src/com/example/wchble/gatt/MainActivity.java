@@ -76,8 +76,9 @@ public final class MainActivity extends Activity {
     // Stop after the client's gate count: a send racing the client's
     // disconnect would otherwise count as a fixture failure.
     private static final int REPORT_LIMIT = 100;
-    // 3 buttons + 5-bit padding, 16-bit X/Y, 8-bit wheel. The frame length is
-    // REPORT_ID + buttons + 2 + 2 + 1 bytes.
+    // 3 buttons + 5-bit padding, 16-bit X/Y, 8-bit wheel. Over GATT, the
+    // Report ID lives in Report Reference (0x2908), so each notification is
+    // buttons + 2 + 2 + 1 = 6 bytes.
     private static final byte[] MOUSE_REPORT_MAP = {
             0x05, 0x01, 0x09, 0x02, (byte) 0xA1, 0x01,
             (byte) 0x85, 0x01,
@@ -727,9 +728,8 @@ public final class MainActivity extends Activity {
     }
 
     private static byte[] mouseReport(int buttons, int dx, int dy) {
-        // Report protocol prefixes the report ID; X/Y are 16-bit little-endian.
+        // HOGP notifications carry only the report payload; Report ID is in 0x2908.
         return new byte[] {
-                (byte) HID_REPORT_ID,
                 (byte) buttons,
                 (byte) (dx & 0xFF), (byte) ((dx >> 8) & 0xFF),
                 (byte) (dy & 0xFF), (byte) ((dy >> 8) & 0xFF),

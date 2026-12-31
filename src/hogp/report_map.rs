@@ -435,7 +435,8 @@ mod tests {
         let wheel = report.find(0x01, 0x38).expect("wheel");
         assert_eq!((wheel.bit_offset, wheel.bit_size), (40, 8));
 
-        // Fixture frame: id 1, button 1, dx=3, dy=-2, wheel=0.
+        // Fixture frame (6-byte GATT payload for Report Reference ID 1):
+        // button 1, dx=3, dy=-2, wheel=0.
         let mut values = [0i32; 8];
         let n = report.decode(&[0x01, 0x03, 0x00, 0xFE, 0xFF, 0x00], &mut values);
         assert_eq!(n, 6);

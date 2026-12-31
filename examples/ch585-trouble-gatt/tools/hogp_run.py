@@ -120,8 +120,11 @@ def evaluate(host, stats, hogp, require_params):
         errors.append(f'{hogp[2]} input reports decoded, expected >= 100')
     if hogp[3] < 100:
         errors.append(f'{hogp[3]} reports with motion, expected >= 100')
-    if hogp[4] < 1:
-        errors.append('no input report carried a button')
+    if require_params:
+        if hogp[4] < 1:
+            errors.append('no input report carried a button')
+    elif hogp[4] != 20:
+        errors.append(f'{hogp[4]} button reports, expected 20 from fixture')
     if hogp[5] < 1:
         errors.append('no input Report characteristic subscribed')
     if hogp[9] < hogp[5]:

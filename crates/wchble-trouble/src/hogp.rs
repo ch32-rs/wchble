@@ -13,8 +13,9 @@ const PROTOCOL_MODE: u16 = 0x2A4E;
 const REPORT_REFERENCE: u16 = 0x2908;
 /// HIDP report type for an Input report (Report Reference descriptor).
 const REF_INPUT: u8 = 0x01;
-/// Maximum subscribed Input Report characteristics tracked by handle.
-const MAX_INPUT_REPORTS: usize = 16;
+/// Maximum HID characteristics discovered and Input Report handles tracked.
+const MAX_CHARACTERISTICS: usize = 20;
+const MAX_INPUT_REPORTS: usize = MAX_CHARACTERISTICS;
 
 // Generic Desktop / Button usages decoded for the motion gate.
 const PAGE_GENERIC: u16 = 0x01;
@@ -111,7 +112,7 @@ where
     let service = services.first().ok_or_else(|| fail(0x31))?.clone();
 
     let characteristics = client
-        .characteristics::<20>(&service)
+        .characteristics::<MAX_CHARACTERISTICS>(&service)
         .await
         .map_err(|_| fail(0x32))?;
 
@@ -162,8 +163,8 @@ where
         if !matches!(client.read_descriptor(&reference, &mut value).await, Ok(2)) {
             continue;
         }
-        // `value[1]` is the report type: only Input reports carry motion.
-        if value[1] != REF_INPUT {
+        // Only subscribe and map Input reports that exist in the Report Map.
+        if !register_input_report(&map, &mut handles, characteristic.handle, value) {
             continue;
         }
         let Some(cccd) = characteristic.cccd_handle else {
@@ -173,9 +174,12 @@ where
         // One `listen_all` subscriber covers every handle; `subscribe` would
         // take a second subscriber and hit MAX_SUBSCRIBERS=1.
         if client.write_handle(cccd, &[0x01, 0x00]).await.is_ok() {
-            handles.insert(characteristic.handle, value[0]);
             hogp_inc(STAT_SUBSCRIPTIONS);
         }
+    }
+    if handles.is_empty() {
+        fail(0x38);
+        return Err(());
     }
     if hogp_get(STAT_SUBSCRIPTIONS) == 0 {
         fail(0x37);
@@ -231,11 +235,33 @@ impl ReportHandles {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     fn report_id(&self, handle: u16) -> Option<u8> {
         self.entries[..self.len]
             .iter()
             .find_map(|&(existing, id)| (existing == handle).then_some(id))
     }
+}
+
+/// Validate a Report Reference (`[report_id, report_type]`) against `map`
+/// and record `handle -> report_id` for Input reports.
+fn register_input_report(
+    map: &ReportMap,
+    handles: &mut ReportHandles,
+    handle: u16,
+    reference: [u8; 2],
+) -> bool {
+    if reference[1] != REF_INPUT {
+        return false;
+    }
+    if map.report(ReportKind::Input, reference[0]).is_none() {
+        return false;
+    }
+    handles.insert(handle, reference[0]);
+    true
 }
 
 fn find<'a, T: AsGatt + ?Sized>(
@@ -271,6 +297,9 @@ fn decode_payload(
     data: &[u8],
     values: &mut [i32; MAX_FIELDS],
 ) -> Option<(bool, bool)> {
+    if data.is_empty() {
+        return None;
+    }
     let report = resolve_report(map, handles, handle)?;
     values.fill(0);
     report.decode(data, values);
@@ -292,13 +321,7 @@ fn resolve_report<'a>(
     handle: u16,
 ) -> Option<&'a Report> {
     let id = handles.report_id(handle)?;
-    if let Some(report) = map.report(ReportKind::Input, id) {
-        return Some(report);
-    }
-    if map.input_ids().count() == 1 {
-        return map.report(ReportKind::Input, 0);
-    }
-    None
+    map.report(ReportKind::Input, id)
 }
 
 fn field_index(report: &Report, page: u16, usage: u16) -> Option<usize> {
@@ -326,9 +349,9 @@ fn fnv1a(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    // Multi-report descriptor shaped like a real mouse (G309-style):
+    // Simplified multi-report descriptor shaped like a multi-ID mouse:
     // - Report ID 1: 8-bit consumer / system placeholder
-    // - Report ID 21: 16 buttons + 16-bit X/Y + 8-bit wheel (8 bytes total)
+    // - Report ID 21: 16 buttons + 16-bit X/Y + 8-bit wheel (7-byte payload)
     // - Report ID 17: 19-byte vendor-defined input report
     const MULTI_REPORT_MAP: &[u8] = &[
         0x05, 0x01, // Usage Page (Generic Desktop)
@@ -351,6 +374,16 @@ mod tests {
         0x75, 8, 0x95, 19, 0x81, 0x02, 0xC0,
     ];
 
+    // Exact Android fixture MOUSE_REPORT_MAP (Report ID 1: 3 buttons + 5-bit pad +
+    // 16-bit X/Y + 8-bit wheel, 6-byte GATT payload).
+    const FIXTURE_MOUSE_MAP: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19,
+        0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+        0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF,
+        0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08,
+        0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    ];
+
     // Single-report mouse descriptor without any Report ID item (report ID 0).
     const NO_ID_MAP: &[u8] = &[
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25,
@@ -359,12 +392,77 @@ mod tests {
     ];
 
     #[test]
+    fn android_fixture_six_byte_frames_decode_exact_dx_dy_and_buttons() {
+        let map = ReportMap::parse(FIXTURE_MOUSE_MAP).unwrap();
+        let mut handles = ReportHandles::new();
+        assert!(register_input_report(
+            &map,
+            &mut handles,
+            0x0015,
+            [1, REF_INPUT]
+        ));
+
+        let mut values = [0i32; MAX_FIELDS];
+        // Frame 0 from MainActivity.mouseReport(1, 3, -2): 6 bytes, no ID prefix.
+        let button_frame = [0x01, 0x03, 0x00, 0xfe, 0xff, 0x00];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0015, &button_frame, &mut values),
+            Some((true, true))
+        );
+        assert_eq!(&values[..6], &[1, 0, 0, 3, -2, 0]);
+
+        // Frame 11 from MainActivity.mouseReport(0, 5, -4): 6 bytes.
+        let move_frame = [0x00, 0x05, 0x00, 0xfc, 0xff, 0x00];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0015, &move_frame, &mut values),
+            Some((true, false))
+        );
+        assert_eq!(&values[..6], &[0, 0, 0, 5, -4, 0]);
+
+        // Y-only motion must still set has_motion.
+        let y_only = [0x00, 0x00, 0x00, 0xfd, 0xff, 0x00];
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0015, &y_only, &mut values),
+            Some((true, false))
+        );
+        assert_eq!(&values[..6], &[0, 0, 0, 0, -3, 0]);
+
+        // Short frame must clear prior decoded values rather than leaking them.
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0015, &[0x00], &mut values),
+            Some((false, false))
+        );
+        assert_eq!(&values[..6], &[0, 0, 0, 0, 0, 0]);
+
+        // Empty notifications are ignored.
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0015, &[], &mut values),
+            None
+        );
+    }
+
+    #[test]
     fn multi_report_notifications_route_by_handle_without_stripping_byte_zero() {
         let map = ReportMap::parse(MULTI_REPORT_MAP).unwrap();
         let mut handles = ReportHandles::new();
-        handles.insert(0x0021, 1);
-        handles.insert(0x0025, 21);
-        handles.insert(0x0029, 17);
+        assert!(register_input_report(
+            &map,
+            &mut handles,
+            0x0021,
+            [1, REF_INPUT]
+        ));
+        assert!(register_input_report(
+            &map,
+            &mut handles,
+            0x0025,
+            [21, REF_INPUT]
+        ));
+        assert!(register_input_report(
+            &map,
+            &mut handles,
+            0x0029,
+            [17, REF_INPUT]
+        ));
 
         let mut values = [0i32; MAX_FIELDS];
 
@@ -396,13 +494,37 @@ mod tests {
             decode_payload(&map, &handles, 0x0099, &move_only, &mut values),
             None
         );
+
+        // Verify decode_report updates HOGP_STATS counters accurately.
+        for i in 0..HOGP_WORDS {
+            hogp_put(i, 0);
+        }
+        decode_report(&map, &handles, 0x0025, &move_only, &mut values);
+        decode_report(&map, &handles, 0x0025, &left_click, &mut values);
+        decode_report(&map, &handles, 0x0029, &vendor, &mut values);
+        decode_report(&map, &handles, 0x0025, &[], &mut values);
+        assert_eq!(hogp_get(STAT_REPORTS), 3);
+        assert_eq!(hogp_get(STAT_MOTION), 1);
+        assert_eq!(hogp_get(STAT_BUTTONS), 1);
     }
 
     #[test]
     fn single_report_without_report_id_keeps_full_payload() {
         let map = ReportMap::parse(NO_ID_MAP).unwrap();
         let mut handles = ReportHandles::new();
-        handles.insert(0x0030, 0);
+        assert!(register_input_report(
+            &map,
+            &mut handles,
+            0x0030,
+            [0, REF_INPUT]
+        ));
+        // Unknown report ID on a no-ID map is rejected rather than silently aliased.
+        assert!(!register_input_report(
+            &map,
+            &mut handles,
+            0x0031,
+            [7, REF_INPUT]
+        ));
 
         let mut values = [0i32; MAX_FIELDS];
         // Byte 0 is buttons (0x01), byte 1 is X (+4), byte 2 is Y (-2).
@@ -411,6 +533,36 @@ mod tests {
             decode_payload(&map, &handles, 0x0030, &pkt, &mut values),
             Some((true, true))
         );
+        assert_eq!(
+            decode_payload(&map, &handles, 0x0031, &pkt, &mut values),
+            None
+        );
+    }
+
+    #[test]
+    fn register_input_report_rejects_non_input_and_unmapped_ids() {
+        let map = ReportMap::parse(FIXTURE_MOUSE_MAP).unwrap();
+        let mut handles = ReportHandles::new();
+        assert!(handles.is_empty());
+        assert!(!register_input_report(
+            &map,
+            &mut handles,
+            0x0010,
+            [1, 0x02]
+        )); // Output
+        assert!(!register_input_report(
+            &map,
+            &mut handles,
+            0x0011,
+            [0, REF_INPUT]
+        )); // Unmapped ID
+        assert!(!register_input_report(
+            &map,
+            &mut handles,
+            0x0012,
+            [9, REF_INPUT]
+        )); // Unmapped ID
+        assert!(handles.is_empty());
     }
 
     #[test]
