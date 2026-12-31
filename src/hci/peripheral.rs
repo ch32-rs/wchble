@@ -1035,6 +1035,104 @@ mod tests {
     }
 
     #[test]
+    fn advertising_channel_responds_before_stop_and_stops_on_every_exit() {
+        extern crate std;
+        use crate::hci::transport::{self, Packet};
+        use crate::ll::link::tests::{FakeClock, FakeRadio};
+        use bt_hci::transport::PacketKind;
+        use std::rc::Rc;
+        let _guard = crate::hci::test_lock::lock();
+
+        let scan = [
+            0x83, 12, 1, 2, 3, 4, 5, 6, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0,
+        ];
+        let mut other = scan;
+        other[8] ^= 1;
+        let connect = crate::ll::conn::tests::connect_pdu();
+        let mut oversized = [0; 41];
+        oversized[1] = 39;
+        for (frame, filtered, reply, connects) in [
+            (&scan[..], false, true, false),
+            (&scan, true, false, false),
+            (&other, false, false, false),
+            (&connect[..], false, false, true),
+            (&oversized[..], false, false, false),
+        ] {
+            for stop_ok in [true, false] {
+                transport::drain_channels_for_test();
+                let mut slot = MaybeUninit::<BleResources>::uninit();
+                let resources = BleResources::init_in_place(&mut slot);
+                let (_controller, mut runner) = peripheral(resources);
+                let soft = runner.soft_mut();
+                if filtered {
+                    soft.require_empty_scan_filter();
+                    let params = [
+                        6, 0x20, 15, 0xa0, 0, 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 1,
+                    ];
+                    transport::try_send_host_packet(
+                        Packet::from_bytes(PacketKind::Cmd, &params).unwrap(),
+                    )
+                    .unwrap();
+                    pollster::block_on(soft.serve_one());
+                    assert!(!soft.scan_request_allowed([1, 2, 3, 4, 5, 6], false));
+                    transport::drain_channels_for_test();
+                }
+                let adv = &mut soft.ll.adv;
+                adv.own_addr = [0xc0; 6];
+                adv.random_addr = true;
+                adv.enabled = true;
+                let adv = *adv;
+                let adv_len = adv.build_adv_ind(&mut runner.resources.adv.0).unwrap();
+                let rsp_len = adv.build_scan_rsp(&mut runner.resources.rsp.0).unwrap();
+                let clock = FakeClock::new(100);
+                let stops = Rc::new(Cell::new(0));
+                let mut radio = FakeRadio::new(&clock, stops.clone());
+                radio.set_primed(true);
+                radio.set_stop_ok(stop_ok);
+                radio.push(FakeRadio::frame(frame.to_vec()));
+                let mut fut = core::pin::pin!(poll_fn(|_| Poll::<()>::Pending));
+                let mut idle = FutureIdle {
+                    future: fut.as_mut(),
+                    clock: &clock,
+                };
+                let step = runner.advertise_on_channel(
+                    &mut radio,
+                    &clock,
+                    &mut idle,
+                    &mut NoopExtras::default(),
+                    &PeripheralConfig::new([0; 8]),
+                    adv_len,
+                    rsp_len,
+                    38,
+                    None,
+                );
+                assert_eq!(stops.get(), 1);
+                if reply {
+                    let (channel, start, end, stopped) = radio.response.unwrap();
+                    assert_eq!(
+                        (channel, start, stopped),
+                        (38, end + radio.response_lead_us(), 0)
+                    );
+                    assert_eq!(
+                        radio.sent.last().unwrap(),
+                        &runner.resources.rsp.0[..rsp_len]
+                    );
+                } else {
+                    assert!(radio.response.is_none());
+                    assert_eq!(radio.sent.len(), 1);
+                }
+                if !stop_ok {
+                    assert!(matches!(step, AdvStep::Fault));
+                } else if connects {
+                    assert!(matches!(step, AdvStep::Connect(_, _)));
+                } else {
+                    assert!(matches!(step, AdvStep::Continue));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ble_resources_init_in_place_and_budgeted_run() {
         let _guard = crate::hci::test_lock::lock();
         let mut slot = MaybeUninit::<BleResources>::uninit();

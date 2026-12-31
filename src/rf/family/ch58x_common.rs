@@ -25,8 +25,12 @@ macro_rules! ch58x_common {
                 {
                     return Err(Error::InvalidState);
                 }
+                Ok(Self::from_scratch(rx_dma))
+            }
+
+            fn from_scratch(rx_dma: &'static mut [u8]) -> Self {
                 let ptr = rx_dma.as_mut_ptr();
-                Ok(Self {
+                Self {
                     channel: 0xff,
                     phy_tx: PhyMode::Rate1m,
                     phy_rx: PhyMode::Rate1m,
@@ -41,7 +45,7 @@ macro_rules! ch58x_common {
                     rx_active: ptr,
                     rx_reload_half_us: rx_capture_reload_half_us(PhyMode::Rate1m),
                     tx_bounce: DmaBuf::zeroed(),
-                })
+                }
             }
 
             fn apply_aa_crc(&self) {
@@ -429,7 +433,14 @@ macro_rules! ch58x_common {
                 self.bb_isr();
             }
 
+            // On the host a stop would touch the device's fixed MMIO addresses.
+            #[cfg(all(test, not(target_arch = "riscv32")))]
+            fn stop<T: InstantUs>(&mut self, _clock: &T) -> bool {
+                panic!("unexpected hardware stop in a host test")
+            }
+
             // Every RX/TX ends here, inside the response window; keep it in RAM.
+            #[cfg(any(not(test), target_arch = "riscv32"))]
             #[cfg_attr(
                 all(target_arch = "riscv32", not(feature = "small-ram")),
                 link_section = ".highcode"

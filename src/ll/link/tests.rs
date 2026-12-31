@@ -68,7 +68,9 @@ pub(crate) struct Window {
 pub(crate) struct FakeRadio {
     clock: FakeClock,
     windows: VecDeque<Window>,
-    sent: Vec<Vec<u8>>,
+    pub(crate) sent: Vec<Vec<u8>>,
+    /// Channel, requested start, RX end and number of stops at response entry.
+    pub(crate) response: Option<(u8, u32, u32, u32)>,
     /// Next transmit returns `Error::Late` without going on air.
     late: bool,
     /// Next transmit returns this error, with the engine stopped, once.
@@ -106,6 +108,7 @@ impl FakeRadio {
             clock: clock.clone(),
             windows: VecDeque::new(),
             sent: Vec::new(),
+            response: None,
             late: false,
             tx_error: None,
             response_unconfirmed: None,
@@ -263,6 +266,9 @@ impl LinkRadio for FakeRadio {
         frame: &[u8],
         start: u32,
     ) -> crate::Result<Response> {
+        self.response = self
+            .last_end
+            .map(|end| (self.channel, start, end, self.stops.get()));
         if let Some(on_air) = self.response_unconfirmed.take() {
             if on_air {
                 self.sent.push(frame.to_vec());

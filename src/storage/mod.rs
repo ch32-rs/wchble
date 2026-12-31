@@ -103,7 +103,7 @@ pub enum StoreError {
     BufferTooSmall { len: usize, needed: usize },
     /// A test build truncated the write on purpose.
     Injected,
-    /// A payload decoded cleanly but is not a valid bond list.
+    /// The record or its decoded payload is malformed.
     BadFormat,
 }
 
@@ -291,26 +291,35 @@ impl<R: FlashRegion> DualCopyStore<R> {
 
     /// Find the newest slot whose header and payload CRC are valid.
     ///
-    /// A read failure on one slot is remembered but does not abandon the other
-    /// slot; it is only returned when neither slot yielded a valid record.
-    fn scan(&mut self) -> Result<Option<(usize, Header)>, StoreError> {
+    /// Recovery mode tolerates a failed slot when the other slot is valid.
+    /// Strict mode stops on any read error or malformed nonblank slot.
+    fn scan(&mut self, strict: bool) -> Result<Option<(usize, Header)>, StoreError> {
         let mut best: Option<(usize, Header)> = None;
         let mut first_error = None;
         for slot in 0..2 {
             let header = match self.read_header(slot) {
                 Ok(Some(header)) => header,
+                Ok(None) if strict && self.page_written(slot)? => {
+                    return Err(StoreError::BadFormat)
+                }
                 Ok(None) => continue,
+                Err(error) if strict => return Err(error),
                 Err(error) => {
                     first_error.get_or_insert(error);
                     continue;
                 }
             };
             if header.payload_len as usize > self.max_payload() {
+                if strict {
+                    return Err(StoreError::BadFormat);
+                }
                 continue;
             }
             match self.payload_crc_ok(slot, &header) {
                 Ok(true) => {}
+                Ok(false) if strict => return Err(StoreError::BadFormat),
                 Ok(false) => continue,
+                Err(error) if strict => return Err(error),
                 Err(error) => {
                     first_error.get_or_insert(error);
                     continue;
@@ -345,11 +354,22 @@ impl<R: FlashRegion> DualCopyStore<R> {
 
     /// Load with the blank/untrusted distinction kept.
     pub fn load_checked(&mut self, out: &mut [u8]) -> Result<LoadOutcome, StoreError> {
-        match self.scan()? {
+        self.load_inner(out, false)
+    }
+
+    /// Require every slot to be readable and either erased or valid. Use
+    /// when an older snapshot would authorize an operation such as enrollment.
+    /// Treat torn writes as corruption. On error the caller must block writes.
+    pub fn load_strict(&mut self, out: &mut [u8]) -> Result<LoadOutcome, StoreError> {
+        self.load_inner(out, true)
+    }
+
+    fn load_inner(&mut self, out: &mut [u8], strict: bool) -> Result<LoadOutcome, StoreError> {
+        match self.scan(strict)? {
             None => {
                 self.active = None;
                 self.seq = 0;
-                if self.pages_written()? {
+                if !strict && (self.page_written(0)? || self.page_written(1)?) {
                     Ok(LoadOutcome::Untrusted)
                 } else {
                     Ok(LoadOutcome::Empty)
@@ -367,27 +387,28 @@ impl<R: FlashRegion> DualCopyStore<R> {
                 }
                 self.region
                     .read(self.slots[slot] + HEADER_LEN as u32, &mut out[..len])?;
+                if strict && crc32(&out[..len]) != header.payload_crc {
+                    return Err(StoreError::BadFormat);
+                }
                 Ok(LoadOutcome::Record(len))
             }
         }
     }
 
-    /// True when either page holds a non-0xFF byte.
-    fn pages_written(&mut self) -> Result<bool, StoreError> {
+    /// True when this page holds a non-0xFF byte.
+    fn page_written(&mut self, slot: usize) -> Result<bool, StoreError> {
         const CHUNK: usize = 64;
         let page = self.region.page_size();
         let mut scratch = [0u8; CHUNK];
-        for slot in 0..2 {
-            let mut offset = 0usize;
-            while offset < page {
-                let count = (page - offset).min(CHUNK);
-                self.region
-                    .read(self.slots[slot] + offset as u32, &mut scratch[..count])?;
-                if scratch[..count].iter().any(|&byte| byte != 0xFF) {
-                    return Ok(true);
-                }
-                offset += count;
+        let mut offset = 0usize;
+        while offset < page {
+            let count = (page - offset).min(CHUNK);
+            self.region
+                .read(self.slots[slot] + offset as u32, &mut scratch[..count])?;
+            if scratch[..count].iter().any(|&byte| byte != 0xFF) {
+                return Ok(true);
             }
+            offset += count;
         }
         Ok(false)
     }

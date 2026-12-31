@@ -209,9 +209,10 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 - [x] **Secure peripheral.** [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers
   LESC Just Works, reboot persistence, local RPA rotation and 10/10
   encrypted reconnects with a static advertiser and peer RPA filtering.
-- [ ] **Bonded reconnect to local RPA.** Linux BlueZ resolves the advertiser
-  during discovery but no addressed CONNECT_IND reached the board after
-  reset. Recheck with another central and capture the initiator HCI trace.
+- [ ] **Bonded reconnect to local RPA.** After reset the Linux BlueZ scan
+  found a device by name. Identity resolution remains unconfirmed. The
+  connection timed out with no addressed CONNECT_IND observed. Recheck
+  with another central and capture the initiator HCI trace.
 - [ ] **Hardware fault coverage.** Peer receipt after a naturally lost TX
   completion and recovery from a physical stop failure remain unverified.
 

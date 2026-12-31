@@ -1258,7 +1258,9 @@ pub(crate) unsafe fn receive_advertising<H: LinkHost, R: LinkRadio, C: InstantUs
             capture_timeout_us,
             arm_times,
             true,
-            rx_air_limit(false),
+            // Advertising payloads can reach 37 octets even when the data
+            // channel profile only reserves 27 + MIC. CONNECT_IND needs 34.
+            rx_air_limit(false).max(37),
         )
     }
 }

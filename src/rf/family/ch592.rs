@@ -589,6 +589,7 @@ impl Ch592Radio {
         let ptr = frame.as_ptr() as u32;
         unsafe {
             // Publish the completed PDU before changing the DMA source.
+            #[cfg(any(not(test), target_arch = "riscv32"))]
             core::arch::asm!("fence w, o", options(nostack));
             regs::write(LLE_BASE, lle5::TXBUFPTR, ptr);
             if regs::read(LLE_BASE, lle5::TXBUFPTR) as u16 != ptr as u16 {
@@ -816,5 +817,31 @@ ch58x_common! {
     ) -> Result<Response> {
         // SAFETY: the caller keeps the DMA buffers and radio live until stop.
         unsafe { self.respond_link(clock, frame, start) }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "riscv32"), feature = "controller"))]
+#[test]
+fn advertising_channels_reach_live_response_deadline_check() {
+    extern crate std;
+    use crate::ll::link::tests::FakeClock;
+    use crate::rf::LinkRadio;
+    use std::boxed::Box;
+
+    let rx = Box::leak(Box::new(DmaBuf::<RX_DMA_MIN>::zeroed()));
+    let mut radio = Ch592Radio::from_scratch(&mut rx.0);
+    let frame = DmaBuf([0x44, 6, 1, 2, 3, 4, 5, 0xc0]);
+    // An expired deadline reaches the real response path but returns
+    // before the first register access. An unexpected stop panics on host.
+    let clock = FakeClock::new(1_151);
+    for channel in 37..=39 {
+        radio.channel = channel;
+        assert!(radio.finish_rx(&clock, true));
+        assert_eq!(radio.response_lead_us(), 0);
+        // SAFETY: no DMA was started and the deadline has already passed.
+        assert_eq!(
+            unsafe { radio.respond(&clock, &frame.0, 1_000) },
+            Err(Error::Late)
+        );
     }
 }

@@ -60,7 +60,7 @@ pub fn load(flash: Flash<'static>) -> Result<Store, u32> {
         LocalIdentity::random(crate::IDENTITY),
         DualCopyStore::new(Pages(flash), [BASE, BASE + PAGE]),
     );
-    let boot = store.load_boot();
+    let boot = store.load_boot_strict();
     match boot.bond_status {
         BondLoadStatus::Empty => {
             let mut irk = [0; 16];

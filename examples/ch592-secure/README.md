@@ -11,14 +11,29 @@ a peer.
 ## Storage and startup
 
 Reserve **two 256-byte DataFlash pages** at offsets `0x7C00` and `0x7D00`
-before running this example. The firmware only accesses these pages. An empty
-store receives a new local IRK. After pairing, `BondIdleHook` flushes the
-queued bond through `DualCopyStore` outside the radio guard interval.
-Boot restores the IRK and bond before advertising. Unreadable, foreign or
-untrusted stores block startup. To enroll a different peer, clear only these
-two reserved pages on a dedicated test board and forget its previous bond
-on the peer. Stored keys are not encrypted at rest. Keep RAM dumps and
-pairing logs private.
+before running this example. The firmware only accesses these pages.
+Strict boot requires both pages to be readable. Each must be erased or
+contain a valid record. Two erased pages cause the firmware to generate
+and save a local IRK. An IRK-only snapshot permits first enrollment.
+A read error, invalid header or bad CRC blocks advertising and writes,
+even if the other page holds a valid IRK-only snapshot. Retry after a
+transient read fault clears. A partially programmed first bond is treated
+as corruption because it cannot be distinguished from a damaged bond.
+
+The example keeps the confirmed peer separate from Trouble's working
+keys. Only a bonded, encrypted first PairingComplete can enroll a peer.
+BondLost, another pairing or a changed working key closes the connection.
+Before advertising again the example restores the confirmed record if
+needed and uses it for bondability and the optional FAL. Failed recovery
+or an unconfirmed Host bond stops advertising for this boot.
+
+`BondIdleHook` saves the confirmed bond outside the radio guard interval.
+Advertising waits for a verified save. Shutdown re-reads both slots and
+checks the IRK and complete bond against the confirmed state and Host.
+To recover from persistent corruption or deliberately change peers,
+clear only the two reserved pages on a dedicated test board and forget
+its previous bond on the peer. Stored keys are not encrypted at rest.
+Keep RAM dumps and pairing logs private.
 
 The ADC sampling check rejects a stuck input. It does not certify entropy.
 The radio AES known-answer test runs before the Host starts. Link CCM uses
@@ -77,11 +92,11 @@ memmove in Flash saves 804 B in the measured profile.
 Use `-Zemit-stack-sizes` on the firmware target, inspect the ELF with
 `llvm-readelf --stack-sizes --demangle` and cross-check the linked calls,
 tail jumps and stack-pointer adjustments with `llvm-objdump -d -C`.
-The direct call estimate is 10,832 B (10,848 B from prologues). It
+The direct call estimate is 10,976 B (10,992 B from prologues). It
 includes the peripheral pairing path through bond update, address
 resolution and fallback AES. This is an estimate, since indirect calls
 and runtime branches also affect depth. Individual frames include main
-(4,496 B), RX polling (560 B), peripheral pairing input (1,824 B),
+(4,688 B), RX polling (560 B), peripheral pairing input (1,824 B),
 P-256 shared secret (368 B) and scalar multiplication (448 B).
 The executor polls RX, TX, control and GATT separately so RX does not
 nest under the GATT polling frame. Four packets and three outbound queue
@@ -96,12 +111,34 @@ remainder.
 
 ## Board checks
 
-Linux BlueZ and a CH592 board. The local RPA rotation and the ten bonded
-reconnects use separate configurations. When advertising with a local RPA
-after reset, BlueZ resolved the device during scanning but failed to
-connect. In a 30 s post-reset run the sniffer observed six distinct
-RPA-format advertiser addresses. The board saw no CONNECT_IND. The successful
-reconnects used `identity-adv` with peer RPA resolution and FAL enabled.
+### Enrollment recovery checks
+
+A local diagnostic build on CH592 replaced the restored Host bond with
+a temporary key for the same identity and removed that key before
+advertising. The example restored the original record and applied
+`FilterConn`. After radio shutdown, controller admission checks accepted
+the original identity and rejected a different one. The strict final
+read matched the confirmed record. This injected the Host state change
+without an over-the-air re-pairing.
+
+After reflashing the unmodified `short-run,rpa-fast,fal-filter` release
+image (ELF SHA-256 prefix `4f33e384a434`), the board loaded one bond,
+applied the FAL and parked at stage 3 after 30 s with one verified bond.
+The sniffer saw six distinct RPA-format addresses in CRC-valid packets.
+The board submitted 181 responses for 181 allowed scan requests. With
+no connection the stack peak was 7,972 B, leaving 4,680 B. No Linux
+BlueZ controller was available to repeat pairing or encrypted reconnects
+for this revision.
+
+### Earlier Linux BlueZ runs at `e307b49`
+
+Local RPA rotation and the ten bonded reconnects used separate
+configurations. After reset with a local RPA, a scan found a device
+by name and the BleakClient connection timed out. The name match alone
+does not establish identity resolution. In 30 s the sniffer observed six
+distinct RPA-format advertiser addresses. Neither the capture nor the
+board recorded an addressed CONNECT_IND. The successful reconnects
+used `identity-adv` with peer RPA resolution and FAL enabled.
 
 The 30 s `short-run,rpa-fast,fal-filter` release image (ELF SHA-256
 prefix `42c466deeb39`) paired once. The sniffer captured both SMP public
@@ -122,9 +159,11 @@ and 61 RX backpressure events. There were no MIC failures, security
 errors, Host errors, late TX, supervision timeouts or bridge failures.
 The stack peak was 7,780 B, leaving 4,872 B.
 
-The sniffer followed eight of those ten connection requests. It measured
-369 consecutive CRC-valid SCAN_REQ / SCAN_RSP pairs for the advertiser
-at 149–150 µs. CH592 now keeps RX primed through the scan response.
+The sniffer captured eight of those ten connection requests. Of 372
+CRC-valid SCAN_REQ packets addressed to the advertiser, 369 were
+immediately followed by a CRC-valid SCAN_RSP on the same channel and
+address at 149–150 µs. Capture gaps could account for the three unpaired
+requests. CH592 now keeps RX primed through the scan response.
 The previous implementation stopped RX and returned `Unsupported` on
 the advertising channels, even for permitted requests.
 
@@ -138,8 +177,10 @@ admitted zero connections, retained one bond and parked at stage 3.
 `STATS` is a zero-based array of 32-bit words. Stage 3 means the finite
 run finished. Failure stages 9–14 cover AES, entropy, IRK generation,
 initial save, store validation and Host restore. Stages 15–17 indicate
-a runner fault, a terminated task or a missing final save. A panic
-parks at 255.
+a runner fault, a terminated task or failed enrollment verification,
+respectively. Stage 17 includes lost completion events that leave an
+unconfirmed bond, exhausted save retries and final record mismatches.
+A panic parks at 255.
 
 | Words | Meaning in order |
 | --- | --- |

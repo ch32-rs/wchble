@@ -845,10 +845,10 @@ impl LinkTiming for PeripheralConnection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn connect_pdu() -> [u8; 36] {
+    pub(crate) fn connect_pdu() -> [u8; 36] {
         let mut pdu = [0; 36];
         pdu[0] = 0x85;
         pdu[1] = 34;

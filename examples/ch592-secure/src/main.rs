@@ -30,7 +30,7 @@ use wchble::rf::family::ch592::Ch592Aes;
 use wchble::rf::txrx::{DmaBuf, RX_DMA_MIN};
 use wchble::rf::{new_radio_with_dma, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
-use wchble_trouble::bond_manager::{to_bond, BondIdleHook, BondQueue};
+use wchble_trouble::bond_manager::{to_bond, BondIdleHook, SingleBond};
 use wchble_trouble::{rng, time_driver};
 
 #[cfg(all(feature = "long-run", feature = "short-run"))]
@@ -256,7 +256,7 @@ fn init_gatt() -> (&'static Server, u16) {
     (SERVER.init(AttributeServer::new(table)), value.handle)
 }
 
-async fn app(host: &Host, queue: &BondQueue, server: &Server, handle: u16) -> ! {
+async fn app(host: &Host, enrollment: &SingleBond, server: &Server, handle: u16) -> ! {
     let mut peripheral = host.peripheral();
     let adv = b"\x02\x01\x06\x0d\x09ch592-secure";
     loop {
@@ -266,8 +266,21 @@ async fn app(host: &Host, queue: &BondQueue, server: &Server, handle: u16) -> ! 
         }
         params.interval_min = Duration::from_millis(100);
         params.interval_max = params.interval_min;
-        let peer =
-            host.with_bond_information(|b| b.iter().find(|b| b.is_bonded).map(|b| b.identity.addr));
+        // Wait for the verified write before accepting another connection.
+        while enrollment.has_pending() {
+            Timer::after(Duration::from_millis(10)).await;
+        }
+        let matches = host.with_bond_information(|b| enrollment.matches_host(b));
+        if !enrollment.reconcile(matches, |bond| {
+            host.add_bond_information(bond).is_ok()
+                && host.with_bond_information(|b| enrollment.matches_host(b))
+        }) {
+            inc(11);
+            // Leave the finite runner in control of radio shutdown and parking.
+            core::future::pending::<()>().await;
+            continue;
+        }
+        let peer = enrollment.peer();
         if cfg!(feature = "fal-filter") {
             if let Some(id) = peer {
                 let member = Address::new(AddrKind::new(id.kind.into_inner() & 1), id.addr);
@@ -320,8 +333,23 @@ async fn app(host: &Host, queue: &BondQueue, server: &Server, handle: u16) -> ! 
                 inc(11);
             }
         }
+        let mut closing = false;
         loop {
-            match gatt.next().await {
+            // Check even when the connection-event queue dropped BondLost.
+            let mut next = core::pin::pin!(gatt.next());
+            let event = core::future::poll_fn(|cx| {
+                if !closing
+                    && enrollment.enrolled()
+                    && !host.with_bond_information(|b| enrollment.matches_host(b))
+                {
+                    closing = true;
+                    inc(11);
+                    gatt.raw().disconnect();
+                }
+                next.as_mut().poll(cx)
+            })
+            .await;
+            match event {
                 GattConnectionEvent::Disconnected { reason } => {
                     inc(4);
                     put(5, reason.into_inner() as u32);
@@ -329,9 +357,9 @@ async fn app(host: &Host, queue: &BondQueue, server: &Server, handle: u16) -> ! 
                 }
                 GattConnectionEvent::PairingComplete {
                     bond: Some(bond), ..
-                } if bond.is_bonded => {
+                } if !closing && enrollment.confirm(&bond) => {
                     inc(6);
-                    queue.queue_bonds(core::slice::from_ref(&bond));
+                    let _ = gatt.raw().set_bondable(false);
                 }
                 GattConnectionEvent::Encrypted { bond, .. } => {
                     inc(7);
@@ -341,7 +369,7 @@ async fn app(host: &Host, queue: &BondQueue, server: &Server, handle: u16) -> ! 
                 }
                 GattConnectionEvent::Gatt { event } => {
                     // Suppress responses even for commands denied by the permission check.
-                    if matches!(event.payload().incoming(), AttClient::Command(_)) {
+                    if closing || matches!(event.payload().incoming(), AttClient::Command(_)) {
                         drop(event.into_payload());
                         continue;
                     }
@@ -376,13 +404,26 @@ async fn app(host: &Host, queue: &BondQueue, server: &Server, handle: u16) -> ! 
                 GattConnectionEvent::ConnectionParamsUpdated { .. } => inc(32),
                 GattConnectionEvent::PairingFailed(_)
                 | GattConnectionEvent::BondLost
-                | GattConnectionEvent::PairingComplete { .. } => inc(11),
+                | GattConnectionEvent::PairingComplete { .. } => {
+                    closing = true;
+                    inc(11);
+                    gatt.raw().disconnect();
+                }
                 _ => {}
             }
         }
         Timer::after(Duration::from_millis(100)).await;
     }
 }
+#[inline(never)]
+fn verify_saved(store: &mut store::Store, stack: &Host, enrollment: &SingleBond) -> bool {
+    let irk = store.local_irk();
+    let boot = store.load_boot_strict();
+    !boot.writes_blocked
+        && boot.local_irk == irk
+        && stack.with_bond_information(|b| enrollment.verified(b, store.boot_bonds()))
+}
+
 #[entry]
 fn main() -> ! {
     // Leave a stack watermark for SWD inspection after the finite run. The
@@ -435,12 +476,12 @@ fn main() -> ! {
     let mut store = store::load(hal::flash::Flash::new(p.FLASHROM)).unwrap_or_else(|e| park(e));
     let stack = init_host(controller, &store);
     let (server, handle) = init_gatt();
-    let queue = BondQueue::new();
+    let enrollment = SingleBond::new(store.boot_bonds()).unwrap_or_else(|| park(13));
     let (mut rx, mut control, mut tx) = stack.runner().split();
     let mut tx = core::pin::pin!(tx.run());
     let mut rx = core::pin::pin!(rx.run());
     let mut control = core::pin::pin!(control.run());
-    let mut app = core::pin::pin!(app(stack, &queue, server, handle));
+    let mut app = core::pin::pin!(app(stack, &enrollment, server, handle));
     let mut future = core::pin::pin!(core::future::poll_fn(|cx| {
         poll_task(tx.as_mut(), cx);
         poll_task(rx.as_mut(), cx);
@@ -448,13 +489,13 @@ fn main() -> ! {
         poll_task(app.as_mut(), cx);
         Poll::<()>::Pending
     }));
-    let mut idle = BondIdleHook::new(
+    let mut idle = BondIdleHook::for_single(
         Idle {
             app: future.as_mut(),
             clock: &clock,
         },
         &mut store,
-        &queue,
+        &enrollment,
         &clock,
     );
     let start = clock.now_us();
@@ -469,7 +510,8 @@ fn main() -> ! {
     if outcome != PeripheralOutcome::BudgetElapsed {
         park(15);
     }
-    store.flush(&queue, &clock, None);
+    enrollment.flush(&mut store, &clock, None);
+    let verified = verify_saved(&mut store, stack, &enrollment);
     put(33, store.boot_bonds().len() as u32);
     put(34, store.max_save_us());
     let stats = runner.soft().privacy_stats();
@@ -478,9 +520,7 @@ fn main() -> ! {
     put(37, stats.resolve_ok);
     put(38, stats.rejected_not_listed);
     put(39, clock.now_us().wrapping_sub(start));
-    if queue.has_pending()
-        || (STATS[6].load(Ordering::Relaxed) != 0 && store.boot_bonds().is_empty())
-    {
+    if !verified {
         park(17);
     }
     park(3)
