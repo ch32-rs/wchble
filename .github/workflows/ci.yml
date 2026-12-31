@@ -203,6 +203,9 @@ jobs:
             features: long-run,demo-key
           - example: ch592-central
             trouble: true
+            features: termination-audit
+          - example: ch592-central
+            trouble: true
           - example: ch592-central
             trouble: true
             no_default: true
@@ -253,6 +256,10 @@ jobs:
           - example: ch573-trouble-adv
             trouble: true
             features: fal-filter
+          - example: ch582-trouble-gatt
+            trouble: true
+            no_default: true
+            features: termination-audit
           - example: ch582-dtm
           - example: ch582-ext-adv
             features: periodic,phy-2m

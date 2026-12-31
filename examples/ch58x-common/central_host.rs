@@ -121,7 +121,26 @@ pub async fn client(stack: &'static Stack) {
                 ..Default::default()
             },
         };
+        #[cfg(not(feature = "termination-audit"))]
         let connection = central.connect(&params).await.unwrap_or_else(|_| fail(11));
+        #[cfg(feature = "termination-audit")]
+        let connection = {
+            // The audit peer has a fixed address and advertises again after
+            // a failed establishment. LINKSTATS[30] still counts each 0x3e.
+            let mut retries = 0;
+            loop {
+                match central.connect(&params).await {
+                    Ok(connection) => break connection,
+                    Err(_) if super::establishment_failed() => {
+                        if retries == 3 {
+                            fail(37)
+                        }
+                        retries += 1;
+                    }
+                    Err(_) => fail(11),
+                }
+            }
+        };
         count(stat::CONNECTED);
         put(stat::PHASE, 4);
         #[cfg(feature = "cp")]

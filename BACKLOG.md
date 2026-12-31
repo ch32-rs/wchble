@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T22:32:44+08:00"
+updated_at: "2026-12-31T22:56:48+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -247,10 +247,13 @@ Completed checks apply to the named image and peer. The
   mapped five advertiser RPAs to the saved identity. Initiator HCI and
   six CRC-valid CONNECT_IND packets matched. All six encrypted GATT
   checks passed without pairing, including two after rotation. Ordinary
-  passive initiation timed out on this Central.
-- [ ] **Central termination.** One [earlier run](examples/ch592-central/README.md#board-results)
-  closed through supervision after the second exchange. Later passes did
-  not explain the missing ACK. Capture a failure from both sides.
+  passive initiation timed out on this Central. The comparison of passive
+  initiation and active scan refresh on another Central remains unverified.
+- [x] **Central termination diagnosis.** [Paired traces](examples/ch592-central/README.md#paired-termination-audit)
+  reproduced three supervision closes after peer ACK completion. CH592
+  missed two responses and reported a bad CRC on the third. The peer
+  had closed before retries. The RF cause and the exact historical
+  failure remain unverified. This is a reliability limitation.
 - [ ] **Central security and HOGP.** Verify Central pairing, encrypted GATT
   and HID client operation. The M3 keyboard is the Peripheral.
 - [ ] **Concurrent 1P+1C.** The opt-in [CH592 build](examples/ch592-central/README.md#concurrent-1p1c)

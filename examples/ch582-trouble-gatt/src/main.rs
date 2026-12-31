@@ -89,6 +89,11 @@ pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run-1800") {
 const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
 
 const STAT_ADV_CRC_ERR: usize = 64;
+// The normal two-row trace wraps before a multi-link run finishes.
+#[cfg(feature = "termination-audit")]
+#[no_mangle]
+static mut TERM_PEER: [[u32; TRACE_WORDS]; 20] = [[0; TRACE_WORDS]; 20];
+
 const TRACE_ROWS: usize = 2;
 const TRACE_WORDS: usize = 5;
 const SEC_MAGIC: u32 = 0x5332_3538;
@@ -279,6 +284,19 @@ fn trace_at(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8
         a,
         b,
     ];
+    // Kind 3 is recorded after the time-critical response. Save the latest
+    // exchange in each link until the completed termination advances slot 28.
+    // Kind 8 (arm timing) follows it and would overwrite the rolling trace.
+    #[cfg(feature = "termination-audit")]
+    if kind == 3 && get(28) < 20 {
+        // SAFETY: single RF owner, indexed by the bounded completed count.
+        unsafe {
+            core::ptr::addr_of_mut!(TERM_PEER)
+                .cast::<[u32; TRACE_WORDS]>()
+                .add(get(28) as usize)
+                .write_volatile(words);
+        }
+    }
     for (i, word) in words.into_iter().enumerate() {
         // SAFETY: single-threaded firmware.
         unsafe {

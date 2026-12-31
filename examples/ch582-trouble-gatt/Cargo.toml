@@ -16,6 +16,8 @@ long-run = []
 long-run-1800 = []
 # 30 s finite run for iterative acceptance runs (not a product image).
 short-run = []
+# Retain local RX and TX headers for the CH592 Central termination check.
+termination-audit = ["short-run"]
 # LE Secure Connections Just Works through Trouble's security feature.
 # p256-min supplies P-256 ECDH, the CH582 hardware AES block (with a software
 # fallback) supplies AES-128 ECB/CMAC, and the RNG driver is provided by this

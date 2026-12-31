@@ -41,7 +41,13 @@ type Controller = wchble::hci::SoftController;
 type Pool = DefaultPacketPool;
 type Stack = trouble_host::Stack<'static, Controller, Pool>;
 
-const CYCLES: u32 = if cfg!(feature = "cp") { 1 } else { 3 };
+pub(super) const CYCLES: u32 = if cfg!(feature = "cp") {
+    1
+} else if cfg!(feature = "termination-audit") {
+    20
+} else {
+    3
+};
 const LOCAL_CLOSE: u8 = 0x16;
 const TERMINATED_ACK: usize = 28; // Shared LL counter in ll/link.rs.
 
@@ -90,7 +96,22 @@ pub(super) fn count(n: usize) {
     CENTRAL_STATS[n].fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(feature = "termination-audit")]
+pub(super) fn establishment_failed() -> bool {
+    // Consume only a new, unpublished connection failure. Never retry an
+    // established link or spend the next counter value after a timeout.
+    CENTRAL_STATS[stat::LL_REASON]
+        .compare_exchange(0x3e, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
 pub(super) fn fail(code: u32) -> ! {
+    #[cfg(feature = "termination-audit")]
+    if code == 33 || code == 35 || code == 37 {
+        // These exits follow confirmed radio stop. PHASE and FAILURE
+        // distinguish a failed parked run from a completed one.
+        STAGE.store(3, Ordering::Relaxed);
+    }
     put(stat::FAILURE, code);
     put(stat::PHASE, 255);
     loop {
@@ -110,6 +131,32 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 pub(super) struct Extras;
 impl LinkExtras for Extras {
     type Aes = LinkAes;
+
+    #[cfg(feature = "termination-audit")]
+    fn trace(
+        &mut self,
+        now: u32,
+        kind: u32,
+        event: u16,
+        channel: u8,
+        header: u8,
+        _len: u8,
+        delay: u32,
+        status: u32,
+    ) {
+        if kind == wchble::ll::link::central::TRACE_TERMINATE_RX {
+            super::audit::record(
+                CENTRAL_STATS[stat::COMPLETED].load(Ordering::Relaxed),
+                now,
+                event,
+                channel,
+                header,
+                delay,
+                status,
+            );
+        }
+    }
+
     fn stat_inc(&mut self, n: usize) {
         if let Some(slot) = LINKSTATS.get(n) {
             slot.fetch_add(1, Ordering::Relaxed);

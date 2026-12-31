@@ -3538,6 +3538,89 @@ fn central_termination_closes_on_the_peer_ack() {
 }
 
 #[test]
+fn central_traces_terminate_retries_without_crediting_crc_or_stale_nesn() {
+    let mut h = CentralHarness::new_at(u32::MAX - 500);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(true, false)));
+    assert_eq!(h.step(), Control::Continue);
+    h.host
+        .radio_requests
+        .push_back(RadioRequest::Disconnect { reason: 0x13 });
+
+    let ack = empty_with(false, true);
+    let stale = empty_with(true, true);
+    for reply in [
+        FakeRadio::missed(),
+        FakeRadio::bad_frame(ack.clone()),
+        FakeRadio::frame(stale.clone()),
+    ] {
+        h.complete();
+        h.radio.push(reply);
+        assert_eq!(h.step(), Control::Continue);
+        assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+    }
+    h.complete();
+    h.radio.push(FakeRadio::frame(ack.clone()));
+    assert_eq!(h.step(), Control::Closed(0x16));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+    let tx = h.radio.sent[1][0];
+    let responses: Vec<_> = h
+        .host
+        .traces
+        .iter()
+        .filter(|&&(kind, _, _)| kind == central::TRACE_TERMINATE_RX)
+        .map(|&(_, header, status)| (header, status))
+        .collect();
+    assert_eq!(
+        responses,
+        [
+            (tx, 0),
+            (tx, 1 | u32::from(ack[0]) << 8),
+            (tx, 2 | u32::from(stale[0]) << 8),
+            // Accepting the stale-NESN packet changes our NESN, not our SN.
+            (tx ^ 4, 2 | u32::from(ack[0]) << 8),
+        ]
+    );
+}
+
+#[test]
+fn central_lost_only_terminate_response_expires_supervision_without_ack() {
+    let mut h = CentralHarness::new_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    h.radio.push(FakeRadio::frame(empty_with(true, false)));
+    assert_eq!(h.step(), Control::Continue);
+    h.host
+        .radio_requests
+        .push_back(RadioRequest::Disconnect { reason: 0x13 });
+    loop {
+        h.complete();
+        h.radio.push(FakeRadio::missed());
+        match h.step() {
+            Control::Continue => assert!(h.radio.sent.len() < 500),
+            end => {
+                assert_eq!(end, Control::Closed(0x08));
+                break;
+            }
+        }
+    }
+    assert!(h.radio.sent.len() > 2);
+    assert_eq!(&h.radio.sent[1][2..], &[2, 0x13]);
+    assert!(h.radio.sent[1..].iter().all(|p| p == &h.radio.sent[1]));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+    assert_eq!(h.host.stats[STAT_SUPERVISION], 1);
+    assert_eq!(
+        h.host
+            .traces
+            .iter()
+            .filter(|&&(kind, _, b)| kind == central::TRACE_TERMINATE_RX && b == 0)
+            .count(),
+        h.radio.sent.len() - 1
+    );
+}
+
+#[test]
 fn central_missed_events_close_establishment_with_0x3e() {
     let mut h = CentralHarness::new_at(0);
     let mut control = Control::Continue;

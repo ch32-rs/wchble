@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2026-12-31T21:13:15+08:00"
+updated_at: "2026-12-31T22:56:48+08:00"
 ---
 
 # CH592 Central
@@ -99,6 +99,99 @@ transitions, Write Responses, LL_TERMINATE_IND with reason `0x13`
 and an adjacent empty acknowledgement with the expected NESN.
 These short runs establish interoperability. The first failure remains
 a reliability gap.
+
+## Paired termination audit
+
+The optional `termination-audit` images retain the first responses to
+each local termination and the peer's final exchange. Use an isolated
+pair and preserve the peer firmware as above.
+
+```sh
+(cd examples/ch582-trouble-gatt && cargo build --locked --release --no-default-features --features termination-audit)
+(cd examples/ch592-central && cargo build --locked --release --features termination-audit)
+```
+
+Reset the 30 s peer first, then the 60 s Central. The Central attempts
+20 counter cycles. Only an unpublished establishment failure (`0x3e`)
+can retry, up to three retries per cycle. Count these separately in
+`LINKSTATS[30]`. No established failure is retried as a new connection.
+After both budgets and shutdown margin, read each parked image once and
+reset. Require Central `STAGE = 3` and peer `STATS[2] = 9`. Check phase
+and failure separately. A parked failure has phase 255. Failure 35 is an
+unexpected LL close. Slot 21 can still show the preceding successful
+Host close because the RF owner parks before the Host consumes the error.
+
+### Reading the two traces
+
+Use zero-based u32 words. Compare the same completed-cycle index on both
+boards. Check admission, GATT counter and termination counts first. An
+unpublished attempt has no GATT cycle. If the peer advanced without a
+corresponding exchange on the Central, do not assume index alignment.
+Clock origins are independent.
+
+- Central `TERM_LOG` has 20 rows of 17 words. Word 0 counts terminate
+  sends that returned success and reached the RX window. The next four
+  groups of four words retain the **first** four such windows. Each
+  records TX return time in µs, `event | channel << 16 | tx_header << 24`,
+  time from TX return to RX arm return in µs (all ones if unavailable),
+  and `status | rx_header << 8 | air_length << 16`. Status 0 means a
+  missed window, 1 bad CRC, 2 good CRC and 3 failed stop. A good CRC
+  alone does not prove acknowledgement. Check the NESN and slot 28.
+- CH582M `TERM_PEER` has 20 rows of five words. Each retains the last
+  kind-3 exchange before `STATS[28]` advances. Read trace time in µs,
+  `event | 3 << 16`, `rx_length | rx_header << 8 | channel << 16`,
+  RX end time and the response header in the low byte of the last word.
+  Bits 8 and 9 indicate a good received CRC and local TX completion.
+  An unfinished row can hold an ordinary exchange. Require matching
+  event, channel and terminate header on a completed row.
+
+### Failure observations
+
+Three paired resets on 2026-12-31 used the same Central and peer release
+ELFs (SHA-256 prefixes `2bd996def50b` and `366c23b951ba`). Each run ended
+with failure 35, LL reason `0x08` after the last successful read-back.
+
+| Run | GATT cycles | Establishment failures | Central ACKs / peer terminations | Last event / channel | First Central RX status |
+| --- | ---: | ---: | ---: | --- | --- |
+| A | 19 | 4 | 18 / 19 | 17 / 13 | Missed |
+| B | 16 | 2 | 15 / 16 | 18 / 3 | Bad CRC, header bits `0x09`, length 0 |
+| C | 19 | 4 | 18 / 19 | 17 / 13 | Missed |
+
+All three final rows match on the two-byte terminate with header
+`0x0f` (SN 1). The peer reported `0x309` in the last word, including
+response header `0x09` (NESN 0), and closed with `0x13`. The Central
+armed RX 37 µs after TX return. In B it rejected a CRC-failed packet
+whose observed header and length fit the expected empty ACK. Corrupt
+bits cannot authenticate the packet. In A and C it obtained no packet.
+There were no late sends, TX errors, RX arm errors or invalid PDUs.
+The succeeding three recorded windows were misses in all three runs.
+The Central counted 66 terminate windows on each failed link.
+
+This explains the timeout at the LL boundary. The peer closes after
+sending the ACK. If the Central misses that response, retries encounter
+a closed peer. Supervision starts from the last valid RX, earlier than
+the terminate timer, so it expires first. In contrast, cycle 8 of B saw
+a valid packet with stale NESN, a miss and finally a valid ACK at event
+20 on channel 25. The peer's final row matched that third attempt.
+Two offline regressions check retry ownership and supervision expiry.
+
+These are paired controller observations. No sniffer was available for
+these runs. The cause of RF loss and the exact failure at `5d5aeb8`
+remain unknown. The investigation does not establish reliable shutdown.
+Before enabling bounded establishment retries, three exploratory boots
+stopped on `0x3e` after 0, 7 and 0 completed cycles.
+
+### Audit image memory
+
+| Board | `_ebss` | Gap / floor (B) | Emitted / disassembled (B) | Painted peak / unused (B) |
+| --- | --- | --- | --- | --- |
+| CH592 | `0x20003f84` | 10,364 / 6,144 | 3,088 / 3,088 | 3,084 / 7,280 |
+| CH582M | `0x20003ab8` | 17,736 / 14,500 | 10,400 / 10,400 | 9,936 / 7,800 |
+
+The direct estimates use `-Zemit-stack-sizes` and release prologues.
+For the Central add 128 B each for the executor entry and timer ISR to
+the deepest task poll. The peer path starts at main. The paint does
+not cover startup before the watermark loop.
 
 ## CH592 stack audit
 

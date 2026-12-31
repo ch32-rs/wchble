@@ -8,6 +8,7 @@ publish = false
 
 [features]
 default = ["single"]
+termination-audit = ["single"]
 single = ["trouble-host/default-packet-pool-size-2", "trouble-host/default-packet-pool-mtu-27"]
 cp = [
     "wchble/dual-link", "wchble/ll-packet-128", "trouble-host/peripheral",

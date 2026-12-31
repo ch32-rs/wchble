@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T22:32:44+08:00"
+updated_at: "2026-12-31T22:56:48+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -315,6 +315,11 @@ The following results refer to the revised firmware.
   LESC and Central HOGP remain unverified. A missing ACK and `0x08` on
   `5d5aeb8` remain unexplained. Submitted but unconfirmed initiation
   has simulation evidence only.
+- A later [paired termination audit](../examples/ch592-central/README.md#paired-termination-audit)
+  reproduced three supervision closes following a locally completed
+  peer ACK. CH592 recorded two missed windows and one bad CRC in the
+  corresponding events. The peer had closed before the retries.
+  The physical cause remains open.
 - [In-process DTM](../examples/ch592-dtm/README.md#board-results) used
   channel 19 and 37-byte PRBS9 packets. CH592 received 12,309 / 15,704
   CRC-valid packets on 1M / 2M. CH582M received 12,206 / 16,244 in

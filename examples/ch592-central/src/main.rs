@@ -4,6 +4,8 @@
 
 #[cfg(feature = "cp")]
 mod advertise;
+#[cfg(feature = "termination-audit")]
+mod audit;
 #[path = "../../ch58x-common/central.rs"]
 mod central;
 mod initiate;

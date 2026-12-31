@@ -34,6 +34,14 @@ use super::{
     STAT_TX_LATE, STAT_TX_OK,
 };
 
+/// Trace after a successful local terminate TX and its RX window. The time
+/// is the TX return. Header and length describe the transmitted PDU. Word
+/// A gives microseconds to RX arm return (u32::MAX if unavailable). Word B
+/// has status in bits 0..7 (0 missed, 1 bad CRC, 2 good CRC, 3 stop failed)
+/// and, for completed packets, RX header and air length in the next bytes.
+/// Only the sequence engine can accept an ACK.
+pub const TRACE_TERMINATE_RX: u32 = 10;
+
 /// Response window after our event packet, as in the single-link example.
 const RESPONSE_WINDOW_US: u32 = 2_000;
 
@@ -1233,7 +1241,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     let rx_expires = earlier(rx_until.wrapping_add(capture_us), expires);
     let mut arm_times = [0; 2];
     // SAFETY: forwarded from this unsafe entry point's caller.
-    let packet = match unsafe {
+    let received = unsafe {
         receive_window(
             radio,
             clock,
@@ -1246,7 +1254,34 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             false,
             rx_air_limit(l.rx_encrypted),
         )
-    } {
+    };
+    if l.terminating.is_some() {
+        let status = match &received {
+            RxResult::Missed => 0,
+            RxResult::Stopped => 3,
+            RxResult::Packet(p) => {
+                (if p.crc_ok { 2 } else { 1 })
+                    | (u32::from(rx.0[0]) << 8)
+                    | (u32::from(p.air_len) << 16)
+            }
+        };
+        let delay = if arm_times[1] == 0 {
+            u32::MAX
+        } else {
+            arm_times[1].wrapping_sub(tx_return)
+        };
+        host.trace(
+            tx_return,
+            TRACE_TERMINATE_RX,
+            event,
+            channel,
+            tx.0[0],
+            tx.0[1],
+            delay,
+            status,
+        );
+    }
+    let packet = match received {
         RxResult::Packet(packet) => packet,
         RxResult::Missed => {
             host.stat_inc(STAT_EMPTY_EVENTS);
