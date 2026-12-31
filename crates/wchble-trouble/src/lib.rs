@@ -3,7 +3,7 @@
 //! Shared Embassy/Trouble Host driver glue for WCH BLE examples.
 //!
 //! Provides the cooperative `embassy-time-driver`, `ChaCha20Drbg`-backed
-//! `embassy-crypto` RNG, and CH582/CH583 hardware-backed AES ECB/CMAC drivers.
+//! `embassy-crypto` RNG, and CH582/CH583/CH592 hardware-backed AES ECB/CMAC drivers.
 
 #[cfg(test)]
 extern crate alloc;
@@ -14,7 +14,7 @@ pub mod time_driver;
 #[cfg(feature = "rng")]
 pub mod rng;
 
-#[cfg(feature = "aes-ch583")]
+#[cfg(any(feature = "aes-ch583", feature = "aes-ch592"))]
 pub mod aes_crypto;
 
 #[cfg(feature = "client-att")]

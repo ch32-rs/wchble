@@ -136,9 +136,9 @@ three read-backs retained the initial value. The subsequent 4-byte write,
 notification and read-back succeeded. The firmware counted five reads,
 one write, one notification and a local close (`0x16`).
 
-With `short-run,dle`, two LE 2M connections completed the same checks.
+The `short-run,dle` image requested LE 2M and completed two rounds.
 The board counted ten reads, two writes and two notifications. The sniffer
-followed the second connection. The command was silent, the short request
+confirmed LE 2M on the second connection only. The command was silent, the short request
 returned `0x80` and the 245-byte write used Prepare Write (`0x06`). The
 previous 244-byte pattern survived all three attempts. The next successful
 write and notification each occupied 251 LL payload octets.

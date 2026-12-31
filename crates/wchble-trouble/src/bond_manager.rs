@@ -477,7 +477,9 @@ impl<B: FlashRegion, C: FlashRegion> BondManager<B, C> {
             };
         }
 
-        if let Some(records) = queue.pending_bonds.borrow_mut().take() {
+        // Release the RefMut before a failed write can requeue this snapshot.
+        let pending = queue.pending_bonds.borrow_mut().take();
+        if let Some(records) = pending {
             let mut payload = [0u8; BOND_MAX_PAYLOAD];
             let len = match encode_bonds(
                 &self.local_identity,
@@ -509,7 +511,9 @@ impl<B: FlashRegion, C: FlashRegion> BondManager<B, C> {
             };
         }
 
-        if let Some(records) = queue.pending_client_att.borrow_mut().take() {
+        // Release the RefMut before a failed write can requeue this snapshot.
+        let pending = queue.pending_client_att.borrow_mut().take();
+        if let Some(records) = pending {
             let Some(store) = self.client_att_store.as_mut() else {
                 return FlushResult::Idle;
             };
@@ -611,11 +615,15 @@ mod tests {
     #[derive(Clone)]
     struct MemFlash {
         data: [u8; 1024],
+        fail_next_erase: bool,
     }
 
     impl MemFlash {
         fn new() -> Self {
-            Self { data: [0xFF; 1024] }
+            Self {
+                data: [0xFF; 1024],
+                fail_next_erase: false,
+            }
         }
     }
 
@@ -633,6 +641,9 @@ mod tests {
             Ok(())
         }
         fn erase(&mut self, offset: u32) -> Result<(), FlashError> {
+            if core::mem::take(&mut self.fail_next_erase) {
+                return Err(FlashError::Timeout);
+            }
             let start = (offset as usize) & !255;
             if start + 256 > self.data.len() {
                 return Err(FlashError::OutOfRange);
@@ -779,6 +790,36 @@ mod tests {
         assert!(mgr.is_wiped());
         queue.queue_bonds(&[sample_bond()]);
         assert_eq!(mgr.flush(&queue, &clock, None), FlushResult::Blocked);
+    }
+
+    #[test]
+    fn transient_flash_errors_requeue_both_snapshots() {
+        let local = LocalIdentity::random([0, 0, 0, 0, 0, 0xc1]);
+        let clock = StepClock::new(0);
+        let queue = BondQueue::new();
+        let mut flash = MemFlash::new();
+        flash.fail_next_erase = true;
+        let mut mgr = BondManager::with_client_att(
+            local,
+            DualCopyStore::new(flash.clone(), TEST_SLOTS),
+            DualCopyStore::new(flash, TEST_SLOTS),
+        );
+        mgr.load_boot();
+        queue.queue_bonds(&[sample_bond()]);
+        let mut rec = ClientAttRecord::empty();
+        rec.address = local.address;
+        rec.address_kind = 1;
+        rec.raw_len = 1;
+        queue.queue_client_att(&[rec]);
+        for expected in [FlushResult::SavedBonds, FlushResult::SavedClientAtt] {
+            assert!(matches!(
+                mgr.flush(&queue, &clock, None),
+                FlushResult::Error(_)
+            ));
+            assert!(queue.has_pending());
+            assert_eq!(mgr.flush(&queue, &clock, None), expected);
+        }
+        assert!(!queue.has_pending());
     }
 
     #[test]

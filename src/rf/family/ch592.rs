@@ -44,6 +44,10 @@ pub const BB_BASE: usize = 0x4000_C100;
 pub const LLE_BASE: usize = 0x4000_C200;
 /// AES engine base (BB + 0x200).
 pub const AES_BASE: usize = 0x4000_C300;
+
+/// Shared with the radio. Initialize RF first and reload after RF use.
+#[cfg(feature = "controller")]
+pub type Ch592Aes = super::radio_aes::RadioAes<AES_BASE>;
 /// RF frontend / analog base (BB + 0xF00).
 pub const RFEND_BASE: usize = 0x4000_D000;
 
@@ -798,8 +802,8 @@ ch58x_common! {
     }
 
     fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
-        // Only peripheral data exchanges request the live RX-to-TX turnaround.
-        (for_response && self.channel < 37) || self.stop(clock)
+        // Keep the LLE running for peripheral data and SCAN_RSP turnaround.
+        for_response || self.stop(clock)
     }
 
     #[cfg_attr(small_ram_highcode, link_section = ".highcode")]
@@ -810,9 +814,6 @@ ch58x_common! {
         frame: &[u8],
         start: u32,
     ) -> Result<Response> {
-        if self.channel >= 37 {
-            return Err(Error::Unsupported);
-        }
         // SAFETY: the caller keeps the DMA buffers and radio live until stop.
         unsafe { self.respond_link(clock, frame, start) }
     }

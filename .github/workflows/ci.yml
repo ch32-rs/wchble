@@ -65,6 +65,9 @@ jobs:
       - name: Test wchble-trouble
         working-directory: wchble
         run: cargo test --locked --manifest-path crates/wchble-trouble/Cargo.toml --lib --features aes-ch583,rng,time-driver,client-att,hogp,bond-manager
+      - name: Test CH592 Trouble drivers and bond storage
+        working-directory: wchble
+        run: cargo test --locked --manifest-path crates/wchble-trouble/Cargo.toml --lib --features aes-ch592,rng,time-driver,bond-manager
 
   host-fixtures:
     name: Host fixture (${{ matrix.fixture }}${{ matrix.features && format(' / {0}', matrix.features) || '' }})
@@ -131,6 +134,17 @@ jobs:
           - example: ch592-trouble-adv
             trouble: true
             features: dle,phy-peer,short-run
+          - example: ch592-secure
+            trouble: true
+          - example: ch592-secure
+            trouble: true
+            features: short-run,rpa-fast,fal-filter
+          - example: ch592-secure
+            trouble: true
+            features: long-run,rpa-fast,fal-filter
+          - example: ch592-secure
+            trouble: true
+            features: identity-adv,fal-filter
           - example: ch592-ext-scan
           - example: ch592-ext-scan
             features: sync

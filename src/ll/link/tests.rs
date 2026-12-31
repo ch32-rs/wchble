@@ -1224,6 +1224,33 @@ fn close_session_hands_the_radio_back_at_1m() {
 }
 
 #[test]
+fn advertising_request_can_keep_a_primed_receiver_until_scan_response() {
+    let mut h = Harness::new();
+    h.radio.primed = true;
+    let mut scan_req = std::vec![0; 14];
+    scan_req[0] = 3;
+    scan_req[1] = 12;
+    h.radio.push(FakeRadio::frame(scan_req));
+    let stops = h.host.stops.get();
+    // SAFETY: RX storage stays live through the explicit stop below.
+    let result = unsafe {
+        receive_advertising(
+            &mut h.radio,
+            &h.clock,
+            &mut h.host,
+            &mut h.rx,
+            CONNECT_END + 10_000,
+            FINISH,
+            64,
+            &mut [0; 2],
+        )
+    };
+    assert!(matches!(result, RxResult::Packet(p) if p.crc_ok && p.len == 14));
+    assert_eq!(h.host.stops.get(), stops);
+    assert!(h.radio.stop(&h.clock));
+}
+
+#[test]
 fn receive_reports_two_accessible_bytes_for_a_large_crc_bad_header() {
     for air_len in [252u8, 255] {
         let mut h = Harness::new();

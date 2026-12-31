@@ -9,6 +9,9 @@
 pub mod caps;
 pub mod tables;
 
+#[cfg(all(feature = "controller", any(feature = "ch583", feature = "ch592")))]
+mod radio_aes;
+
 /// DIAGNOSTIC ONLY: scheduled-TX startup boundary samples (temporary).
 
 /// Shared CH58x/CH59x runtime; each family keeps its own DevInit and quirks.

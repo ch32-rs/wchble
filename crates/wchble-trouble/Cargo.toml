@@ -11,6 +11,7 @@ publish = false
 default = []
 time-driver = ["dep:critical-section", "dep:embassy-time-driver"]
 rng = ["dep:embassy-crypto", "wchble/controller"]
+aes-ch592 = ["dep:embassy-crypto", "wchble/ch592", "wchble/controller"]
 aes-ch583 = ["dep:embassy-crypto", "wchble/ch583", "wchble/controller"]
 client-att = ["dep:embassy-sync", "dep:heapless", "dep:trouble-host", "trouble-host/gatt", "trouble-host/security"]
 hogp = ["dep:embassy-time", "dep:trouble-host", "trouble-host/central", "trouble-host/gatt", "wchble/hogp"]

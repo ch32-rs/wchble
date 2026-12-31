@@ -51,8 +51,9 @@ now maps to CH585.
   Linux BlueZ verified 1M/2M GATT, 251-octet DLE, CSA #2 and 10/10
   reconnects, a 1,800 s connected hold and recovery from injected RX loss.
   The connect-only example has separate residuals below. Natural TX
-  completion loss, failed stops, security/privacy and Central remain
-  unverified. Concurrent dual role is disabled. See `examples/ch592-trouble-adv/README.md` and
+  completion loss, failed stops and Central remain unverified.
+  [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers LESC, DataFlash,
+  local RPA rotation and peer filtering with the reconnect gap below. Concurrent dual role is disabled. See `examples/ch592-trouble-adv/README.md` and
   `examples/ch592-ext-scan/README.md`.
 - **CH582M / CH583 status (2026-12-30).**
   - **Stage 0/1 (PR #68, PR #74):** `examples/ch582-peripheral` and
@@ -205,6 +206,12 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 - [x] **Trouble Host peripheral.** [CH592 measurements](examples/ch592-trouble-adv/README.md#peripheral-measurements)
   cover LE 1M/2M, 251-octet DLE, CSA #2, ten consecutive reconnects,
   a 1,800 s hold and supervision timeout recovery after injected RX loss.
+- [x] **Secure peripheral.** [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers
+  LESC Just Works, reboot persistence, local RPA rotation and 10/10
+  encrypted reconnects with a static advertiser and peer RPA filtering.
+- [ ] **Bonded reconnect to local RPA.** Linux BlueZ resolves the advertiser
+  during discovery but no addressed CONNECT_IND reached the board after
+  reset. Recheck with another central and capture the initiator HCI trace.
 - [ ] **Hardware fault coverage.** Peer receipt after a naturally lost TX
   completion and recovery from a physical stop failure remain unverified.
 
@@ -482,7 +489,8 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
   central short-run; CP dual-role (pre-split); extended scan/sync/adv; DTM;
   encrypted HID keyboard.
 - **CH592:** RF smoke; connect-only peripheral (with residuals); LE 1M Trouble
-  GATT (PR #67), 2M, DLE, CSA #2 and reconnects with Linux BlueZ, extended
+  GATT (PR #67), 2M, DLE, CSA #2, LESC, DataFlash, local RPA rotation,
+  bonded reconnects with a static advertiser and peer RPA filtering, extended
   scan + periodic sync (PR #70).
 - **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
   251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);

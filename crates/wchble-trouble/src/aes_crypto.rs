@@ -1,6 +1,6 @@
-//! `embassy-crypto` AES-128 ECB and RFC 4493 CMAC drivers for CH582/CH583.
+//! `embassy-crypto` AES-128 ECB and RFC 4493 CMAC drivers for CH582/CH583/CH592.
 //!
-//! Trouble's SMP needs AES-128 ECB and CMAC. The CH582/CH583 AES block lives
+//! Trouble's SMP needs AES-128 ECB and CMAC. The CH582/CH583/CH592 AES block lives
 //! at `0x4000_C300` next to the RF registers, so these drivers are only called
 //! from Host context, where the radio has been stopped. The key is reloaded on
 //! every operation because the RF IP may displace it between Host polls.
@@ -12,8 +12,10 @@ use embassy_crypto::driver::{Aes128Cmac, Aes128Ecb, InOutBuf};
 use wchble::crypto::Aes128;
 #[cfg(target_arch = "riscv32")]
 use wchble::crypto::AesEngine;
-#[cfg(target_arch = "riscv32")]
-use wchble::rf::family::ch583::Ch583Aes;
+#[cfg(all(target_arch = "riscv32", feature = "aes-ch583"))]
+use wchble::rf::family::ch583::Ch583Aes as HardwareAes;
+#[cfg(all(target_arch = "riscv32", feature = "aes-ch592"))]
+use wchble::rf::family::ch592::Ch592Aes as HardwareAes;
 
 struct EcbDriver;
 
@@ -38,7 +40,7 @@ impl Aes128Ecb for EcbDriver {
 
     fn decrypt_blocks(_ctx: &Self::Context, _blocks: InOutBuf<'_, '_, u8>) {
         // BLE SMP only uses raw AES encryption (CMAC and the h/f/g functions).
-        panic!("AES-128 ECB decryption is not supported by the CH582 driver");
+        panic!("AES-128 ECB decryption is not supported by the radio AES driver");
     }
 }
 
@@ -75,12 +77,12 @@ impl Aes128Cmac for CmacDriver {
 
 embassy_crypto::aes128_cmac_impl!(CmacDriver);
 
-/// Loads the CH583 hardware engine on first use and switches to software AES
+/// Loads the radio hardware engine on first use and switches to software AES
 /// only if the hardware reports a timeout.
 struct BlockEncryptor<'a> {
     key: &'a [u8; 16],
     #[cfg(target_arch = "riscv32")]
-    hw: Option<Ch583Aes>,
+    hw: Option<HardwareAes>,
     #[cfg(target_arch = "riscv32")]
     use_software: bool,
 }
@@ -99,7 +101,7 @@ impl<'a> BlockEncryptor<'a> {
     fn encrypt(&mut self, block: &mut [u8; 16]) {
         #[cfg(target_arch = "riscv32")]
         if !self.use_software {
-            let engine = self.hw.get_or_insert_with(|| Ch583Aes::new(self.key));
+            let engine = self.hw.get_or_insert_with(|| HardwareAes::new(self.key));
             if engine.encrypt_block(block).is_ok() {
                 return;
             }

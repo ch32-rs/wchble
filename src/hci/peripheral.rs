@@ -733,7 +733,7 @@ where
     // SAFETY: `rx` is owned by `BleResources`. A miss after arm stops the engine.
     // A packet leaves a primed engine running; the caller stops it.
     let received = unsafe {
-        link::receive(
+        link::receive_advertising(
             radio,
             clock,
             host,

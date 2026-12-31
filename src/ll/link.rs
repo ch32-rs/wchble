@@ -1229,6 +1229,40 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     }
 }
 
+/// Receive an advertising-channel request. Allow a backend to keep the
+/// engine primed for SCAN_RSP, as required by CH592.
+///
+/// # Safety
+/// As for [`receive`], but on a packet the caller must stop the engine
+/// before reusing the radio or either DMA buffer, including ignored PDUs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn receive_advertising<H: LinkHost, R: LinkRadio, C: InstantUs>(
+    radio: &mut R,
+    clock: &C,
+    host: &mut H,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    until: u32,
+    expires: u32,
+    capture_timeout_us: u32,
+    arm_times: &mut [u32; 2],
+) -> RxResult {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        receive_window(
+            radio,
+            clock,
+            host,
+            rx,
+            until,
+            expires,
+            capture_timeout_us,
+            arm_times,
+            true,
+            rx_air_limit(false),
+        )
+    }
+}
+
 // RX_DONE is timestamped in software. On CH573 P5, running this loop
 // from flash makes the poll phase visible in the on-air T_IFS.
 // Return the completion stamp and CRC verdict. The caller owns stop.

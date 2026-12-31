@@ -1,0 +1,157 @@
+# CH592 secure peripheral
+
+This finite example uses Trouble LE Secure Connections Just Works, a single
+bond, encrypted GATT and a rotating local resolvable private address (RPA).
+Just Works provides encryption without MITM authentication. The example
+identity is fixed for bench use. Use unique identities for deployed devices.
+The optional Filter Accept List (FAL) restricts connection requests to the
+bonded identity after enrollment. Address filtering alone cannot authenticate
+a peer.
+
+## Storage and startup
+
+Reserve **two 256-byte DataFlash pages** at offsets `0x7C00` and `0x7D00`
+before running this example. The firmware only accesses these pages. An empty
+store receives a new local IRK. After pairing, `BondIdleHook` flushes the
+queued bond through `DualCopyStore` outside the radio guard interval.
+Boot restores the IRK and bond before advertising. Unreadable, foreign or
+untrusted stores block startup. To enroll a different peer, clear only these
+two reserved pages on a dedicated test board and forget its previous bond
+on the peer. Stored keys are not encrypted at rest. Keep RAM dumps and
+pairing logs private.
+
+The ADC sampling check rejects a stuck input. It does not certify entropy.
+The radio AES known-answer test runs before the Host starts. Link CCM uses
+CH592 AES. The Host ECB/CMAC adapter reloads the key and falls back to
+software on hardware timeout. `p256-min` handles the synchronous P-256 work.
+Pair after service discovery and the requested supervision timeout update
+to allow time for ECDH.
+
+## Run with Linux BlueZ
+
+Use the sibling HAL, data and Trouble revisions pinned by CI. Run from this
+directory with a single matching board nearby and Bleak installed.
+
+```sh
+cargo build --locked --release --features short-run,rpa-fast,fal-filter
+```
+
+Flash the image and reset. Within the 30 s window run
+
+```sh
+python3 tools/reconnect.py --pair
+```
+
+For the reconnect run, build and flash without clearing DataFlash, reset,
+then run the client without `--pair`.
+
+```sh
+cargo build --locked --release --features identity-adv,fal-filter
+```
+
+```sh
+python3 tools/reconnect.py --count 10
+```
+
+The default budget is 120 s. `long-run` selects 360 s. `rpa-fast` changes
+the local RPA timeout from 900 s to 5 s. For the bonded reconnect test,
+`identity-adv` explicitly advertises the static random identity while
+retaining peer RPA resolution. This makes the peripheral trackable. It
+cannot be combined with `rpa-fast`.
+
+The client scans by name on each iteration, reads the protected four-byte
+value, writes its inverse with a Write Request, reads back the entire
+value and disconnects. Commands are
+ignored. Short Write Requests return application error `0x80`, oversized
+Write Requests return `0x0D`. Use board counters to distinguish encryption
+with a restored bond from fresh pairing.
+
+## Stack audit
+
+With the pinned compiler, the default, pairing, reconnect and 360 s
+privacy images all link at `_ebss = 0x20003694`. The stack starts at
+`0x20006800`, leaving 12,652 B. The linker requires 12,288 B. The
+Flash engine, radio response, memcpy and memset run in SRAM. Keeping
+memmove in Flash saves 804 B in the measured profile.
+
+Use `-Zemit-stack-sizes` on the firmware target, inspect the ELF with
+`llvm-readelf --stack-sizes --demangle` and cross-check the linked calls,
+tail jumps and stack-pointer adjustments with `llvm-objdump -d -C`.
+The direct call estimate is 10,832 B (10,848 B from prologues). It
+includes the peripheral pairing path through bond update, address
+resolution and fallback AES. This is an estimate, since indirect calls
+and runtime branches also affect depth. Individual frames include main
+(4,496 B), RX polling (560 B), peripheral pairing input (1,824 B),
+P-256 shared secret (368 B) and scalar multiplication (448 B).
+The executor polls RX, TX, control and GATT separately so RX does not
+nest under the GATT polling frame. Four packets and three outbound queue
+slots allow the public key and confirm to be queued together.
+
+After reset, wait for the entire budget plus startup and shutdown margin.
+Read SRAM once after parking, then reset. Never poll a live radio over
+SWD. Check `STATS[0] == 3` and elapsed time before using a measurement.
+Count contiguous `0x5AA55AA5` words starting at the aligned end of BSS
+to obtain the remaining bytes. The measured peak is the gap minus this
+remainder.
+
+## Board checks
+
+Linux BlueZ and a CH592 board. The local RPA rotation and the ten bonded
+reconnects use separate configurations. When advertising with a local RPA
+after reset, BlueZ resolved the device during scanning but failed to
+connect. In a 30 s post-reset run the sniffer observed six distinct
+RPA-format advertiser addresses. The board saw no CONNECT_IND. The successful
+reconnects used `identity-adv` with peer RPA resolution and FAL enabled.
+
+The 30 s `short-run,rpa-fast,fal-filter` release image (ELF SHA-256
+prefix `42c466deeb39`) paired once. The sniffer captured both SMP public
+keys, confirm, both random values, both DHKey checks and the LL encryption
+procedure. The board recorded two reads, one write, one saved bond,
+a 19,998 µs save, four local RPA rotations and no MIC or supervision
+failures. The measured stack peak was 9,636 B with 3,016 B remaining.
+An earlier no-connection run with the four-packet pool measured a
+7,780 B peak before pairing was exercised.
+
+The 120 s `identity-adv,fal-filter` audit image (`5340a102e3f5`)
+restored one bond.
+BlueZ completed 10/10 connections with 20 reads and 10 writes. The board
+reported ten peer RPA resolutions, ten admissions, ten LTK request/reply
+pairs, ten encryption events with a bond, ten closes and no pairing.
+It counted 78 encrypted TX and 110 encrypted RX packets, 859 link events
+and 61 RX backpressure events. There were no MIC failures, security
+errors, Host errors, late TX, supervision timeouts or bridge failures.
+The stack peak was 7,780 B, leaving 4,872 B.
+
+The sniffer followed eight of those ten connection requests. It measured
+369 consecutive CRC-valid SCAN_REQ / SCAN_RSP pairs for the advertiser
+at 149–150 µs. CH592 now keeps RX primed through the scan response.
+The previous implementation stopped RX and returned `Unsupported` on
+the advertising channels, even for permitted requests.
+
+A local negative control replaced the only FAL member with a different
+static identity in a 30 s build. The same bonded peer attempted to connect.
+All nine connection requests resolved to the peer and were rejected as unlisted. The board
+admitted zero connections, retained one bond and parked at stage 3.
+
+## Parked telemetry
+
+`STATS` is a zero-based array of 32-bit words. Stage 3 means the finite
+run finished. Failure stages 9–14 cover AES, entropy, IRK generation,
+initial save, store validation and Host restore. Stages 15–17 indicate
+a runner fault, a terminated task or a missing final save. A panic
+parks at 255.
+
+| Words | Meaning in order |
+| --- | --- |
+| 0–5 | Stage, storage boot (1 initialized, 2 loaded), bonds loaded, connections, closes, last reason |
+| 6–11 | Bonded pairings, encryption events, encryption events with a bond, reads, writes, Host errors |
+| 12–18 | LTK requests, replies, encrypted TX, encrypted RX, active encryption, MIC failures, security errors |
+| 19–26 | Link events, late TX, TX errors, supervision, RX backpressure, bridge failures, peer RPA hits, last failed HCI command and status |
+| 27–34 | Advertising TX, CONNECT_IND seen, admitted, FAL retries, FAL builds, parameter updates, bonds saved or retained, maximum queued save time in µs |
+| 35–39 | RPA generations, rotations, successful resolutions, unlisted rejections, run time in µs |
+| 40–43 | Allowed scan requests, submitted responses, late responses, other response errors |
+
+Word 26 can show `0x202802` on first pairing. Trouble attempts to remove
+the resolving-list entry before adding it. A new peer has no existing
+entry and the controller returns status `0x02`. Check later resolution
+and admission separately.
