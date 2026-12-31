@@ -328,7 +328,7 @@ async fn main(spawner: Spawner) {
         last: Cell::new(ticks()),
         elapsed: Cell::new(0),
     });
-    // SAFETY: this is the only access to the NOLOAD allocation. All three
+    // SAFETY: this is the only access to the static DMA allocation. All three
     // arrays accept zero as an initial value and are never moved.
     let dma = unsafe {
         let p = core::ptr::addr_of_mut!(DMA).cast::<Dma>();

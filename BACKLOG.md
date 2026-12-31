@@ -1,6 +1,11 @@
+---
+created_at: "2026-11-10T00:30:18+08:00"
+updated_at: "2026-12-31T17:58:41+08:00"
+---
+
 # wchble BLE bring-up backlog
 
-Updated 2026-12-30. Open checkboxes here are **active product-readiness
+Updated 2026-12-31. Open checkboxes here are **active product-readiness
 gates only**. Deferred, hardware-blocked and non-blocking follow-ups live in
 [Deferred / Parked](#deferred--parked) without open checkboxes. Do not retry
 away failures or retroactively change archived results. Stage status follows
@@ -51,9 +56,9 @@ now maps to CH585.
   Linux BlueZ verified 1M/2M GATT, 251-octet DLE, CSA #2 and 10/10
   reconnects, a 1,800 s connected hold and recovery from injected RX loss.
   The connect-only example has separate residuals below. Natural TX
-  completion loss, failed stops and Central remain unverified.
+  completion loss and failed stops remain unverified.
   [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers LESC, DataFlash,
-  local RPA rotation and peer filtering with the reconnect gap below. Concurrent dual role is disabled. See `examples/ch592-trouble-adv/README.md` and
+  local RPA rotation and peer filtering with the reconnect gap below. The measured dual-role port is SRAM-limited. See `examples/ch592-trouble-adv/README.md` and
   `examples/ch592-ext-scan/README.md`.
 - **CH582M / CH583 status (2026-12-30).**
   - **Stage 0/1 (PR #68, PR #74):** `examples/ch582-peripheral` and
@@ -213,6 +218,16 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   covers Linux BlueZ Report and Boot reconnects, LED writes, suspend and
   resume on plain and encrypted links. Bonded CCCDs survive disconnect in
   RAM. After reset the client subscribes again.
+- [x] **CH582M interoperability.** [Single-link Central](examples/ch592-central/README.md)
+  exercised LE 1M Trouble GATT. [DTM](examples/ch592-dtm/README.md) ran in
+  both directions on 1M and 2M. [Extended and periodic advertising](examples/ch592-ext-adv/README.md)
+  used both secondary PHYs with one AUX packet per primary.
+- [ ] **Central termination reliability.** One [CH592 Central run](examples/ch592-central/README.md#board-results)
+  closed through supervision after the second GATT exchange. Two more
+  runs passed. Capture a failing termination and check the return ACK.
+- [ ] **Concurrent 1P+1C.** The [sizing build](examples/ch592-central/README.md#concurrent-1p1c)
+  leaves 8,380 B for a 15,296 B main frame. Reduce initialization stack
+  use and repeat the audit before attempting a board run.
 - [ ] **Bonded reconnect to local RPA.** After reset the Linux BlueZ scan
   found a device by name. Identity resolution remains unconfirmed. The
   connection timed out with no addressed CONNECT_IND observed. Recheck
@@ -496,7 +511,8 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
 - **CH592:** RF smoke; connect-only peripheral (with residuals); LE 1M Trouble
   GATT (PR #67), 2M, DLE, CSA #2, LESC, DataFlash, local RPA rotation,
   bonded reconnects with a static advertiser and peer RPA filtering, extended
-  scan + periodic sync (PR #70).
+  scan + periodic sync (PR #70), HID keyboard, single-link Central, 1M/2M DTM,
+  extended and periodic advertising.
 - **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
   251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);
   Central GATT (PR #76); Peripheral HID keyboard (PR #78); 2-slot control FIFO
