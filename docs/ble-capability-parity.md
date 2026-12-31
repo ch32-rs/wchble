@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2026-12-31T19:24:13+08:00"
+updated_at: "2026-12-31T20:45:06+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -160,7 +160,8 @@ connection. Coexistence must be tested separately.
 
 ## CH592 evidence
 
-This inventory covers separate images through `81023d77`. The PRs identify
+This inventory covers separate images from the baseline through M4
+and subsequent board checks. The PRs identify
 the changes. The linked example logs identify the images that ran.
 [Build profiles](../FAMILIES.md#ch592-builds) and [open gates](../BACKLOG.md#ch592)
 are tracked separately. Captures and raw telemetry stay local.
@@ -170,7 +171,8 @@ are tracked separately. Captures and raw telemetry stay local.
 - RF smoke was rechecked on 2026-12-22. The [connect-only Peripheral](../examples/ch592-peripheral/)
   recorded SCAN_RSP gaps of 147–148 µs on an earlier image. A later
   32-row trace build passed five CH585 LE 1M MTU-23 exchanges and peer
-  terminations. Its connection T_IFS and peak stack remain unmeasured.
+  terminations. See the [subsequent BlueZ runs](#ch592-stack-audits) for
+  connection timing and stack use on a newer 32-row image.
 - [PR #67](https://github.com/ch32-rs/wchble/pull/67) established LE 1M
   Trouble GATT reads and writes with CH585 and Android. That example
   filters scan requests. SCAN_RSP evidence comes from other images.
@@ -310,6 +312,7 @@ worst-case bound. Use the per-example logs above for other builds.
 
 | Image or operation | `_ebss` | Gap | Floor | Emitted | Disassembled | Peak | Unused |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Connect-only, schema 2 (60 / 360 s) | `0x20004df8` | 6,664 | 6,144 | 3,984 | 4,000 | 3,964 | 2,700 |
 | M1 short DLE, revised write checks | `0x200038ec` | 12,052 | 11,264 | 9,520 | 9,520 | 9,040 | 3,012 |
 | M2 Secure pairing (`e307b49`) | `0x20003694` | 12,652 | 12,288 | — | — | 9,636 | 3,016 |
 | M2 Secure strict store (#108), no connection | `0x20003694` | 12,652 | 12,288 | 10,976 | 10,992 | 7,972 | 4,680 |
@@ -346,8 +349,12 @@ without a matching watermark. The M1 row above describes the original
 board image. With the [V4C HAL](../FAMILIES.md#ch592-builds), a separate
 [BlueZ regression](../examples/ch592-trouble-adv/README.md#v4c-startup-regression)
 measured a 9,040 B peak and 3,044 B remaining in the same size gap.
-The connect-only and passive scanner builds enforce 6,144 B gaps and
-have no measured peak.
+
+The [32-row connect-only Peripheral](../examples/ch592-peripheral/README.md#bluez-deadline-checks)
+ran the full 360 s budget with Linux BlueZ, including one 357.50 s
+connection. The sniffer measured 149–150 µs on 7,453 replies and
+confirmed the termination ACK. This image has no GATT database.
+The passive scanner still has a 6,144 B link floor without a measured peak.
 
 ## Disposition
 

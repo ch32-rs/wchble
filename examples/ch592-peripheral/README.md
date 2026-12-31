@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-22T11:30:43+08:00"
-updated_at: "2026-12-31T20:33:42+08:00"
+updated_at: "2026-12-31T20:45:06+08:00"
 ---
 
 # CH592 connect-only peripheral
@@ -110,7 +110,51 @@ completes. The link treats a fresh LLE completion in the TX phase as a
 local TX result and uses a CRC-valid peer NESN for acknowledgement.
 Natural loss of a completion after peer receipt remains unverified.
 
-## Board result for the 32-row trace
+## BlueZ deadline checks
+
+The 2026-12-31 runs used schema 2 release images on a CH592 board
+with the [CI dependencies at `bf124f6`](https://github.com/ch32-rs/wchble/blob/bf124f624a059a6ba4b4e5a9def65ee04ca17d75/.github/workflows/ci.yml).
+Each reset started one unencrypted LE 1M connection with Linux BlueZ.
+The budget includes advertising and shutdown. The connection duration
+comes from slot 44 and the elapsed time from slot 32.
+
+| Profile | ELF SHA-256 prefix | Elapsed µs | Connected µs | Events | Empty events | RX PDUs | Completed responses |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | `35c514cc36c0` | 60,000,008 | 58,663,755 | 1,204 | 7 | 1,231 | 1,231 |
+| `long-run` | `2734f6f1b8b3` | 360,000,008 | 357,502,268 | 7,334 | 31 | 7,549 | 7,557 |
+
+Both runs parked at stage 3 with LLE CMD zero, one run-limit request,
+one termination ACK and local reason `0x16`. Neither recorded a late,
+failed or unconfirmed response, stop failure, supervision timeout or
+termination expiry. The default and long runs recorded 20 / 204
+duplicates, 20 / 212 retransmissions and 2 / 10 CRC errors respectively.
+CRC counts include advertising windows. Multiple packets can share
+one event. Both images measured a painted peak of 3,964 B with 2,700 B
+remaining. The default capture missed the connection.
+
+On the 360 s image, BlueZ exchanged MTU 23 and completed 24 negative
+reads before observing disconnect after 357.41 s. The sniffer followed
+one link at a 48.75 ms interval. Of the captured Peripheral replies,
+7,453 had a preceding Central packet with consecutive frame and sniffer
+packet numbers, matching access address, channel and event counter, and
+valid CRCs in both directions. The table counts sniffer end-to-start gaps.
+
+| Peripheral reply | 149 µs | 150 µs |
+| --- | ---: | ---: |
+| Empty | 3,006 | 4,417 |
+| LL_FEATURE_RSP | 1 | 0 |
+| Exchange MTU Response | 1 | 0 |
+| ATT Error Response (`0x06`) | 16 | 11 |
+| LL_TERMINATE_IND | 1 | 0 |
+
+The 27 captured ATT errors include repeats. The client counted each
+completed request once. In event 7,332 the Central poll carried NESN 0.
+The Peripheral sent `LL_TERMINATE_IND` with reason `0x13` and SN 0.
+The next event began with a CRC-valid Central empty PDU with NESN 1,
+acknowledging termination. The trace records local close at 359,961,870 µs
+on the board clock. Raw captures and parked snapshots remain local.
+
+## Earlier 32-row trace
 
 The default 60-second image was built from `cc49cc7` with the trace change
 later committed as `480e8e6`. Its ELF SHA-256 was
@@ -177,11 +221,8 @@ connection waits.
 ## Limits
 
 - No GATT, no Android run, no 2M, no DLE.
-- The two 148 µs connection-event T_IFS samples are from the historical
-  image. T_IFS was not measured on the 32-row image.
-- The run-limit terminate is host-tested through the shared API and has not
-  closed a board connection.
+- The two historical 148 µs connection-event samples are excluded from
+  the [BlueZ measurements](#bluez-deadline-checks).
 - advDelay was not measured as a distribution.
-- The 32-row image was exercised with LE 1M ATT MTU exchange and central
-  termination. The full `long-run` duration was not measured.
+- The 360 s budget applies to the entire run. The link starts after advertising.
 - The package and LED pins of this board are still unrecorded.

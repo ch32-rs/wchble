@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2026-12-31T18:45:48+08:00"
+updated_at: "2026-12-31T20:45:06+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -213,10 +213,11 @@ Completed checks apply to the named image and peer. The
   by address on LE 1M, bidirectional [1M/2M DTM](examples/ch592-dtm/),
   [extended and periodic TX](examples/ch592-ext-adv/) on both secondary PHYs.
   Completed the [1P+1C sizing audit](examples/ch592-central/README.md#concurrent-1p1c).
-- [ ] **Connect-only Peripheral.** Measure connection T_IFS, peak stack,
-  full `long-run` duration and run-limit termination on the [32-row build](examples/ch592-peripheral/).
-  The two 148 µs samples belong to an older image. Most events were empty
-  in the 2026-12-25 run.
+- [x] **Connect-only Peripheral.** The [32-row BlueZ runs](examples/ch592-peripheral/README.md#bluez-deadline-checks)
+  measured a 3,964 B peak with 2,700 B left. The 360 s image held one
+  link for 357.50 s, recorded 31 empty events out of 7,334 and closed at
+  the run limit with a termination ACK, local `0x16` and no supervision
+  timeout. All 7,453 sampled connection replies measured 149–150 µs.
 - [ ] **Basic Peripheral.** On one release, record discovery, read, write,
   notify and recovery across two peer types. Check local deadline closure
   with `0x16`, termination ACK and no supervision loss. Include an allowed
