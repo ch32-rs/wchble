@@ -39,8 +39,8 @@ Flash is the total FlashROM, except CH32V208, whose 480 KB is CodeFlash and excl
 | CH591 | QingKe RISC-V4C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 26 KB | AES-128 | `LIBCH59xBLE.a` (inferred; no CH591 EVT) | None |
 | CH592 | QingKe RISC-V4C / 80 MHz | BLE 5.4 | 2M/1M | 512 KB | 26 KB | AES-128 | `LIBCH59xBLE.a` | `ch592` |
 | CH595 | QingKe RISC-V3C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 32 KB | AES-128 | `libCH59xBLE.a` | `ch595` (stub) |
-| CH596 | QingKe RISC-V3C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 32 KB | AES-128, 1.5 V supply | CH595 EVT library (inferred) | None |
-| CH587 | QingKe RISC-V3C / 120 MHz (datasheet) or 124 MHz (product page) | BLE 5.4 | BLE 2M/1M; 2.4G up to 4M | 512 KB (CH587M/F/D) / 1 MB (CH587W) | 256 KB | AES-128, AES-CCM, NFC | TBD (no CH587 EVT found) | None |
+| CH596 | QingKe RISC-V3C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 32 KB | AES-128, 1.2–1.8 V supply (datasheet V1.1) | CH595 EVT library (inferred) | None |
+| CH587 | QingKe RISC-V3C / 124 MHz (datasheet V1.2; V1.0 listed 120 MHz) | BLE 5.4 | BLE 2M/1M; 2.4G up to 4M | 512 KB (CH587M/F/D) / 1 MB (CH587W) | 256 KB | AES-128, AES-CCM, ECC accelerator, NFC | CH587EVT v1.3 `libCH58xBLE.a` (`BLE6_LIB_V1.0`), separate family | None |
 | CH32V208 | QingKe V4C / 144 MHz | BLE 5.3 | 2M/1M | 480 KB | 64 KB | CRC unit only; Ethernet, CAN | `libwchble.a` | `ch32v208` |
 
 CH578/CH579 are ARM Cortex-M0 BLE 4.2 parts and are out of scope.
@@ -59,18 +59,21 @@ Chips that ship the same EVT library are expected to share the same BLE capabili
 | CH584/CH585 | CH585EVT | `libCH58xBLE_PERI.a` | `CH585_BLE_LIB_V1.5.1109` | 1,132,360 | `2e009252ad36` | `ch585` |
 | CH591/CH592 | CH592EVT | `LIBCH59xBLE.a` | `CH59x_BLE_LIB_V1.4.4` | 1,201,408 | `d2027de9e84b` | `ch592` |
 | CH595/CH596 | CH595EVT | `libCH59xBLE.a` | `CH59x_BLE_LIB_V1.0.3` | 1,137,654 | `380f70e53741` | `ch595` (stub) |
+| CH587/CH586 | CH587EVT (v1.3) | `libCH58xBLE.a` | `BLE6_LIB_V1.0.1125` | 1,083,380 | `e3d3472e1042` | None |
+| CH587/CH586 | CH587EVT (v1.3) | `libCH58xBLE_PERI.a` | `BLE6_LIB_V1.0.1125` | 827,946 | `c9ff1f5e7dbb` | None |
 | CH32V208 | CH32V20x EVT | `libwchble.a` | `CH32V20x_BLE_LIB_V1.40` | 1,217,020 | `30ae6bbe3f06` | `ch32v208` |
 
 Findings:
 
-- **Same name, different library.** CH592 and CH595 both ship `libCH59xBLE.a`, but the binaries and versions differ. CH583 and CH585 libraries both carry `CH58xBLE` in the name and are also different binaries.
+- **Same name, different library.** CH592 and CH595 both ship `libCH59xBLE.a`, but the binaries and versions differ. CH583 and CH585 libraries both carry `CH58xBLE` in the name and are also different binaries. CH587 also calls its archives `libCH58xBLE.a` / `libCH58xBLE_PERI.a`, but the string is `BLE6_LIB_V1.0.1125` (header `VER_FILE "BLE6_LIB_V1.0"`), it bundles new objects (`ll_monitored.o`, `tmos_int.o`), and its ROM image is `CH587BLE_ROMx.hex`: treat it as a separate family, not a CH585 build.
+- **CH587 ships low-level sources.** The CH587EVT `EXAM/BLE/LIB` directory carries `ip_core.c/.h`, `rfend.c`, `rf_ip.c/.h` and `tmos.c/.h` as C sources; its archive has no `bb.o`, `lle.o`, `rfend.o` or `rf_ip.o` (63 objects vs 88 in CH585, CH585-only includes `P256_ECDH_RISCV.o`, `aes_soft.o`, the `rf_*` set and `tmos.o`/`tmos_hw.o`).
 - **CH584 vs CH585.** Both link the same `.a`, but the fixed-library ROM images `CH584BLE_ROMx.hex` and `CH585BLE_ROMx.hex` differ: about 94.3% of bytes at shared addresses match.
-- **Low-level objects differ across families.** `bb.o`, `lle.o`, `rfend.o` and `ll_core.o` have distinct hashes in every EVT. All BLE libraries export the same low-level entry points (`BLE_LibInit`, `BB_DevInit`, `LLE_DevInit`, `RFEND_DevInit`, `LL_Init`). Exported-symbol overlap is 91–96% among the CH582/CH583, CH591/CH592, CH595/CH596 and CH32V208 libraries, 85–89% between CH584/CH585 and those, and lower for CH571/CH573 and CH572. Shared APIs do not mean identical drivers.
+- **Low-level objects differ across families.** `bb.o`, `lle.o`, `rfend.o` and `ll_core.o` have distinct hashes in every EVT. All BLE libraries export the same low-level entry points (`BLE_LibInit`, `BB_DevInit`, `LLE_DevInit`, `RFEND_DevInit`, `LL_Init`). Exported-symbol overlap is 91–96% among the CH582/CH583, CH591/CH592, CH595/CH596 and CH32V208 libraries, 85–89% between CH584/CH585 and those, and lower for CH571/CH573 and CH572. CH587 sits below the band against the CH58x families (on the same basis, 80% overlap with CH585 and 88% with CH583) and has no prebuilt `bb.o`/`lle.o`/`rfend.o`, so its driver code is not the CH585 one. Shared APIs do not mean identical drivers.
 - **Grouping evidence.** CH582 and CH583: the openwch/ch582 and openwch/ch583 repository trees are identical. CH571/CH573, CH591/CH592 and CH595/CH596: shared datasheet and SFR chip IDs; the CH595 library header names CH595/CH596 and the CH595EVT project type is `CH595/6`. CH571, CH591 and CH596 have no separate EVT, so their grouping is inferred.
 - **CH572 supports the broadcaster and peripheral roles only.** The openwch/ch570 README says the BLE role can only be initialized as a broadcaster or a peripheral. Its library has no central, master, initiator or observer objects and exports `GAPRole_PeripheralStartDevice` and `GAPRole_BroadcasterSetCB`; the CH572EVT BLE examples are peripheral examples.
 - **CH570** has no official BLE support and uses only the 2.4G RF library, which contains RF objects and no link-layer or host objects.
 - The fixed-library ROM images carry the same version string as their library. The CH595 ROM image is linked in the `0xC000` address range; the other families use `0x40000`/`0x50000`. The BLE register window is at `+C000H` in every SFR header (`+C000H–DFFFH` on CH585, `+C000H–D3FFH` elsewhere).
-- **Driver count.** There are seven BLE library families. wchble has working backends for five; CH572 and CH595/CH596 are stubs. Sibling chips (CH571, CH582, CH584, CH591, CH596) should not need a new RF driver, but only CH582M has its own board record.
+- **Driver count.** There are eight BLE library families. wchble has working backends for five; CH572 and CH595/CH596 are stubs and CH587/CH586 has no backend. Sibling chips (CH571, CH582, CH584, CH591, CH596) should not need a new RF driver, but only CH582M has its own board record.
 - CH585 and CH592 share wchble's CH58x/CH59x radio runtime even though their official libraries are different families.
 
 ## Chip × capability matrix
@@ -124,9 +127,9 @@ Readiness is judged per tier. Each tier includes the exit criteria of the tiers 
 
 ## Sources and open questions
 
-Hardware: WCH datasheets CH572/CH570 V1.0, CH573/CH571 V2.3, CH583/CH582 V1.9, CH585/CH584 V1.6, CH592/CH591 V1.9, CH595 V1.1, CH587/CH586 V1.0, CH32V208 V2.6, and the wch.cn product pages. EVT libraries: openwch/ch570, ch583, ch585, ch592, ch32v20x, plus the local CH573EVT, CH595EVT and CH585EVT copies.
+Hardware: WCH datasheets CH572/CH570 V1.0, CH573/CH571 V2.3, CH583/CH582 V1.9, CH585/CH584 V1.6, CH587/CH586 V1.2 (2026-12-22; V1.0 listed 120 MHz and AES-128 only), CH592/CH591 V1.9, CH595 V1.1, CH596 V1.1, CH32V208 V2.6, and the wch.cn product pages. EVT libraries: openwch/ch570, ch583, ch585, ch592, ch32v20x, plus the local CH572EVT, CH573EVT, CH583EVT, CH585EVT (v1.9), CH587EVT (v1.3, 2026-12-18), CH592EVT and CH595EVT copies.
 
 - **CH581:** no official product page or datasheet entry. CH585 EVT and the product guide suggest a CH585-family BLE 5.4 part; memory, PHY and library are TBD.
 - **CH584X:** flash entry in the selection table looks misprinted.
 - **CH32V208:** hardware AES for BLE link encryption is TBD.
-- **CH587:** library family TBD; no EVT found.
+- **CH587:** CH587EVT v1.3 uses `libCH58xBLE.a` / `libCH58xBLE_PERI.a` named as CH58x but versioned `BLE6_LIB_V1.0.1125`, with its own `CH587BLE_ROMx.hex` and low-level sources in the LIB directory. No wchble backend. The EVT also ships `EXAM/ECC` (P-192/P-224/secp256r1/secp256k1 accelerator), hardware AES-CCM, and `PeripheralSC` with a hardware AES/ECC demo whose comment warns that hardware AES conflicts with the BLE baseband (mask BLE/RTC interrupts while accessing it). The EVT has `SYNC_ADV`/`SYNC_SCAN` but no PAwR examples.

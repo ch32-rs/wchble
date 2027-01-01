@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2027-01-01T12:58:56+08:00"
+updated_at: "2027-01-02T00:45:00+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -9,6 +9,11 @@ The [CH592 evidence](#ch592-evidence) covers the 2026-12-31 baseline
 through PR #110. The [support matrix](support-matrix.md) grades each
 role separately. The examples below retain results from earlier images.
 
+Previous status: 2027-01-02. Official inventory refreshed against the local
+EVT copies: CH585EVT v1.9 (2026-11-17, `CH585_BLE_LIB_V1.5.1109`) and the new
+CH587EVT v1.3 (2026-12-18, `BLE6_LIB_V1.0.1125`), which add `HID_CompositeKMCS`,
+`HID_MobileController` and `SpeedTest_RF_Basic_*`, plus CH587-only
+`PeripheralSC` and the range/power-test examples. No new board result.
 Previous status: 2026-12-30. CH582M rows reflect `main` (`70ed723`, `ch582-trouble-gatt`
 vs Linux BlueZ: 10/10 encrypted bonded reconnect with `TX_LATE = 1`, `SUPV = 0`,
 `errors = 0`, ELF SHA-256 `89b2ce2b...`) and PR #92 pre-merge verification
@@ -121,6 +126,10 @@ connection. Coexistence must be tested separately.
 | HID mouse | `HID_Mouse/APP/hidmouse.c` | 4-byte mouse report; 2M request | `absent` as an example; HOGP host parses mouse reports (`src/hogp.rs`) | Phase 5 |
 | HID consumer control | `HID_Consumer/APP/hidconsumer.c` | Consumer report; 2M request | `absent` | Phase 5 |
 | HID touch | `HID_Touch/APP/hidtouch.c` | 6-byte touch report; 2M request | `absent` | Phase 5 |
+| HID composite KMCS | `HID_CompositeKMCS/` (CH585EVT v1.9, CH587EVT v1.3; not in older CH585 EVT) | One HID device combining keyboard, mouse, consumer and system-control reports (`hidkmcsservice.c`) | `absent` | Phase 5 |
+| HID mobile controller | `HID_MobileController/` (CH585EVT v1.9, CH587EVT v1.3) | Android touchscreen slide/tap as key actions; shutter point calibrated to DataFlash; 60 s shutdown | `absent` | Phase 5 |
+| Peripheral secure-connection demo | `CH587EVT/EXAM/BLE/PeripheralSC/` | Hardware ECC LESC callbacks (`ble_ecc_hw.c`) and hardware AES self-test (`aes_demo.c`); the source warns hardware AES conflicts with the BLE baseband, so BLE/RTC interrupts are masked during access | `absent`; wchble LESC uses software P-256 (`crates/p256-min`) and has no hardware AES-CCM path | Depends on a CH587 backend |
+| Power / range test | `Peripheral_PowerTest/`, `Broadcaster_PowerTest/`, `Peripheral_RangeTest/` (CH587EVT only) | Advertising/connection variants tuned for current-draw and range measurement (range test polls RSSI every 3.2 s) | `absent` as examples; RSSI read and connection parameters exist | Measurement fixtures only; no product gap |
 | ANCS client | `Peripheral_ancs_client/` | GATT client for Apple Notification Center Service; requires iOS peer | `absent` | Phase 5, `peer-limited` without an iPhone |
 | UART over GATT | `BLE_UART/APP/peripheral.c` | UART FIFO bridged to a GATT write/notify pipe | `board-verified` NUS-style pipe (`examples/ch585-trouble-gatt`) | WCH-compatible service mapping still open |
 | Throughput test | `SpeedTest_Peripheral`, `SpeedTest_Central` | ATT throughput test; 2M request; 7.5 ms connection interval | `absent` as an example; DLE/2M primitives exist | Phase 5 |
@@ -130,17 +139,17 @@ connection. Coexistence must be tested separately.
 | IoCHub / network | `IoCHub_NET/` | Proprietary WCH network application | `absent` | Out of scope |
 | Mesh | `MESH/` + `libMESH.a` | Closed vendor mesh library | `absent`; closed library cannot run on our controller | Out of scope |
 | LWNS | `LWNS/` + `LIBWCHLWNS.a` | Closed vendor network stack | `absent` | Out of scope |
-| RF Basic / RF PHY | `RF_Basic_Tx/Rx`, `RF_PHY_Tx/Rx/Hop` | Private 2.4 GHz modes (arbitrary frequency, AA, 251-byte payload, hopping), not BLE advertising/connection | `absent` by design; our `tx_basic`/`rx_basic` are BLE-path primitives | Out of scope |
+| RF Basic / RF PHY | `RF_Basic_Tx/Rx`, `RF_Extend_Tx/Rx`, `SpeedTest_RF_Basic_Tx/Rx`, `RF_PHY_Tx/Rx` (`RF_PHY_Hop` was dropped in CH585EVT v1.9) | Private 2.4 GHz modes (arbitrary frequency, AA, 251-byte payload, hopping, 4 Mbps on CH587), not BLE advertising/connection | `absent` by design; our `tx_basic`/`rx_basic` are BLE-path primitives | Out of scope |
 
 ### OTA, test mode and chip enablement
 
 | Capability | Official source | What the source actually does | wchble status | Gap / disposition |
 | --- | --- | --- | --- | --- |
-| OTA / IAP | `BackupUpgrade_IAP`, `BackupUpgrade_JumpIAP`, `BackupUpgrade_OTA`, `OnlyUpdateApp_*`; OTA PDF | Vendor boot layout with fixed LIB and swappable APP; OTA transport is vendor-specific | `code` image header/boot selection (`src/ota/mod.rs`); boot-manager and slot examples (`examples/ch585-boot-manager`, `ch585-ota-layout`); no BLE DFU transport | Blocked: secure image 345,384 B > 216 KiB slot; user decision 2026-11-24 rejects CRC-only/lab DFU |
+| OTA / IAP | `BackupUpgrade_IAP`, `BackupUpgrade_JumpIAP`, `BackupUpgrade_OTA`, `BackupUpgrade_Secure_IAP`, `BackupUpgrade_Secure_OTA` (CH587EVT), `OnlyUpdateApp_*`; OTA PDF | Vendor boot layout with fixed LIB and swappable APP; OTA transport is vendor-specific; the CH587 secure variants add an `Enc/` signing/key step | `code` image header/boot selection (`src/ota/mod.rs`); boot-manager and slot examples (`examples/ch585-boot-manager`, `ch585-ota-layout`); no BLE DFU transport | Blocked: secure image 345,384 B > 216 KiB slot; user decision 2026-11-24 rejects CRC-only/lab DFU |
 | Direct Test Mode | `Direct_Test_Mode/APP/RF_dtm.c`, `RF_main.c` | HCI DTM over UART1 at 115200: 1M/2M RX/TX, Test End, enhanced 0x2033/0x2034, power/PA/LNA/single-carrier | SoftRunner path `board-verified` on [CH573 with CH582](../examples/ch573-dtm/README.md) (1M RX/TX), [CH592 with CH582M](../examples/ch592-dtm/README.md) (1M/2M RX/TX) and on CH585 and CH32V208 (2026-12-16): V208 RX 1M/2M vs CH585 TX and V208 TX 1M/2M vs CH585 RX, `rx_ok` 15131/20997 and 17339/25467 with Test End counts; whitening OFF / EVT AA+CRC; UART H4, vendor `0xFFxx`, and Coded DTM not claimed | Phase 4 SoftRunner merged; UART HCI follow-up |
 | CH585 BLE Host | CH585 EVT examples | Full vendor Host/GATT roles | `board-verified` Host/GATT/central/HOGP (`examples/ch585-trouble-gatt`, `ch585-central`) | Primary target |
 | CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`), SoftRunner DTM (`examples/ch32v208-dtm`), extended scan/sync (`examples/ch32v208-ext-scan`), raw-HCI extended/periodic advertising (`examples/ch32v208-ext-adv`), encrypted HID keyboard + privacy/FAL (`examples/ch32v208-hid-keyboard`, 2026-12-16; privacy/FAL re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix), Mac/Android central 3/3 via scheduled TX (`examples/ch32v208-central`, `CONNECT_OFFSET=120`, 2026-12-16), CP 1P+1C outbound GATT (`examples/ch32v208-cp-gatt`, 2026-12-16 combined image); HOGP builds/links (binary) on the 2026-12-19 split crate, board not verified; 1P+3C `multi-link` SRAM-limited | Secondary target; Coded explicitly rejected; PAwR not verified |
-| CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 Host/GATT Mac (2026-12-17) and Android ADV+GATT (2026-12-18) on `examples/ch573-trouble-adv`. Central discovery, read, write and reconnect with CH582 on `examples/ch573-central`. Unencrypted Peripheral HID on `examples/ch573-hid-keyboard` | [Linux BlueZ reconnect, deadline expiry and two 30-minute holds](../examples/ch573-trouble-adv/README.md#reconnect-checks) verified 2026-12-30/31. One intermediate hold timed out |
+| CH573 BLE Host | CH573 EVT examples | BLE 4.2 example family: Broadcaster, Observer, Peripheral, Central, CentPeri, MultiCentral/MultiCentPeri, HID, ANCS, SpeedTest, DTM; no extended/periodic advertising, SYNC or PAwR | `board-verified` legacy roles; P5 Host/GATT Mac (2026-12-17) and Android ADV+GATT (2026-12-18) on `examples/ch573-trouble-adv`. Central discovery, read, write and reconnect with CH582 on `examples/ch573-central`. Unencrypted Peripheral HID on `examples/ch573-hid-keyboard` | [Linux BlueZ reconnect, deadline expiry and two 30-minute holds](../examples/ch573-trouble-adv/README.md#reconnect-checks) verified 2026-12-30/31. One intermediate hold timed out |
 | CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController. The local CH592 EVT has no PAwR folder | [Separate Peripheral, HID and Central examples](#ch592-evidence) are `board-verified` | [Open gates](../BACKLOG.md#ch592) include Peripheral recovery, hardware faults and concurrency |
 | CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus RemoteController | Shared LinkRadio; CH582M Trouble GATT (`examples/ch582-trouble-gatt`, PR #74: 2M, LESC bonding, RPA/FAL, 251 B DLE, CSA #2), DTM/ext-adv/ext-scan (PR #75), Central (`examples/ch582-central`, PR #76), and Peripheral HID (`examples/ch582-hid-keyboard`, PR #78) are board-verified on CH582M | Concurrent 1P+1C / Central HOGP is `SRAM-limited` on 32 KiB SRAM (`>33.3 KiB`, PR #79); separate CH583M board validation deferred |
 | CH572 / CH595 | CH572/CH595 EVT examples | CH572: peripheral/HID/SpeedTest/RF_PHY; CH595: broad family | `absent`; both are `stub_radio!` backends | Out of scope until MMIO is ported and a board is available |
@@ -157,6 +166,7 @@ connection. Coexistence must be tested separately.
 | CH583M | 5.3 | Datasheet lists 2M/1M/500K/125K | Shares the `ch583` backend | Uses CH582M examples | Deferred (shares `ch583` backend and `LIBCH58xBLE.a` with CH582M) | Separate CH583M board validation deferred |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
 | CH595 | 5.4 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
+| CH587 | 5.4 | 2M/1M (2.4G up to 4M) | None; CH587EVT v1.3 ships a separate `BLE6_LIB_V1.0` family (`libCH58xBLE.a` name, CH587 low-level sources) | None | No board | Datasheet V1.2 adds 124 MHz and AES-CCM; hardware ECC accelerator; CH587-only `PeripheralSC` and range/power examples; no PAwR examples |
 
 ## CH592 evidence
 
