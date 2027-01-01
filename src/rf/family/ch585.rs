@@ -854,9 +854,28 @@ mod aes_block {
     const START: u32 = 0x1;
     const TIMEOUT_SPINS: u32 = 200_000;
 
-    #[derive(Debug)]
     pub struct Ch585Aes {
         key: [u8; 16],
+    }
+
+    impl core::fmt::Debug for Ch585Aes {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("Ch585Aes(<redacted>)")
+        }
+    }
+
+    #[test]
+    fn aes_debug_redacts_key() {
+        extern crate std;
+
+        // Construct the state directly because new() programs the AES registers.
+        let render = |key| {
+            let engine = Ch585Aes { key };
+            [std::format!("{engine:?}"), std::format!("{engine:#?}")]
+        };
+        let output = render([0x55; 16]);
+        assert_eq!(output, render([0xaa; 16]));
+        assert_eq!(output, ["Ch585Aes(<redacted>)"; 2]);
     }
 
     impl Ch585Aes {
