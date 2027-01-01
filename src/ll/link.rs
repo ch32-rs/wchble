@@ -636,9 +636,8 @@ impl<E: AesEngine> SessionLink<E> {
 impl<E: AesEngine> ScheduledLink for SessionLink<E> {
     fn window(&self) -> LinkWindow {
         let conn = &self.session.conn;
-        // The two directions can have different PHYs and octet limits.
         let tx_air = phy_overhead_us(conn.tx_phy())
-            + u32::from(self.session.link.tx_max_payload()) * phy_octet_us(conn.tx_phy());
+            + u32::from(self.session.tx_reservation_octets()) * phy_octet_us(conn.tx_phy());
         let (deadline_us, deadline_cause) = self.session.event_deadline();
         LinkWindow {
             prepare_us: conn.rx_start_us().wrapping_sub(ARM_LEAD_US),
@@ -1086,6 +1085,16 @@ impl<E: AesEngine> Session<E> {
         let rx = data.rx_octets_on(self.conn.rx_phy(), self.rx_encrypted);
         self.link.set_max_payloads(tx, rx);
         self.conn.set_rx_max_payload(rx);
+    }
+
+    /// After a DLE reduction, reserve enough airtime for either a retry or
+    /// the prefetched ciphertext that can follow an ACK.
+    fn tx_reservation_octets(&self) -> u16 {
+        let prefetched = self.pending_enc.as_ref().map_or(0, |tx| u16::from(tx.len));
+        self.link
+            .tx_max_payload()
+            .max(self.link.outstanding_len())
+            .max(prefetched)
     }
 
     /// Core 5.4 Vol 6 Part B §5.1.10.1. A new fragment must also fit
@@ -2035,8 +2044,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 if let Some(tx) = s.pending_enc.as_ref() {
                     let terminate = tx.terminate;
                     s.link
-                        .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
-                        .unwrap();
+                        .queue_prefetched(tx.llid, &tx.bytes[..usize::from(tx.len)])
+                        .expect("prefetched PDU fits link storage");
                     s.acl_tag = tx.tag;
                     s.pending_enc = None;
                     if let Some(reason) = terminate {
@@ -2230,6 +2239,14 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     // `LL_CHANNEL_MAP_IND`) against the reception `event_counter` before
     // `next_event()` advances it or a skipped-event loop runs.
     drain_deferred_instant_control(host, s, clock.now_us());
+    // An encrypted control can carry an Instant in the very next event.
+    // Authenticate and dispatch it after the last response, while the
+    // counter still identifies the event that received it.
+    if s.deferred_rx.pending && s.deferred_rx.header & 3 == 3 {
+        if let Some(reason) = finish_deferred(host, s) {
+            return EventEnd::Close(reason);
+        }
+    }
     // The scheduler table owns advancement in `AdvanceOwner::Table` mode and
     // runs the same update-instant bookkeeping in `advance_one`.
     if s.advance_owner == AdvanceOwner::SelfRun {

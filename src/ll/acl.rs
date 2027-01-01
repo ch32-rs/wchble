@@ -154,12 +154,33 @@ impl LinkSequence {
         self.outstanding_valid
     }
 
-    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
+    pub(super) fn outstanding_len(&self) -> u16 {
+        if self.outstanding_valid {
+            u16::from(self.outstanding.bytes[1])
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
     pub fn queue(&mut self, llid: u8, payload: &[u8]) -> Result<(), TxError> {
+        self.queue_with_limit(llid, payload, self.tx_max_payload)
+    }
+
+    /// A ciphertext already committed to a packet counter was sized at
+    /// prefetch. A later DLE reduction applies only to new PDUs (Core 5.4,
+    /// Vol 6 Part B §4.5.10). Still enforce the physical buffer bound.
+    #[inline(always)]
+    pub(super) fn queue_prefetched(&mut self, llid: u8, payload: &[u8]) -> Result<(), TxError> {
+        self.queue_with_limit(llid, payload, LL_MAX_PAYLOAD)
+    }
+
+    #[cfg_attr(highcode_tifs, link_section = ".highcode")]
+    fn queue_with_limit(&mut self, llid: u8, payload: &[u8], limit: u16) -> Result<(), TxError> {
         if self.outstanding_valid {
             return Err(TxError::Busy);
         }
-        if payload.len() > usize::from(self.tx_max_payload) {
+        if payload.len() > usize::from(limit) {
             return Err(TxError::Length);
         }
         if !(1..=3).contains(&llid) || (llid != 1 && payload.is_empty()) {
@@ -407,7 +428,12 @@ mod tests {
             RxStatus::Invalid
         );
         assert_eq!(link.queue(2, &[1; LIMIT + 1]), Err(TxError::Length));
+        assert_eq!(
+            link.queue_prefetched(2, &[1; LIMIT + 1]),
+            Err(TxError::Length)
+        );
         assert!(link.queue(2, &[1; LIMIT]).is_ok());
+        assert_eq!(link.queue_prefetched(2, &[1; 28]), Err(TxError::Busy));
         // Clamping protects the buffers from caller mistakes.
         link.set_max_payloads(0, u16::MAX);
         assert_eq!(link.tx_max_payload(), 27);
