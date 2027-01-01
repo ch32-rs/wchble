@@ -258,7 +258,7 @@ pub struct CreateConnRequest {
 
 /// `LE Enable Encryption` request waiting for the RF owner to run the LL
 /// start-encryption procedure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EnableEncryption {
     pub handle: u16,
     /// Random number from the Host (zeros for LE Secure Connections).
@@ -268,11 +268,31 @@ pub struct EnableEncryption {
     pub ltk: [u8; 16],
 }
 
+impl core::fmt::Debug for EnableEncryption {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EnableEncryption")
+            .field("handle", &self.handle)
+            .field("rand", &self.rand)
+            .field("ediv", &self.ediv)
+            .field("ltk", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Host answer to an `LE LTK Request` event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LtkReply {
     Key([u8; 16]),
     Rejected,
+}
+
+impl core::fmt::Debug for LtkReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Key(_) => f.write_str("Key(<redacted>)"),
+            Self::Rejected => f.write_str("Rejected"),
+        }
+    }
 }
 
 /// Drains Host→Controller packets and emits Command Complete / Status.

@@ -3316,6 +3316,56 @@ fn enable_encryption_is_disallowed_in_the_peripheral_role() {
     assert!(runner.take_encryption_request().is_none());
 }
 
+fn debug_formats(value: &impl core::fmt::Debug) -> [std::string::String; 2] {
+    [std::format!("{value:?}"), std::format!("{value:#?}")]
+}
+
+fn encryption_request(ltk: [u8; 16]) -> EnableEncryption {
+    EnableEncryption {
+        handle: 42,
+        rand: [0; 8],
+        ediv: 0,
+        ltk,
+    }
+}
+
+#[test]
+fn encryption_debug_redacts_keys_and_keeps_context() {
+    let a = [0x55; 16];
+    let b = [0xaa; 16];
+    let requests = debug_formats(&encryption_request(a));
+    assert_eq!(requests, debug_formats(&encryption_request(b)));
+    for text in requests {
+        assert!(text.contains("handle: 42"));
+        assert!(text.contains("ltk: \"<redacted>\""));
+    }
+
+    let replies = debug_formats(&LtkReply::Key(a));
+    assert_eq!(replies, debug_formats(&LtkReply::Key(b)));
+    assert_eq!(replies, ["Key(<redacted>)"; 2]);
+    assert_eq!(debug_formats(&LtkReply::Rejected), ["Rejected"; 2]);
+}
+
+#[test]
+fn runner_debug_redacts_pending_encryption_and_ltk_reply() {
+    let mut runner = SoftRunner::new();
+    let link = LinkKey {
+        slot: 0,
+        generation: 1,
+    };
+    let mut render = |ltk| {
+        runner.pending_encryption[0] = Some((link, encryption_request(ltk)));
+        runner.ltk_reply[0] = Some((link, LtkReply::Key(ltk)));
+        debug_formats(&runner)
+    };
+    let output = render([0x55; 16]);
+    assert!(output == render([0xaa; 16]));
+    for text in output {
+        assert!(text.contains("ltk: \"<redacted>\""));
+        assert!(text.contains("Key(<redacted>)"));
+    }
+}
+
 #[test]
 fn ltk_reply_commands_reach_the_radio_owner() {
     let _guard = test_lock();
