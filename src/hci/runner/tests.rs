@@ -2225,6 +2225,128 @@ fn stale_disconnect_and_set_data_length_keep_their_response_shape() {
     assert!(runner.bridge.take_data_length_request().is_none());
 }
 
+struct FlagWaker(core::sync::atomic::AtomicBool);
+
+impl std::task::Wake for FlagWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.store(true, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn backpressured_transport_disconnect_is_rejected_after_handle_reuse() {
+    use bt_hci::transport::Transport as _;
+    use core::future::Future;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+    open(&mut runner);
+    let old = runner.bridge.link_key();
+
+    // Fill the single-slot Host->Controller channel before polling Disconnect.
+    inject_cmd(0x1009, &[]);
+
+    let transport = transport::HciTransport::new();
+    let cmd = bt_hci::cmd::link_control::Disconnect::new(
+        bt_hci::param::ConnHandle::new(1),
+        bt_hci::param::DisconnectReason::AuthenticationFailure,
+    );
+    let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = core::pin::pin!(transport.write(&cmd));
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woken.0.load(Ordering::SeqCst));
+
+    // Close the original link and reuse handle 1 with a new generation while
+    // Disconnect is still waiting for channel capacity.
+    runner.bridge.disconnected(0x13);
+    runner.bridge.connected(connection_info()).unwrap();
+    assert_ne!(old, runner.bridge.link_key());
+
+    // Pump out the lifecycle events and queued Read_BD_ADDR to free the slot.
+    let mut saw_read_bd_addr = false;
+    while runner.pump_once() {
+        while let Some(ev) = transport::try_receive_controller_packet() {
+            let p = ev.payload();
+            if p.len() >= 5 && p[0] == 0x0e && u16::from_le_bytes([p[3], p[4]]) == 0x1009 {
+                saw_read_bd_addr = true;
+            }
+        }
+    }
+    assert!(saw_read_bd_addr);
+    assert!(woken.0.load(Ordering::SeqCst));
+
+    // The retried Disconnect still carries generation 1, so SoftRunner rejects
+    // it with Unknown Connection Identifier and leaves the new link connected.
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert!(runner.pump_once());
+    expect_command_status(0x0406, HCI_UNKNOWN_CONNECTION);
+    assert!(runner.bridge.is_connected());
+    assert!(runner.bridge.take_radio_request().is_none());
+}
+
+#[test]
+fn backpressured_transport_acl_is_dropped_after_handle_reuse() {
+    use bt_hci::data::{AclBroadcastFlag, AclPacket, AclPacketBoundary};
+    use bt_hci::transport::Transport as _;
+    use core::future::Future;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+    open(&mut runner);
+    let old = runner.bridge.link_key();
+
+    // Fill the single-slot Host->Controller channel before polling ACL write.
+    inject_cmd(0x1009, &[]);
+
+    let transport = transport::HciTransport::new();
+    let acl_pkt = AclPacket::new(
+        bt_hci::param::ConnHandle::new(1),
+        AclPacketBoundary::FirstNonFlushable,
+        AclBroadcastFlag::PointToPoint,
+        &[0xde, 0xad, 0xbe, 0xef],
+    );
+    let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = core::pin::pin!(transport.write(&acl_pkt));
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woken.0.load(Ordering::SeqCst));
+
+    // Close the original link and reuse handle 1 with a new generation while
+    // the ACL write is still waiting for channel capacity.
+    runner.bridge.disconnected(0x13);
+    runner.bridge.connected(connection_info()).unwrap();
+    assert_ne!(old, runner.bridge.link_key());
+
+    while runner.pump_once() {
+        while transport::try_receive_controller_packet().is_some() {}
+    }
+    assert!(woken.0.load(Ordering::SeqCst));
+
+    // The retried ACL still carries generation 1, so SoftRunner drops it
+    // instead of queueing it onto the replacement link.
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert!(runner.pump_once());
+    assert!(runner.bridge.is_connected());
+    assert!(runner.bridge.take_tx_acl().is_none());
+    assert_eq!(runner.bridge.tx_outstanding(), 0);
+    assert!(transport::try_receive_controller_packet().is_none());
+}
+
 #[test]
 fn le_read_buffer_size() {
     let _guard = test_lock();

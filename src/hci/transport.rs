@@ -380,27 +380,144 @@ impl TransportTrait for HciTransport {
         Ok(parsed)
     }
 
-    async fn write<T: PacketToController>(&self, value: &T) -> Result<(), Self::Error> {
-        if value.size() > HCI_PACKET_CAPACITY {
-            return Err(Error::PacketTooLarge);
+    fn write<T: PacketToController>(
+        &self,
+        value: &T,
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>> {
+        WriteHostFuture {
+            value,
+            scope: CapturedScope::Unclassified,
         }
-        let mut packet = Packet::empty(T::KIND);
-        let size = value.size();
-        let mut destination = &mut packet.bytes[..size];
-        value
-            .write_hci(&mut destination)
-            .map_err(|_| Error::PacketTooLarge)?;
-        packet.len = size;
+    }
+}
 
-        // Bind the link identity here, at the producer, so a packet queued
-        // across a disconnect cannot be attributed to a later connection.
-        HOST_TO_CONTROLLER
-            .send(HostPacket {
-                packet,
-                scope: classify(&packet),
-            })
-            .await;
-        Ok(())
+/// Compact producer-time scope stored across backpressure polls.
+///
+/// Flattens `Option<PacketScope>` into 8 bytes (no `LinkKey` padding), keeping
+/// the packet buffer out of suspended async state machines while preserving
+/// the link identity captured on the first poll.
+#[derive(Clone, Copy)]
+enum CapturedScope {
+    Unclassified,
+    Global,
+    Connection {
+        handle: u16,
+        slot: u8,
+        generation: u32,
+    },
+}
+
+impl CapturedScope {
+    fn from_scope(scope: PacketScope) -> Self {
+        match scope {
+            PacketScope::Global => Self::Global,
+            PacketScope::Connection { handle, key } => Self::Connection {
+                handle,
+                slot: key.slot,
+                generation: key.generation,
+            },
+        }
+    }
+
+    fn into_scope(self) -> Option<PacketScope> {
+        match self {
+            Self::Unclassified => None,
+            Self::Global => Some(PacketScope::Global),
+            Self::Connection {
+                handle,
+                slot,
+                generation,
+            } => Some(PacketScope::Connection {
+                handle,
+                key: LinkKey { slot, generation },
+            }),
+        }
+    }
+}
+
+struct WriteHostFuture<'a, T: PacketToController> {
+    value: &'a T,
+    scope: CapturedScope,
+}
+
+impl<T: PacketToController> core::future::Future for WriteHostFuture<'_, T> {
+    type Output = Result<(), Error>;
+
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        poll_write_host_bytes(
+            T::KIND,
+            this.value.size(),
+            core::ptr::from_ref(this.value).cast(),
+            encode_packet::<T>,
+            &mut this.scope,
+            cx,
+        )
+    }
+}
+
+fn encode_packet<T: PacketToController>(value: *const (), dst: &mut [u8]) -> Result<(), Error> {
+    // SAFETY: `WriteHostFuture::poll` passes a live `&T` for the duration of the call.
+    let value = unsafe { &*value.cast::<T>() };
+    let mut destination = dst;
+    value
+        .write_hci(&mut destination)
+        .map_err(|_| Error::PacketTooLarge)
+}
+
+#[inline(never)]
+fn poll_write_host_bytes(
+    kind: PacketKind,
+    size: usize,
+    value: *const (),
+    encode: fn(*const (), &mut [u8]) -> Result<(), Error>,
+    captured_scope: &mut CapturedScope,
+    cx: &mut core::task::Context<'_>,
+) -> core::task::Poll<Result<(), Error>> {
+    if size > HCI_PACKET_CAPACITY {
+        return core::task::Poll::Ready(Err(Error::PacketTooLarge));
+    }
+    if captured_scope.into_scope().is_some()
+        && HOST_TO_CONTROLLER.is_full()
+        && HOST_TO_CONTROLLER.poll_ready_to_send(cx).is_pending()
+    {
+        return core::task::Poll::Pending;
+    }
+    let mut host = HostPacket {
+        packet: Packet::empty(kind),
+        scope: PacketScope::Global,
+    };
+    let Some(destination) = host.packet.bytes.get_mut(..size) else {
+        return core::task::Poll::Ready(Err(Error::PacketTooLarge));
+    };
+    if let Err(err) = encode(value, destination) {
+        return core::task::Poll::Ready(Err(err));
+    }
+    host.packet.len = size;
+    host.scope = match captured_scope.into_scope() {
+        Some(scope) => scope,
+        None => {
+            // Bind the link identity on the first poll before waiting for
+            // channel space, so a packet delayed across a disconnect cannot be
+            // attributed to a later connection reusing the handle.
+            let scope = classify(&host.packet);
+            *captured_scope = CapturedScope::from_scope(scope);
+            scope
+        }
+    };
+    loop {
+        match HOST_TO_CONTROLLER.try_send(host) {
+            Ok(()) => return core::task::Poll::Ready(Ok(())),
+            Err(embassy_sync::channel::TrySendError::Full(returned)) => {
+                host = returned;
+                if HOST_TO_CONTROLLER.poll_ready_to_send(cx).is_pending() {
+                    return core::task::Poll::Pending;
+                }
+            }
+        }
     }
 }
 
@@ -661,6 +778,8 @@ pub fn drain_channels_for_test() {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
@@ -878,5 +997,210 @@ mod tests {
         assert!(try_receive_controller_packet().is_none());
         assert_eq!(kept.payload()[..5], [0x0e, 4, 1, 0x03, 0x0c]);
         assert!(try_receive_host_packet().is_none());
+    }
+
+    struct FlagWaker(core::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, core::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.store(true, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn flag_waker() -> (std::sync::Arc<FlagWaker>, core::task::Waker) {
+        let flag = std::sync::Arc::new(FlagWaker(core::sync::atomic::AtomicBool::new(false)));
+        let waker = core::task::Waker::from(std::sync::Arc::clone(&flag));
+        (flag, waker)
+    }
+
+    #[test]
+    fn transport_write_is_zero_buffer_and_wakes_on_backpressure() {
+        use core::future::Future;
+        use core::sync::atomic::Ordering;
+        use core::task::{Context, Poll};
+
+        let _guard = crate::hci::test_lock::lock();
+        drain_channels_for_test();
+        let key = LinkKey {
+            slot: 0,
+            generation: 1,
+        };
+        set_link(0, Some((1, key)));
+        try_send_host_packet(command_packet(0x0c03, &[]).unwrap()).unwrap();
+
+        let transport = HciTransport::new();
+        let cmd = bt_hci::cmd::link_control::Disconnect::new(
+            bt_hci::param::ConnHandle::new(1),
+            bt_hci::param::DisconnectReason::AuthenticationFailure,
+        );
+        let fut = transport.write(&cmd);
+        assert!(core::mem::size_of_val(&fut) < core::mem::size_of::<Packet>());
+        assert_eq!(core::mem::size_of::<CapturedScope>(), 8);
+        assert!(
+            core::mem::size_of_val(&fut)
+                <= core::mem::size_of::<&bt_hci::cmd::link_control::Disconnect>()
+                    + core::mem::size_of::<CapturedScope>()
+        );
+
+        let (woken, waker) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = core::pin::pin!(fut);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!woken.0.load(Ordering::SeqCst));
+
+        assert!(try_receive_host_packet().is_some());
+        assert!(woken.0.load(Ordering::SeqCst));
+        woken.0.store(false, Ordering::SeqCst);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        let delivered = try_receive_host_packet().unwrap();
+        assert!(!woken.0.load(Ordering::SeqCst));
+        assert_eq!(
+            delivered.packet.payload(),
+            &[0x06, 0x04, 0x03, 0x01, 0x00, 0x05]
+        );
+        assert_eq!(delivered.scope, PacketScope::Connection { handle: 1, key });
+    }
+
+    #[test]
+    fn transport_write_preserves_scope_across_backpressure_and_handle_reuse() {
+        use bt_hci::data::{AclBroadcastFlag, AclPacket, AclPacketBoundary};
+        use core::future::Future;
+        use core::sync::atomic::Ordering;
+        use core::task::{Context, Poll};
+
+        let _guard = crate::hci::test_lock::lock();
+        drain_channels_for_test();
+        let transport = HciTransport::new();
+
+        // Connection-scoped command keeps generation 1 across handle reuse and
+        // repeated Pending polls.
+        let gen1 = LinkKey {
+            slot: 0,
+            generation: 1,
+        };
+        let gen2 = LinkKey {
+            slot: 0,
+            generation: 2,
+        };
+        set_link(0, Some((1, gen1)));
+        try_send_host_packet(command_packet(0x0c03, &[]).unwrap()).unwrap();
+
+        let cmd = bt_hci::cmd::link_control::Disconnect::new(
+            bt_hci::param::ConnHandle::new(1),
+            bt_hci::param::DisconnectReason::AuthenticationFailure,
+        );
+        let (woken, waker) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut cmd_fut = core::pin::pin!(transport.write(&cmd));
+        assert_eq!(cmd_fut.as_mut().poll(&mut cx), Poll::Pending);
+
+        set_link(0, None);
+        set_link(0, Some((1, gen2)));
+        assert_eq!(cmd_fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!woken.0.load(Ordering::SeqCst));
+
+        assert!(try_receive_host_packet().is_some());
+        assert!(woken.0.load(Ordering::SeqCst));
+        assert_eq!(cmd_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        let delivered = try_receive_host_packet().unwrap();
+        assert_eq!(
+            delivered.packet.payload(),
+            &[0x06, 0x04, 0x03, 0x01, 0x00, 0x05]
+        );
+        assert_eq!(
+            delivered.scope,
+            PacketScope::Connection {
+                handle: 1,
+                key: gen1,
+            }
+        );
+
+        // Connection-scoped ACL keeps generation 2 across reuse to generation 3.
+        let gen3 = LinkKey {
+            slot: 0,
+            generation: 3,
+        };
+        try_send_host_packet(command_packet(0x0c03, &[]).unwrap()).unwrap();
+        let acl_pkt = AclPacket::new(
+            bt_hci::param::ConnHandle::new(1),
+            AclPacketBoundary::FirstNonFlushable,
+            AclBroadcastFlag::PointToPoint,
+            &[0xaa, 0xbb],
+        );
+        let (acl_woken, acl_waker) = flag_waker();
+        let mut acl_cx = Context::from_waker(&acl_waker);
+        let mut acl_fut = core::pin::pin!(transport.write(&acl_pkt));
+        assert_eq!(acl_fut.as_mut().poll(&mut acl_cx), Poll::Pending);
+
+        set_link(0, None);
+        set_link(0, Some((1, gen3)));
+        assert!(try_receive_host_packet().is_some());
+        assert!(acl_woken.0.load(Ordering::SeqCst));
+        assert_eq!(acl_fut.as_mut().poll(&mut acl_cx), Poll::Ready(Ok(())));
+        let delivered = try_receive_host_packet().unwrap();
+        assert_eq!(delivered.packet.kind, PacketKind::AclData);
+        assert_eq!(
+            delivered.packet.payload(),
+            &[0x01, 0x00, 0x02, 0x00, 0xaa, 0xbb]
+        );
+        assert_eq!(
+            delivered.scope,
+            PacketScope::Connection {
+                handle: 1,
+                key: gen2,
+            }
+        );
+
+        // An unpublished handle stays unbound (generation 0) even if a link
+        // opens on that handle before the retry poll.
+        set_link(0, None);
+        try_send_host_packet(command_packet(0x0c03, &[]).unwrap()).unwrap();
+        let (unbound_woken, unbound_waker) = flag_waker();
+        let mut unbound_cx = Context::from_waker(&unbound_waker);
+        let mut unbound_fut = core::pin::pin!(transport.write(&cmd));
+        assert_eq!(unbound_fut.as_mut().poll(&mut unbound_cx), Poll::Pending);
+
+        let gen4 = LinkKey {
+            slot: 0,
+            generation: 4,
+        };
+        set_link(0, Some((1, gen4)));
+        assert!(try_receive_host_packet().is_some());
+        assert!(unbound_woken.0.load(Ordering::SeqCst));
+        assert_eq!(
+            unbound_fut.as_mut().poll(&mut unbound_cx),
+            Poll::Ready(Ok(()))
+        );
+        let delivered = try_receive_host_packet().unwrap();
+        assert_eq!(
+            delivered.scope,
+            PacketScope::Connection {
+                handle: 1,
+                key: LinkKey {
+                    slot: u8::MAX,
+                    generation: 0,
+                },
+            }
+        );
+
+        // Oversized packets fail immediately even when the channel is full.
+        try_send_host_packet(command_packet(0x0c03, &[]).unwrap()).unwrap();
+        let oversized_data = [0x5au8; HCI_PACKET_CAPACITY];
+        let oversized = AclPacket::new(
+            bt_hci::param::ConnHandle::new(1),
+            AclPacketBoundary::FirstNonFlushable,
+            AclBroadcastFlag::PointToPoint,
+            &oversized_data,
+        );
+        let mut oversized_fut = core::pin::pin!(transport.write(&oversized));
+        assert_eq!(
+            oversized_fut.as_mut().poll(&mut acl_cx),
+            Poll::Ready(Err(Error::PacketTooLarge))
+        );
+        assert!(try_receive_host_packet().is_some());
     }
 }
