@@ -266,10 +266,9 @@ impl SoftRunner {
         let interval_max = le16(15);
         let latency = le16(17);
         let timeout = le16(19);
-        // Policy 1 uses the Filter Accept List and ignores Peer_Address;
-        // policies 2–3 stay rejected rather than silently unfiltered.
+        // §7.8.12: policy 1 ignores both Peer_Address_Type and Peer_Address.
         if filter_policy > 1
-            || peer_kind > 1
+            || (filter_policy == 0 && peer_kind > 1)
             || own_kind > 1
             || !(0x0004..=0x4000).contains(&scan_interval)
             || !(0x0004..=0x4000).contains(&scan_window)
