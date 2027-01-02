@@ -5347,9 +5347,9 @@ mod tests {
             .count();
         assert_eq!(connect_inds_before, 1);
 
-        // Even when MAX_LINKS > 1, a CentralResources<_, 1> runner has N == 1
-        // and must fail an extra LE Create Connection immediately with 0x09
-        // instead of waiting initiator_timeout_us to emit 0x3e.
+        // Single-link HCI rejects at command dispatch. With a spare HCI
+        // slot, this one-link runner must promptly report 0x09 after a
+        // successful Command Status, before the initiator can time out.
         create_conn(runner.soft_mut(), 0, PEER_B);
         radio.push(FakeRadio::frame(adv_ind(PEER_B, true)));
 
@@ -5402,6 +5402,8 @@ mod tests {
         assert_eq!(connect_inds_after, 1);
     }
 
+    // Passive scanning alongside a live link requires a free HCI slot.
+    #[cfg(not(single_link))]
     #[test]
     fn closing_link_clears_stale_background_scan_work() {
         let _guard = crate::hci::test_lock::lock();
@@ -5412,13 +5414,6 @@ mod tests {
         let (_ctrl, mut runner) = central(res);
         setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
         setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
-        // Enable passive scanning and establish one link.
-        setup_cmd(
-            runner.soft_mut(),
-            0x200b,
-            &[0, 0x20, 0x00, 0x20, 0x00, 1, 0],
-        );
-        setup_cmd(runner.soft_mut(), 0x200c, &[1, 0]);
         create_conn(runner.soft_mut(), 0, PEER_A);
 
         let clock = FakeClock::new(0);
@@ -5428,10 +5423,6 @@ mod tests {
         radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
         radio.push(FakeRadio::frame(vec![0x01, 0x00]));
 
-        // Run past establishment; passive scan schedules a background window
-        // while the link is active, then link closes on supervision timeout (400 ms).
-        // Issue a new Create Connection while the link is still active (slot full
-        // would reject, so wait until close and verify no stale bg_work remains).
         assert_eq!(
             unsafe {
                 runner.run(
@@ -5444,12 +5435,69 @@ mod tests {
                         },
                     },
                     &mut NoopExtras::default(),
-                    CentralConfig::new(FEATURES).with_duration_us(500_000),
+                    CentralConfig::new(FEATURES).with_duration_us(40_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert!(runner.soft().bridge_slot(0).is_connected());
+
+        // Create Connection disables scanning. Start it after establishment.
+        setup_cmd(
+            runner.soft_mut(),
+            0x200b,
+            &[0, 0x20, 0x00, 0x20, 0x00, 1, 0],
+        );
+        setup_cmd(runner.soft_mut(), 0x200c, &[1, 0]);
+        assert!(runner.soft().scan_state().enabled);
+        runner.resources.state.scan_generation = runner.soft().scan_enable_generation();
+
+        // At the supervision deadline the scheduler will close the link before
+        // dispatching the queued scan. Model a window whose end lies beyond
+        // the next run budget. Reusing it would prevent any new scan from fitting.
+        clock.advance(500_000);
+        let now = clock.now();
+        let rx_us = 14_000;
+        let window = BackgroundWindow {
+            kind: BackgroundKind::Scanning,
+            start_us: now,
+            end_us: now.wrapping_add(rx_us + SCAN_CAPTURE_TIMEOUT_US + 200),
+            exit_us: SCAN_EXIT_US,
+            priority: 0,
+        };
+        // SAFETY: init_in_place initialized the link table above.
+        let links = unsafe { runner.resources.links.assume_init_mut() };
+        let id = links.insert_background(window, now).unwrap();
+        runner.resources.state.bg_work = Some((id, rx_us));
+        radio.push(FakeRadio::frame(adv_ind(PEER_B, true)));
+
+        let mut saw_report = false;
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x02 {
+                                    saw_report = true;
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(10_000),
                 )
             },
             CentralOutcome::BudgetElapsed
         );
         assert!(!runner.soft().bridge_slot(0).is_connected());
-        assert!(runner.resources.state.bg_work.is_none());
+        assert!(
+            saw_report,
+            "expected a fresh passive scan after link closure"
+        );
     }
 }
