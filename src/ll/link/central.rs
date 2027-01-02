@@ -24,12 +24,12 @@ use crate::time::InstantUs;
 
 use super::{
     earlier, reached, receive_window, rx_air_limit, Control, DeferredRx, EncTx, EventEnd, LinkHost,
-    RxResult, LOCAL_VERSION, SEC_ACTIVE, SEC_ENCRYPTED_RX, SEC_ENCRYPTED_TX, SEC_ENC_REQ,
-    SEC_ENC_RSP, SEC_LTK_REPLY, SEC_LTK_REQUEST, SEC_MIC_FAILURE, SEC_PREPARED, SEC_START_REQ,
-    SEC_START_RSP, STAT_ACCEPTED, STAT_BRIDGE_FAIL, STAT_CHANNEL, STAT_CLOSE_REASON,
-    STAT_CONTROL_RX, STAT_DUPLICATE, STAT_EMPTY_EVENTS, STAT_EVENTS, STAT_EVENT_NO,
-    STAT_FIRST_ANCHOR, STAT_FIRST_ANCHOR_US, STAT_INVALID_PDU, STAT_LAST_CONTROL, STAT_LAST_HEADER,
-    STAT_LAST_LEN, STAT_MAX_CONNECTION_US, STAT_RETRANSMIT, STAT_RX_BACKPRESSURE, STAT_RX_PDUS,
+    RxResult, RxTurnaround, LOCAL_VERSION, SEC_ACTIVE, SEC_ENCRYPTED_RX, SEC_ENCRYPTED_TX,
+    SEC_ENC_REQ, SEC_ENC_RSP, SEC_MIC_FAILURE, SEC_PREPARED, SEC_START_REQ, SEC_START_RSP,
+    STAT_ACCEPTED, STAT_BRIDGE_FAIL, STAT_CHANNEL, STAT_CLOSE_REASON, STAT_CONTROL_RX,
+    STAT_DUPLICATE, STAT_EMPTY_EVENTS, STAT_EVENTS, STAT_EVENT_NO, STAT_FIRST_ANCHOR,
+    STAT_FIRST_ANCHOR_US, STAT_INVALID_PDU, STAT_LAST_CONTROL, STAT_LAST_HEADER, STAT_LAST_LEN,
+    STAT_MAX_CONNECTION_US, STAT_RETRANSMIT, STAT_RX_BACKPRESSURE, STAT_RX_PDUS,
     STAT_TERMINATED_ACK, STAT_TX_ERR, STAT_TX_LATE, STAT_TX_OK,
 };
 
@@ -101,7 +101,10 @@ pub struct CentralLink<E: AesEngine> {
     enc_change: Option<(u8, u8)>,
     /// A Host Enable Encryption request that arrived while TX was busy.
     pending_enable: Option<EnableEncryption>,
-    /// The Peripheral's LL_ENC_RSP arrived; the service asks for the LTK.
+    /// LTK supplied in `HCI LE_Enable_Encryption`, held until `LL_ENC_RSP`
+    /// completes the session-key derivation (Core 5.4 Vol 4 Part E §7.8.24).
+    pending_ltk: Option<[u8; 16]>,
+    /// The Peripheral's LL_ENC_RSP arrived; derive the session key from `pending_ltk`.
     enc_rsp_seen: bool,
     /// The Peripheral's plaintext LL_START_ENC_REQ arrived; the service
     /// releases the precomputed response.
@@ -155,6 +158,7 @@ impl<E: AesEngine> CentralLink<E> {
             deferred_rx: DeferredRx::empty(),
             enc_change: None,
             pending_enable: None,
+            pending_ltk: None,
             enc_rsp_seen: false,
             start_req_seen: false,
             enc_random: [0; 12],
@@ -174,6 +178,11 @@ impl<E: AesEngine> CentralLink<E> {
         self.start.is_active()
     }
 
+    /// Seed TX preference from the Host's `LE Write Suggested Default Data Length`.
+    pub fn set_suggested_data_length(&mut self, octets: u16, time: u16) {
+        self.control.data_length.set_suggested_tx(octets, time);
+    }
+
     /// True once the link's own start procedure completed.
     pub fn encrypted(&self) -> bool {
         self.start.is_active()
@@ -185,6 +194,7 @@ impl<E: AesEngine> CentralLink<E> {
         if self.start.owns_link() {
             self.start.abort();
             self.enc = None;
+            self.pending_ltk = None;
             self.pending_enc_tx = None;
             self.deferred_rx.pending = false;
             self.rx_encrypted = false;
@@ -708,55 +718,25 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
         report_enc_change(host, l);
         return decrypted;
     }
-    // The Peripheral's LL_ENC_RSP arrived: ask the Host for the LTK.
+    // The Peripheral's LL_ENC_RSP arrived: derive the session key directly from
+    // the LTK provided in HCI LE_Enable_Encryption (Core 5.4 Vol 4 Part E §7.8.24).
     if l.enc_rsp_seen && l.enc.is_none() {
         l.enc_rsp_seen = false;
-        let (rand, ediv) = l.start.rand_ediv();
-        if host.push_ltk_request(rand, ediv) {
-            host.sec_inc(SEC_LTK_REQUEST);
+        let prepared = l.pending_ltk.take().and_then(|ltk| {
+            let session = l.start.session(&ltk).ok()?;
+            let engine = host.new_aes(session.key());
+            let mut enc = Encryption::new(session, crate::ll::enc::EncRole::Central, engine);
+            l.start.prepare_start_rsp(&mut enc).ok()?;
+            Some(enc)
+        });
+        if let Some(enc) = prepared {
+            l.enc = Some(enc);
+            host.sec_inc(SEC_PREPARED);
         } else {
             host.sec_error(0x1e);
             l.start.abort();
             l.enc_change = Some((0x1e, 0));
             l.request_terminate(0x1e, now);
-        }
-    }
-    if l.start.stage() == CentralStage::AwaitingKey && l.enc.is_none() {
-        if let Some(reply) = host.take_ltk_reply() {
-            match reply {
-                crate::hci::runner::LtkReply::Key(ltk) => {
-                    host.sec_inc(SEC_LTK_REPLY);
-                    match l.start.session(&ltk) {
-                        Ok(session) => {
-                            let engine = host.new_aes(session.key());
-                            let mut enc =
-                                Encryption::new(session, crate::ll::enc::EncRole::Central, engine);
-                            if l.start.prepare_start_rsp(&mut enc).is_ok() {
-                                l.enc = Some(enc);
-                                host.sec_inc(SEC_PREPARED);
-                            } else {
-                                host.sec_error(0x1e);
-                                l.start.abort();
-                                l.enc_change = Some((0x1e, 0));
-                                l.request_terminate(0x1e, now);
-                            }
-                        }
-                        Err(_) => {
-                            host.sec_error(0x1e);
-                            l.start.abort();
-                            l.enc_change = Some((0x1e, 0));
-                            l.request_terminate(0x1e, now);
-                        }
-                    }
-                }
-                crate::hci::runner::LtkReply::Rejected => {
-                    // Core 5.4 Vol 6 Part B §5.1.4: no key means no link.
-                    host.sec_error(0x06);
-                    l.start.abort();
-                    l.enc_change = Some((0x06, 0));
-                    l.request_terminate(0x06, now);
-                }
-            }
         }
     }
     // A Host started the procedure.
@@ -784,11 +764,13 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
             ivm.copy_from_slice(&l.enc_random[8..]);
             match l.start.begin(request.rand, request.ediv, skdm, ivm) {
                 Ok(pdu) => {
+                    l.pending_ltk = Some(request.ltk);
                     l.link.queue(3, pdu.as_bytes()).expect("LL_ENC_REQ fits");
                     l.control.control_queued(0x03, now);
                     host.sec_inc(SEC_ENC_REQ);
                 }
                 Err(_) => {
+                    l.pending_ltk = None;
                     host.sec_error(0x1e);
                     l.enc_change = Some((0x1e, 0));
                     l.request_terminate(0x1e, now);
@@ -1237,7 +1219,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             rx_expires,
             capture_us,
             &mut arm_times,
-            false,
+            RxTurnaround::None,
             rx_air_limit(l.rx_encrypted),
         )
     };
@@ -1400,12 +1382,13 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                 } else {
                                     host.sec_error(0x1e);
                                     l.start.abort();
+                                    l.pending_ltk = None;
                                     l.enc_change = Some((0x1e, 0));
                                     l.request_terminate(0x1e, packet.end);
                                 }
                             }
-                            // The Peripheral may send this before our Host
-                            // answers the LTK request; hold it for the prepare.
+                            // The Peripheral may send this before our post-event
+                            // pass prepares `LL_START_ENC_RSP`; hold it until then.
                             0x05 if matches!(
                                 l.start.stage(),
                                 CentralStage::AwaitingKey | CentralStage::Prepared

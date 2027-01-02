@@ -5,6 +5,12 @@ impl SoftRunner {
         self.scan
     }
 
+    /// Monotonic generation incremented whenever legacy scanning transitions
+    /// from disabled to enabled.
+    pub fn scan_enable_generation(&self) -> u32 {
+        self.scan_enable_gen
+    }
+
     pub fn ext_scan_state(&self) -> ExtScanState {
         self.ext_scan
     }
@@ -83,7 +89,7 @@ impl SoftRunner {
         )
     }
 
-    pub(super) fn directed_target_matches(
+    pub(crate) fn directed_target_matches(
         &self,
         own_addr_type: u8,
         rx_add: bool,

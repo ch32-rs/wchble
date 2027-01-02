@@ -306,6 +306,10 @@ pub struct SoftRunner {
     /// Next slot to poll for output, so neither link starves the other.
     flush_slot: u8,
     scan: ScanState,
+    /// Monotonic counter incremented on every legacy scan disabled -> enabled
+    /// transition so an RF owner resets per-session scan timing even when
+    /// disable + re-enable happen within one idle slice or between finite runs.
+    scan_enable_gen: u32,
     /// Extended-scan configuration; mutually exclusive with `scan`.
     ext_scan: ExtScanState,
     /// Previous poll instant; the first poll after enable only latches it.
@@ -326,6 +330,9 @@ pub struct SoftRunner {
     /// Filter_Duplicates window; cleared with every scan-enable transition.
     dedup: DedupCache,
     pending_connect: Option<CreateConnRequest>,
+    /// Monotonic counter incremented on every accepted `LE Create Connection`
+    /// so an RF owner can tell apart a cancel + identical-parameter retry.
+    pending_connect_gen: u32,
     adv_reports_dropped: u32,
     pending_reply: Option<Packet>,
     /// Input held under backpressure per slot, with the scope stamped at the
@@ -338,6 +345,10 @@ pub struct SoftRunner {
     /// The RF owner could not confirm the radio stopped after a link end; a
     /// Reset must not report success or drop the queued events until it does.
     radio_stop_unconfirmed: bool,
+    /// Bitmask of slots holding an establishing link (after `CONNECT_IND` and
+    /// before the first data-channel reply publishes the connection). Keeps
+    /// those links visible to HCI Reset and slot-capacity checks.
+    establishing_mask: u8,
     event_mask: u64,
     le_event_mask: u64,
     bd_addr: [u8; 6],
@@ -417,6 +428,7 @@ impl SoftRunner {
             }
             core::ptr::addr_of_mut!((*dst).flush_slot).write(0);
             core::ptr::addr_of_mut!((*dst).scan).write(ScanState::default());
+            core::ptr::addr_of_mut!((*dst).scan_enable_gen).write(0);
             core::ptr::addr_of_mut!((*dst).ext_scan).write(ExtScanState::default());
             core::ptr::addr_of_mut!((*dst).ext_scan_last_us).write(None);
             core::ptr::addr_of_mut!((*dst).periodic_list)
@@ -428,12 +440,14 @@ impl SoftRunner {
             core::ptr::addr_of_mut!((*dst).pending_sync_meta).write([None; 2]);
             core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
             core::ptr::addr_of_mut!((*dst).pending_connect).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_connect_gen).write(0);
             core::ptr::addr_of_mut!((*dst).adv_reports_dropped).write(0);
             core::ptr::addr_of_mut!((*dst).pending_reply).write(None);
             core::ptr::addr_of_mut!((*dst).pending_input).write([None; MAX_LINKS]);
             core::ptr::addr_of_mut!((*dst).reset_pending).write(false);
             core::ptr::addr_of_mut!((*dst).reset_radio_ack).write(true);
             core::ptr::addr_of_mut!((*dst).radio_stop_unconfirmed).write(false);
+            core::ptr::addr_of_mut!((*dst).establishing_mask).write(0);
             core::ptr::addr_of_mut!((*dst).event_mask).write(u64::MAX);
             core::ptr::addr_of_mut!((*dst).le_event_mask).write(0x1f);
             core::ptr::addr_of_mut!((*dst).bd_addr).write(DEFAULT_BD_ADDR);
@@ -575,11 +589,38 @@ impl SoftRunner {
         self.links().into_iter().any(ConnectionBridge::is_connected)
     }
 
-    /// Every slot already holds a link. A single live link must not block the
-    /// other role's scanning or initiating (X3.5 CP), so those commands ask
-    /// this instead of [`any_connected`].
+    /// Mark or clear `slot` as holding an establishing link (after `CONNECT_IND`
+    /// and before the first data-channel reply publishes the connection).
+    pub fn set_link_establishing(&mut self, slot: u8, establishing: bool) {
+        if usize::from(slot) < MAX_LINKS {
+            let bit = 1u8 << slot;
+            if establishing {
+                self.establishing_mask |= bit;
+            } else {
+                self.establishing_mask &= !bit;
+            }
+        }
+    }
+
+    /// Clear all establishing-link markers (e.g. during a radio Reset).
+    pub fn clear_links_establishing(&mut self) {
+        self.establishing_mask = 0;
+    }
+
+    pub(super) fn is_slot_establishing(&self, slot: u8) -> bool {
+        usize::from(slot) < MAX_LINKS && (self.establishing_mask & (1u8 << slot)) != 0
+    }
+
+    pub(super) fn any_establishing(&self) -> bool {
+        self.establishing_mask != 0
+    }
+
+    /// Every slot already holds a connected or establishing link. A single live
+    /// link must not block the other role's scanning or initiating (X3.5 CP),
+    /// so those commands ask this instead of [`any_connected`].
     fn all_links_connected(&self) -> bool {
-        self.links().into_iter().all(ConnectionBridge::is_connected)
+        (0..MAX_LINKS as u8)
+            .all(|slot| self.bridge_slot(slot).is_connected() || self.is_slot_establishing(slot))
     }
 
     /// Acknowledge Reset only when every slot has finished retiring its link
@@ -884,6 +925,14 @@ impl SoftRunner {
     pub fn unconfirmed_stop(&mut self, reason: u8, status: u8) {
         self.reset_failed(status);
         self.connection_closed(reason);
+        self.radio_stop_unconfirmed = true;
+    }
+
+    /// Record that the RF owner could not confirm the radio stopped without
+    /// assuming a single-link slot layout: fail any pending Reset with `status`
+    /// and refuse later Resets until [`Self::radio_stop_confirmed`].
+    pub fn mark_radio_stop_unconfirmed(&mut self, status: u8) {
+        self.reset_failed(status);
         self.radio_stop_unconfirmed = true;
     }
 
@@ -1339,6 +1388,7 @@ impl SoftRunner {
         self.ext_scan_last_us = None;
         self.dedup.clear();
         self.pending_connect = None;
+        self.establishing_mask = 0;
         self.clear_encryption();
         self.suggested_tx_octets = LL_LEGACY_PAYLOAD;
         self.suggested_tx_time = LL_LEGACY_TIME_US;
@@ -1507,16 +1557,19 @@ impl SoftRunner {
                 return;
             }
             0x0c03 if params.is_empty() => {
-                if self.any_connected() {
+                if self.any_connected() || self.any_establishing() {
                     self.reset_pending = true;
-                    // Idle slots retire now; only the active link waits for
-                    // the RF owner to stop using its buffers.
-                    self.for_each_link_mut(|bridge| {
+                    // Idle slots retire now; connected and establishing links
+                    // wait for the RF owner to stop using their buffers.
+                    for slot in 0..MAX_LINKS as u8 {
+                        let active = self.bridge_slot(slot).is_connected()
+                            || self.is_slot_establishing(slot);
+                        let bridge = self.bridge_slot_mut(slot);
                         bridge.request_reset();
-                        if !bridge.is_connected() {
+                        if !active {
                             bridge.reset_finished();
                         }
-                    });
+                    }
                 } else if self.radio_needs_reset_ack() {
                     // Adv/scan/ext/periodic/sync/DTM have no link to ack the stop,
                     // so the RF owner must confirm it before Reset completes.
@@ -1816,6 +1869,9 @@ impl SoftRunner {
                     if enable {
                         // §7.8.11: Filter_Duplicates is ignored on disable.
                         self.scan.filter_duplicates = params[1] != 0;
+                        if !was_enabled {
+                            self.scan_enable_gen = self.scan_enable_gen.wrapping_add(1);
+                        }
                     }
                     // The window spans one Scanning state (§4.4.3.5); only
                     // entering or leaving it resets.

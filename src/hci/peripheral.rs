@@ -18,12 +18,12 @@ use crate::rf::{LinkRadio, PhyMode, Response};
 use crate::time::InstantUs;
 
 #[inline(always)]
-fn reached(now: u32, target: u32) -> bool {
+pub(super) fn reached(now: u32, target: u32) -> bool {
     now.wrapping_sub(target) < 0x8000_0000
 }
 
 #[inline(always)]
-fn earlier(a: u32, b: u32) -> u32 {
+pub(super) fn earlier(a: u32, b: u32) -> u32 {
     if reached(a, b) {
         b
     } else {
@@ -495,6 +495,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             let runner_extras = RunnerExtras {
                 inner: extras,
                 idle_until: &idle_until,
+                after_close_deferred: None,
             };
             let mut host = RunnerHost::new(soft, runner_extras);
             let mut arm_times = [0; 2];
@@ -615,6 +616,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         let runner_extras = RunnerExtras {
             inner: extras,
             idle_until: &idle_until,
+            after_close_deferred: None,
         };
         let mut host = RunnerHost::new(soft, runner_extras);
         radio.set_aa_crc(params.access_addr, params.crc_init);
@@ -815,9 +817,10 @@ unsafe fn step_connection<E: LinkExtras, R: LinkRadio, C: InstantUs>(
     }
 }
 
-struct RunnerExtras<'a, E: LinkExtras> {
-    inner: &'a mut E,
-    idle_until: &'a Cell<Option<(u32, u32)>>,
+pub(super) struct RunnerExtras<'a, E: LinkExtras> {
+    pub(super) inner: &'a mut E,
+    pub(super) idle_until: &'a Cell<Option<(u32, u32)>>,
+    pub(super) after_close_deferred: Option<&'a Cell<bool>>,
 }
 
 impl<E: LinkExtras> LinkExtras for RunnerExtras<'_, E> {
@@ -928,7 +931,11 @@ impl<E: LinkExtras> LinkExtras for RunnerExtras<'_, E> {
     }
     #[inline(always)]
     fn after_close(&mut self, soft: &mut SoftRunner) {
-        self.inner.after_close(soft);
+        if let Some(flag) = self.after_close_deferred {
+            flag.set(true);
+        } else {
+            self.inner.after_close(soft);
+        }
     }
     #[inline(always)]
     fn on_disconnect_request(&mut self, reason: u8) {
@@ -978,6 +985,7 @@ mod tests {
         let mut extras = RunnerExtras {
             inner: &mut observer,
             idle_until: &Cell::new(None),
+            after_close_deferred: None,
         };
         for llid in [2, 1, 1] {
             extras.diag_acl_tx(llid, &[llid; 4]);

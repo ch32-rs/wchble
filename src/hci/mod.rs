@@ -6,6 +6,7 @@
 //! Connected RF applications poll [`SoftRunner::pump_once`] at radio idle
 //! boundaries. Advertising-only async applications can use [`SoftRunner::run`].
 
+pub mod central;
 pub mod connection;
 pub mod controller;
 pub mod link;
@@ -16,6 +17,7 @@ pub mod runner;
 pub(crate) mod test_lock;
 pub mod transport;
 
+pub use central::{central, CentralConfig, CentralOutcome, CentralResources, CentralRunner};
 pub use connection::{BridgeError, ConnectionBridge, ConnectionInfo, RadioRequest, TxAcl, TxTag};
 pub use controller::{new, SoftController};
 pub use link::{AesFromKey, LinkExtras, NoopExtras, RunnerHost};

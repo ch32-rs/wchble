@@ -1261,8 +1261,49 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
             expires,
             capture_timeout_us,
             arm_times,
-            false,
+            RxTurnaround::None,
             rx_air_limit(false),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RxTurnaround {
+    None,
+    Response,
+    Initiate,
+}
+
+/// Arm RX for a scan/initiate window on an advertising channel.
+///
+/// # Safety
+/// Same as [`receive_advertising`]: on `RxResult::Packet`, the backend may
+/// still be running (including CH585 hardware-T_IFS initiation), so the caller
+/// must call `radio.stop(clock)` before reusing the radio or DMA buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn receive_scan<H: LinkHost, R: LinkRadio, C: InstantUs>(
+    radio: &mut R,
+    clock: &C,
+    host: &mut H,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    until: u32,
+    expires: u32,
+    capture_timeout_us: u32,
+    arm_times: &mut [u32; 2],
+) -> RxResult {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        receive_window(
+            radio,
+            clock,
+            host,
+            rx,
+            until,
+            expires,
+            capture_timeout_us,
+            arm_times,
+            RxTurnaround::Initiate,
+            rx_air_limit(false).max(37),
         )
     }
 }
@@ -1295,7 +1336,7 @@ pub unsafe fn receive_advertising<H: LinkHost, R: LinkRadio, C: InstantUs>(
             expires,
             capture_timeout_us,
             arm_times,
-            true,
+            RxTurnaround::Response,
             // Advertising payloads can reach 37 octets even when the data
             // channel profile only reserves 27 + MIC. CONNECT_IND needs 34.
             rx_air_limit(false).max(37),
@@ -1351,8 +1392,8 @@ fn poll_rx<R: LinkRadio, C: InstantUs>(
     }
 }
 
-// A peripheral exchange may leave the receiver active for an immediate
-// response. The caller then owns the stop and the DMA lifetime.
+// A peripheral exchange or hardware-T_IFS initiation may leave the receiver
+// active for an immediate response. The caller then owns stop and DMA lifetime.
 #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1365,7 +1406,7 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
     expires: u32,
     capture_timeout_us: u32,
     arm_times: &mut [u32; 2],
-    for_response: bool,
+    turnaround: RxTurnaround,
     air_limit: usize,
 ) -> RxResult {
     radio.clear_rx_status();
@@ -1401,9 +1442,14 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
         #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
         &mut gap,
     );
-    // A backend can keep running for the response until the caller stops.
+    // A backend can keep running for the response or hardware-T_IFS initiation
+    // until the caller stops.
     let stopped = if packet.is_some() {
-        radio.finish_rx(clock, for_response)
+        match turnaround {
+            RxTurnaround::None => radio.finish_rx(clock, false),
+            RxTurnaround::Response => radio.finish_rx(clock, true),
+            RxTurnaround::Initiate => radio.keep_rx_for_initiate() || radio.finish_rx(clock, true),
+        }
     } else {
         radio.stop(clock)
     };
@@ -1662,7 +1708,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 expires,
                 capture_us,
                 &mut arm_times,
-                true,
+                RxTurnaround::Response,
                 rx_air_limit(s.rx_encrypted),
             )
         };

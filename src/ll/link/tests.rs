@@ -97,7 +97,7 @@ pub(crate) struct FakeRadio {
     /// RX completion time the engine will read as `end` (clock + 150 us).
     last_end: Option<u32>,
     /// RX window widths requested by the engine, in half microseconds.
-    windows_armed: Vec<u32>,
+    pub(crate) windows_armed: Vec<u32>,
     /// TX start deadlines passed to `tx_basic`.
     tx_deadlines: Vec<Option<u32>>,
     /// Clock at each `rx_basic` entry (the event's RX arm times).
@@ -148,6 +148,14 @@ impl FakeRadio {
     pub(crate) fn set_primed(&mut self, primed: bool) {
         self.primed = primed;
     }
+    /// Make the next `respond` return `Ok(Response::Unconfirmed)` without waiting.
+    pub(crate) fn set_response_unconfirmed(&mut self, on_air: bool) {
+        self.response_unconfirmed = Some(on_air);
+    }
+    /// Clock timestamp recorded at the most recent `stop` call.
+    pub(crate) fn last_stop_us(&self) -> u32 {
+        self.last_stop_us
+    }
     pub(crate) fn push(&mut self, window: Window) {
         self.windows.push_back(window);
     }
@@ -156,6 +164,13 @@ impl FakeRadio {
             frame: Some(frame),
             crc_ok: true,
             done_delay_us: 0,
+        }
+    }
+    pub(crate) fn delayed_frame(frame: Vec<u8>, done_delay_us: u32) -> Window {
+        Window {
+            frame: Some(frame),
+            crc_ok: true,
+            done_delay_us,
         }
     }
     pub(crate) fn bad_frame(frame: Vec<u8>) -> Window {
@@ -1341,7 +1356,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
                 FINISH,
                 64,
                 &mut arm,
-                true,
+                RxTurnaround::Response,
                 rx_air_limit(false),
             )
         };
@@ -1367,7 +1382,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
             FINISH,
             64,
             &mut arm,
-            true,
+            RxTurnaround::Response,
             rx_air_limit(false),
         )
     };
@@ -4184,7 +4199,10 @@ fn enable_request() -> crate::hci::runner::EnableEncryption {
         handle: 1,
         rand: [0; 8],
         ediv: 0,
-        ltk: [0; 16],
+        ltk: [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ],
     }
 }
 
@@ -4203,8 +4221,7 @@ fn central_start_procedure_encrypts_the_link_and_carries_data() {
     assert_eq!(h.exchange(1, &[]), Control::Continue);
     assert_eq!(h.host.connections, 1);
 
-    // The Host asks for encryption. The step after it runs in the gap and
-    // queues the plaintext LL_ENC_REQ for the event after that.
+    // The Host asks for encryption with the LTK embedded in 0x2019.
     h.host.enable_request = Some(enable_request());
     h.complete();
     assert_eq!(h.exchange(1, &[]), Control::Continue);
@@ -4221,19 +4238,15 @@ fn central_start_procedure_encrypts_the_link_and_carries_data() {
     let skdm: [u8; 8] = enc_req[13..21].try_into().unwrap();
     let ivm: [u8; 4] = enc_req[21..25].try_into().unwrap();
 
-    assert_eq!(h.host.ltk_requests, std::vec![([0; 8], 0)]);
+    // Central derives the session key directly from 0x2019 without emitting
+    // the Peripheral-only LE LTK Request event (§7.7.65.5 / §7.8.24).
+    assert!(h.host.ltk_requests.is_empty());
     assert!(!h.link.encrypted());
 
-    // The Host's LTK answer; the response is precomputed, not sent yet.
-    h.host.ltk_reply = Some(crate::hci::runner::LtkReply::Key(LTK));
-    h.complete();
-    assert_eq!(h.exchange(1, &[]), Control::Continue);
-    assert_eq!(h.radio.sent.last().unwrap()[0] & 3, 1, "empty PDU only");
-    assert!(!h.link.encrypted());
-
-    // The Peripheral's plaintext LL_START_ENC_REQ releases the response.
+    // The Peripheral's plaintext LL_START_ENC_REQ releases the precomputed response.
     h.complete();
     assert_eq!(h.exchange(3, &[0x05]), Control::Continue);
+    assert_eq!(h.radio.sent.last().unwrap()[0] & 3, 1, "empty PDU only");
     assert!(!h.link.encrypted());
 
     // The next event sends the encrypted LL_START_ENC_RSP; the peer answers
@@ -4266,8 +4279,8 @@ fn central_start_procedure_encrypts_the_link_and_carries_data() {
     assert_eq!(h.host.enc_changes, std::vec![(1, 0, 1)]);
     assert_eq!(h.host.sec[SEC_ENC_REQ], 1);
     assert_eq!(h.host.sec[SEC_ENC_RSP], 1);
-    assert_eq!(h.host.sec[SEC_LTK_REQUEST], 1);
-    assert_eq!(h.host.sec[SEC_LTK_REPLY], 1);
+    assert_eq!(h.host.sec[SEC_LTK_REQUEST], 0);
+    assert_eq!(h.host.sec[SEC_LTK_REPLY], 0);
     assert_eq!(h.host.sec[SEC_PREPARED], 1);
     assert_eq!(h.host.sec[SEC_START_REQ], 1);
     assert_eq!(h.host.sec[SEC_START_RSP], 1);
@@ -4285,7 +4298,7 @@ fn central_start_procedure_encrypts_the_link_and_carries_data() {
 }
 
 #[test]
-fn central_start_accepts_start_enc_req_before_the_ltk_reply() {
+fn central_start_handles_immediate_start_enc_req_after_enc_rsp() {
     const LTK: [u8; 16] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
         0x0f,
@@ -4310,24 +4323,21 @@ fn central_start_accepts_start_enc_req_before_the_ltk_reply() {
     let skdm: [u8; 8] = enc_req[13..21].try_into().unwrap();
     let ivm: [u8; 4] = enc_req[21..25].try_into().unwrap();
 
-    // The peer calculates its session key first and sends LL_START_ENC_REQ
-    // while the Host's LTK answer is still outstanding.
+    // The peer sends LL_START_ENC_REQ on the very next event; the Central is
+    // already prepared from the 0x2019 LTK and stages LL_START_ENC_RSP in the
+    // post-event gap without touching the Host.
     h.complete();
     assert_eq!(h.exchange(3, &[0x05]), Control::Continue);
-    h.complete();
+    assert!(h.host.ltk_requests.is_empty());
     assert!(
         h.radio
             .sent
             .iter()
             .all(|pdu| pdu.len() < 3 || pdu[2] != 0x07),
-        "an early START_ENC_REQ is not answered as unknown"
+        "LL_START_ENC_REQ is not answered as unknown"
     );
     assert!(!h.link.encrypted());
 
-    // The Host's answer now prepares and releases the response in one gap,
-    // so the encrypted response leaves in the next event.
-    h.host.ltk_reply = Some(crate::hci::runner::LtkReply::Key(LTK));
-    assert_eq!(h.exchange(1, &[]), Control::Continue);
     let session = SessionKey::from_parts(&LTK, &skdm, &SKDS, &ivm, &IVS);
     let mut peer = Encryption::new(
         session.clone(),
@@ -4600,9 +4610,6 @@ fn central_ready_for_start_rsp(h: &mut CentralHarness) -> Encryption<Aes128> {
     let enc_req = h.radio.sent.last().unwrap().clone();
     let skdm: [u8; 8] = enc_req[13..21].try_into().unwrap();
     let ivm: [u8; 4] = enc_req[21..25].try_into().unwrap();
-    h.host.ltk_reply = Some(crate::hci::runner::LtkReply::Key(LTK));
-    h.complete();
-    assert_eq!(h.exchange(1, &[]), Control::Continue);
     h.complete();
     assert_eq!(h.exchange(3, &[0x05]), Control::Continue);
     assert_eq!(h.link.procedure_deadline_us(), Some(initial_deadline));

@@ -825,6 +825,39 @@ ch58x_common! {
         }
         rc
     }
+
+    fn keep_rx_for_initiate(&self) -> bool {
+        true
+    }
+
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
+    #[inline(never)]
+    unsafe fn respond_connect_ind<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        _rx_end_us: u32,
+    ) -> Result<crate::rf::Response> {
+        map_initiate_tx_response(self.initiate_tx(clock, frame))
+    }
+}
+
+/// Map [`Ch585Radio::initiate_tx`] results onto [`crate::rf::Response`].
+///
+/// `Error::Timeout` occurs only after `TXBUFPTR` and `TX_TRIG` were committed,
+/// so the peer may already have received `CONNECT_IND`; report
+/// [`crate::rf::Response::Unconfirmed`] so callers consume the pending
+/// connection request once rather than retrying with another peer.
+#[inline(always)]
+fn map_initiate_tx_response(result: Result<u32>) -> Result<crate::rf::Response> {
+    match result {
+        Ok(_) => Ok(crate::rf::Response::Completed),
+        Err(Error::Timeout) => Ok(crate::rf::Response::Unconfirmed),
+        Err(err) => Err(err),
+    }
 }
 
 /// AES-128 block engine for CH585.
@@ -1255,5 +1288,25 @@ impl crate::storage::FlashRegion for Ch585DataFlash {
         } else {
             Err(FlashError::Timeout)
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "riscv32")))]
+mod tests {
+    use super::map_initiate_tx_response;
+    use crate::rf::Response;
+    use crate::Error;
+
+    #[test]
+    fn initiate_tx_timeout_maps_to_unconfirmed_response() {
+        assert_eq!(map_initiate_tx_response(Ok(1234)), Ok(Response::Completed));
+        assert_eq!(
+            map_initiate_tx_response(Err(Error::Timeout)),
+            Ok(Response::Unconfirmed)
+        );
+        assert_eq!(
+            map_initiate_tx_response(Err(Error::InvalidState)),
+            Err(Error::InvalidState)
+        );
     }
 }

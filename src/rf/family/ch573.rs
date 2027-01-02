@@ -2159,11 +2159,19 @@ impl LinkRadio for Ch573Radio {
         }
         true
     }
+
+    fn connect_ind_exit_us(&self) -> u32 {
+        // Worst-case `tx_window` + trailing `stop`: 120 us response lead + 10 us
+        // late tolerance + 2,000 us pre-arm count drain + 500 us TX kick wait +
+        // 2,000 us post-TX DMA drain + 100 us stop = 4,730 us, plus margin.
+        5_000
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Ch573Radio;
+    use crate::rf::LinkRadio;
 
     #[test]
     fn completion_guard_covers_long_1m_data_pdus() {
@@ -2175,5 +2183,36 @@ mod tests {
             // The radio needs 80 us of framing plus 8 us per payload byte.
             assert!(timeout >= 80 + 8 * u32::from(len) + 124);
         }
+    }
+
+    #[test]
+    fn connect_ind_exit_covers_full_tx_window_and_dma_drain() {
+        let radio = Ch573Radio {
+            channel: 37,
+            phy_tx: super::PhyMode::Rate1m,
+            phy_rx: super::PhyMode::Rate1m,
+            whiten_disabled: false,
+            encrypt: false,
+            tx_power: super::TxPower::ZeroDbm,
+            access_address: 0x8e89_bed6,
+            crc_init: 0x55_5555,
+            isr: super::IsrState::default(),
+            rx_dma: core::ptr::null_mut(),
+            rx_dma_len: 0,
+            rx_buf: core::ptr::null_mut(),
+            rx_buf_len: 0,
+            rx_reloaded: false,
+            link_reloaded: false,
+            link_tx_pending: false,
+            rx_filter_code: 0,
+            rx_filter_ok: false,
+        };
+        let worst_case_us = radio.response_lead_us()
+            + 10
+            + 2_000
+            + Ch573Radio::tx_done_timeout_us(34)
+            + 2_000
+            + 100;
+        assert!(radio.connect_ind_exit_us() >= worst_case_us);
     }
 }

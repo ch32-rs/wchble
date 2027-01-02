@@ -376,6 +376,7 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         if self.bridge_mut().connected(*info).is_err() {
             return false;
         }
+        self.soft.set_link_establishing(self.slot, false);
         // The successful publish is the one rebinding point; every later call
         // must still match this exact generation.
         self.key = self.bridge().link_key();

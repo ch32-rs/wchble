@@ -179,6 +179,13 @@ impl SoftRunner {
         self.pending_connect
     }
 
+    /// Monotonic generation of the current [`Self::pending_connect`] request.
+    /// Increments on every accepted `LE Create Connection` so callers can
+    /// distinguish a cancel + identical-parameter retry from the old attempt.
+    pub fn pending_connect_generation(&self) -> u32 {
+        self.pending_connect_gen
+    }
+
     /// The RF owner calls this once it has resolved the pending request
     /// (success or initiator timeout) so a later cancel is rejected.
     pub fn clear_pending_connect(&mut self) {
@@ -191,6 +198,12 @@ impl SoftRunner {
         self.privacy.fal_contains(kind, addr)
     }
 
+    /// True when address resolution is enabled and Network Privacy Mode forbids
+    /// accepting a raw identity address from `(kind, addr)` (Core Vol 6 Part B §4.7).
+    pub fn blocks_identity(&self, kind: u8, addr: [u8; 6]) -> bool {
+        self.privacy.enabled() && self.privacy.blocks_identity(kind, addr)
+    }
+
     /// `(kind, addr)` at `index`, or None. Policy-1 initiators snapshot the
     /// list so matching stays inside the RF owner's RAM-resident path.
     pub fn filter_accept_entry(&self, index: usize) -> Option<(u8, [u8; 6])> {
@@ -201,12 +214,17 @@ impl SoftRunner {
     /// live link. Slot 0 alone is wrong when a peripheral link already owns it
     /// (the bridge would refuse and the Host would hang).
     pub fn connection_failed(&mut self, status: u8) -> bool {
-        for slot in 0..MAX_LINKS {
-            let bridge = self.bridge_slot_mut(slot as u8);
-            if bridge.is_connected() || bridge.is_disconnecting() || bridge.is_resetting() {
-                continue;
+        for pass in 0..2 {
+            for slot in 0..MAX_LINKS as u8 {
+                if pass == 0 && self.is_slot_establishing(slot) {
+                    continue;
+                }
+                let bridge = self.bridge_slot_mut(slot);
+                if bridge.is_connected() || bridge.is_disconnecting() || bridge.is_resetting() {
+                    continue;
+                }
+                return bridge.connection_failed(status).is_ok();
             }
-            return bridge.connection_failed(status).is_ok();
         }
         false
     }
@@ -273,6 +291,7 @@ impl SoftRunner {
         }
         let mut peer_addr = [0; 6];
         peer_addr.copy_from_slice(&params[6..12]);
+        self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.pending_connect = Some(CreateConnRequest {
             peer_addr,
             peer_random: peer_kind == 1,

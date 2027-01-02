@@ -244,6 +244,9 @@ pub struct ConnectionBridge {
     /// Host ACL packets refused by `enqueue_tx` (malformed or over the buffer).
     tx_rejected: u32,
     radio_request: Option<RadioRequest>,
+    /// Accepted Host Disconnect preempted by a pending HCI Reset; restored if
+    /// the Reset fails so the accepted command is never stranded.
+    saved_disconnect: Option<u8>,
     disconnecting: bool,
     resetting: bool,
     reset_done: bool,
@@ -289,6 +292,7 @@ impl ConnectionBridge {
             completed: 0,
             tx_rejected: 0,
             radio_request: None,
+            saved_disconnect: None,
             disconnecting: false,
             resetting: false,
             reset_done: false,
@@ -523,6 +527,7 @@ impl ConnectionBridge {
             return Err(BridgeError::GenerationExhausted);
         }
         self.info = Some(info);
+        self.saved_disconnect = None;
         self.disconnecting = false;
         transport::set_link(self.slot, Some((info.handle, self.link_key())));
         if let Some(subevent) = self.connection_event_slot() {
@@ -565,6 +570,7 @@ impl ConnectionBridge {
         self.retire(Some(info.handle), key);
         transport::set_link(self.slot, None);
         self.radio_request = None;
+        self.saved_disconnect = None;
         self.update_request = None;
         self.disconnecting = false;
         if self.resetting {
@@ -871,6 +877,7 @@ impl ConnectionBridge {
         transport::set_link(self.slot, None);
         self.events = [None; EVENT_CAPACITY];
         self.radio_request = None;
+        self.saved_disconnect = None;
         self.update_request = None;
         self.disconnecting = false;
         self.resetting = false;
@@ -916,17 +923,23 @@ impl ConnectionBridge {
     }
 
     pub(crate) fn request_reset(&mut self) {
+        if let Some(RadioRequest::Disconnect { reason }) = self.radio_request {
+            self.saved_disconnect = Some(reason);
+        }
         self.resetting = true;
         self.radio_request = Some(RadioRequest::Reset);
     }
 
     /// The RF owner could not stop the radio for Reset: leave the link as it
-    /// is, so a later disconnect can still be reported.
+    /// is, restoring any accepted Host Disconnect preempted by the Reset.
     pub(crate) fn reset_failed(&mut self) {
         self.resetting = false;
         self.reset_done = false;
-        if self.radio_request == Some(RadioRequest::Reset) {
-            self.radio_request = None;
+        if self.radio_request == Some(RadioRequest::Reset) || self.radio_request.is_none() {
+            self.radio_request = self
+                .saved_disconnect
+                .take()
+                .map(|reason| RadioRequest::Disconnect { reason });
         }
     }
 
@@ -1466,5 +1479,35 @@ mod tests {
         assert!(transport::published_key(1).is_none());
         assert!(transport::try_receive_controller_packet().is_none());
         assert!(transport::try_receive_host_packet().is_none());
+    }
+
+    #[test]
+    fn failed_reset_restores_preempted_disconnect_request() {
+        let _guard = serial();
+        let mut bridge = ConnectionBridge::for_slot(0);
+        bridge.connected(info_for(1)).unwrap();
+
+        assert_eq!(bridge.request_disconnect(1, 0x13), 0);
+        assert!(bridge.is_disconnecting());
+
+        bridge.request_reset();
+        assert_eq!(bridge.take_disconnect_request(), None);
+        bridge.reset_failed();
+
+        assert!(bridge.is_disconnecting());
+        assert_eq!(bridge.take_disconnect_request(), Some(0x13));
+        assert_eq!(bridge.take_radio_request(), None);
+
+        // Also cover the case where Reset was already taken before failing.
+        bridge.disconnected(0x16);
+        bridge.connected(info_for(2)).unwrap();
+        assert_eq!(bridge.request_disconnect(2, 0x13), 0);
+        bridge.request_reset();
+        assert_eq!(bridge.take_radio_request(), Some(RadioRequest::Reset));
+        bridge.reset_failed();
+        assert_eq!(
+            bridge.take_radio_request(),
+            Some(RadioRequest::Disconnect { reason: 0x13 })
+        );
     }
 }

@@ -36,7 +36,7 @@ impl SoftRunner {
 
     /// Any radio role that conflicts with starting DTM.
     pub(super) fn radio_busy_for_dtm(&self) -> bool {
-        self.any_connected() || self.radio_needs_reset_ack()
+        self.any_connected() || self.any_establishing() || self.radio_needs_reset_ack()
     }
 
     pub(super) fn le_receiver_test(

@@ -2302,3 +2302,34 @@ fn a_conflict_starved_link_closes_once_while_the_other_serves() {
     };
     assert_eq!(ticket.id(), served);
 }
+
+#[test]
+fn short_caller_budget_returns_budget_without_skipping_reachable_event() {
+    let mut table = LinkTable::<FakeLink, 1>::new(100);
+    let id = table
+        .insert(FakeLink::new(1_000, 2_000, 3_000, 50_000).min_service(1_000))
+        .unwrap();
+    // Caller's finish ends before min_service fits, while the link's own
+    // reservation and deadline still accommodate it: return Budget without
+    // consuming event 0.
+    assert_eq!(table.select(1_200, 1_500), Decision::Budget);
+    assert_eq!(table.link(id).unwrap().advances, 0);
+
+    // Immediate resume with enough budget serves event 0.
+    let Decision::Run { ticket, .. } = table.select(1_200, 10_000) else {
+        panic!("expected immediate resume to dispatch event 0");
+    };
+    assert_eq!(ticket.id(), id);
+    assert_eq!(ticket.event(), 0);
+    table.cancel(ticket).unwrap();
+
+    // Genuinely late resume past latest_start_us still skips the missed event.
+    assert_eq!(
+        table.select(2_000, 10_000),
+        Decision::Skipped {
+            id,
+            reason: SkipReason::Late,
+        }
+    );
+    assert_eq!(table.link(id).unwrap().advances, 1);
+}

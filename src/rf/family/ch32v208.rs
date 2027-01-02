@@ -1216,4 +1216,10 @@ impl LinkRadio for Ch32v208Radio {
         }
         true
     }
+
+    fn connect_ind_exit_us(&self) -> u32 {
+        // 120 us response lead + 10 us late tolerance + 710 us TX window/timeout
+        // + 50 us internal stop + 100 us trailing stop = 990 us, plus margin.
+        1_200
+    }
 }

@@ -604,6 +604,18 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         Ok(self.slots[idx].take().unwrap().link)
     }
 
+    /// Remove `id` and drop the link in place without moving `L` onto the caller's stack.
+    pub fn discard(&mut self, id: LinkId) -> Result<(), RemoveError> {
+        let Some(idx) = self.slot_index(id) else {
+            return Err(RemoveError::NotFound);
+        };
+        if self.dispatch_refers_to_link(id) {
+            return Err(RemoveError::InFlight);
+        }
+        self.slots[idx] = None;
+        Ok(())
+    }
+
     pub fn insert_background(
         &mut self,
         window: BackgroundWindow,
@@ -645,6 +657,16 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
             return Decision::Busy {
                 until_us: dispatch.hard_end_us(),
             };
+        }
+        // Once idle past the switch guard, drop the old release timestamp so a
+        // long idle (> half the u32 microsecond range) cannot wrap it forward.
+        if self.is_empty() {
+            if let Some(release) = self.last_release_us {
+                if now.wrapping_sub(release) >= self.guard_us {
+                    self.last_release_us = None;
+                    self.last_owner = None;
+                }
+            }
         }
         if time_reached(now, finish) {
             return Decision::Budget;
@@ -765,16 +787,20 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
                 }
             }
             // The ticket authorizes only up to the promised release; the
-            // deadline and global finish can only shorten it.
-            let hard_end = earlier(
-                earlier(
-                    candidate.window.reservation_end_us,
-                    candidate.window.deadline_us,
-                ),
-                finish,
+            // deadline and global finish can only shorten it. A link that no
+            // longer fits its own reservation or deadline is skipped, whereas a
+            // caller budget that ends before the event can finish yields
+            // `Decision::Budget` without consuming a still-reachable event.
+            let link_end = earlier(
+                candidate.window.reservation_end_us,
+                candidate.window.deadline_us,
             );
-            if !service_fits(now, candidate.window.min_service_us, hard_end) {
+            let hard_end = earlier(link_end, finish);
+            if !service_fits(now, candidate.window.min_service_us, link_end) {
                 return self.skip(candidate.id, SkipReason::ReservationBudget);
+            }
+            if !service_fits(now, candidate.window.min_service_us, hard_end) {
+                return Decision::Budget;
             }
             if self.next_run == 0 {
                 return Decision::Exhausted;
@@ -971,7 +997,9 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         if self.dispatch.is_some() {
             return Err(ResetError::Busy);
         }
-        self.slots = from_fn(|_| None);
+        for slot in &mut self.slots {
+            *slot = None;
+        }
         self.background = None;
         self.last_served = None;
         Ok(())

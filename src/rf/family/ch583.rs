@@ -797,6 +797,42 @@ impl LinkRadio for Ch583Radio {
         frame: &[u8],
         start: u32,
     ) -> Result<Response> {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.respond_bounded(clock, frame, start, 10_000, true) }
+    }
+
+    fn connect_ind_exit_us(&self) -> u32 {
+        // 120 us response lead + 600 us TX completion wait + <= 100 us stop + margin.
+        1_000
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    unsafe fn respond_connect_ind<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        rx_end_us: u32,
+    ) -> Result<Response> {
+        let start = rx_end_us.wrapping_add(self.response_lead_us());
+        // 36-byte LE 1M CONNECT_IND is 352 us on air; bound the completion wait
+        // to 600 us (inside `connect_ind_exit_us`) and return `Unconfirmed` on
+        // post-trigger timeout so the caller consumes the request once and
+        // performs the trailing `stop()`.
+        // SAFETY: forwarded from the caller.
+        unsafe { self.respond_bounded(clock, frame, start, 600, false) }
+    }
+}
+
+impl Ch583Radio {
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    unsafe fn respond_bounded<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start: u32,
+        max_wait_us: u32,
+        stop_on_finish: bool,
+    ) -> Result<Response> {
         self.check_mode(self.phy_tx)?;
         if !tx_frame_valid(frame) {
             return Err(Error::InvalidState);
@@ -841,13 +877,16 @@ impl LinkRadio for Ch583Radio {
             let status = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
             if status & lle583_irq::TX_DONE != 0 {
                 unsafe { regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TX_DONE) };
-                if !Ch583Radio::stop(self, clock) {
+                if stop_on_finish && !Ch583Radio::stop(self, clock) {
                     return Err(Error::Busy);
                 }
                 self.isr.dispatch(RfEvent::TxDone, status);
                 return Ok(Response::Completed);
             }
-            if clock.now_us().wrapping_sub(started) >= 10_000 {
+            if clock.now_us().wrapping_sub(started) >= max_wait_us {
+                if !stop_on_finish {
+                    return Ok(Response::Unconfirmed);
+                }
                 return Err(if Ch583Radio::stop(self, clock) {
                     Error::Timeout
                 } else {
