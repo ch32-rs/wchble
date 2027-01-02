@@ -266,27 +266,40 @@ impl CentralConfig {
 
 const RESOLVED_RPA_CACHE: usize = 4;
 
+/// Keep AES work outside the scan turnaround. Duplicate observations do
+/// not consume another slot or advance the FIFO replacement cursor.
+#[derive(Default)]
+struct ResolutionCache<T> {
+    entries: [Option<T>; RESOLVED_RPA_CACHE],
+    next: u8,
+}
+
+impl<T: PartialEq> ResolutionCache<T> {
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().flatten()
+    }
+
+    fn insert(&mut self, entry: T) {
+        if self.iter().any(|old| old == &entry) {
+            return;
+        }
+        let idx = usize::from(self.next);
+        self.entries[idx] = Some(entry);
+        self.next = ((idx + 1) % RESOLVED_RPA_CACHE) as u8;
+    }
+}
+
 struct Initiator {
     generation: u32,
     request: CreateConnRequest,
     params: ConnectParams,
     deadline_us: u32,
-    resolved: [Option<([u8; 6], u8, [u8; 6])>; RESOLVED_RPA_CACHE],
-    resolved_next: u8,
-    directed_resolved: Option<([u8; 6], [u8; 6])>,
+    resolved: ResolutionCache<([u8; 6], u8, [u8; 6])>,
+    // Each resolved TargetA is valid only for the corresponding AdvA and TxAdd.
+    directed_resolved: ResolutionCache<(bool, [u8; 6], [u8; 6])>,
 }
 
 impl Initiator {
-    fn cache_resolved(&mut self, rpa: [u8; 6], id_kind: u8, identity: [u8; 6]) {
-        let entry = (rpa, id_kind, identity);
-        if self.resolved.contains(&Some(entry)) {
-            return;
-        }
-        let idx = usize::from(self.resolved_next) % RESOLVED_RPA_CACHE;
-        self.resolved[idx] = Some(entry);
-        self.resolved_next = ((idx + 1) % RESOLVED_RPA_CACHE) as u8;
-    }
-
     fn adv_matches(&self, soft: &SoftRunner, adv_random: bool, adv_addr: [u8; 6]) -> bool {
         let kind = u8::from(adv_random);
         if self.request.use_accept_list {
@@ -295,7 +308,7 @@ impl Initiator {
                 return true;
             }
             adv_random
-                && self.resolved.iter().flatten().any(|&(rpa, id_kind, identity)| {
+                && self.resolved.iter().any(|&(rpa, id_kind, identity)| {
                     rpa == adv_addr && soft.filter_accept_contains(id_kind & 1, identity)
                 })
         } else if adv_random == self.request.peer_random
@@ -305,7 +318,7 @@ impl Initiator {
             true
         } else {
             adv_random
-                && self.resolved.iter().flatten().any(|&(rpa, id_kind, identity)| {
+                && self.resolved.iter().any(|&(rpa, id_kind, identity)| {
                     rpa == adv_addr
                         && (id_kind & 1 != 0) == self.request.peer_random
                         && identity == self.request.peer_addr
@@ -318,11 +331,16 @@ impl Initiator {
         own_random: bool,
         own_addr: [u8; 6],
         target_random: bool,
+        adv_random: bool,
         adv_addr: [u8; 6],
         target_addr: [u8; 6],
     ) -> bool {
         (target_random == own_random && target_addr == own_addr)
-            || (target_random && self.directed_resolved == Some((adv_addr, target_addr)))
+            || (target_random
+                && self
+                    .directed_resolved
+                    .iter()
+                    .any(|entry| *entry == (adv_random, adv_addr, target_addr)))
     }
 }
 
@@ -1415,9 +1433,8 @@ fn prepare_initiator<const N: usize>(
         request,
         params,
         deadline_us: now.wrapping_add(config.initiator_timeout_us),
-        resolved: [None; RESOLVED_RPA_CACHE],
-        resolved_next: 0,
-        directed_resolved: None,
+        resolved: ResolutionCache::default(),
+        directed_resolved: ResolutionCache::default(),
     })
 }
 
@@ -1516,7 +1533,7 @@ where
                         && !init.adv_matches(soft, adv_random, adv_addr)
                     {
                         if let Some((id_kind, identity)) = soft.resolve_peer(adv_addr, true) {
-                            init.cache_resolved(adv_addr, id_kind, identity);
+                            init.resolved.insert((adv_addr, id_kind, identity));
                         }
                     }
                     if let Some(target) = target_addr {
@@ -1526,6 +1543,7 @@ where
                                 own_random,
                                 own_addr,
                                 target_random,
+                                adv_random,
                                 adv_addr,
                                 target,
                             )
@@ -1537,7 +1555,8 @@ where
                                 target,
                             )
                         {
-                            init.directed_resolved = Some((adv_addr, target));
+                            init.directed_resolved
+                                .insert((adv_random, adv_addr, target));
                         }
                     }
                 }
@@ -1661,9 +1680,14 @@ where
             .then(|| [pdu[8], pdu[9], pdu[10], pdu[11], pdu[12], pdu[13]]);
         let target_ok = match target_addr {
             None => true,
-            Some(target) => {
-                init.target_matches(own_random, own_addr, target_random, adv_addr, target)
-            }
+            Some(target) => init.target_matches(
+                own_random,
+                own_addr,
+                target_random,
+                adv_random,
+                adv_addr,
+                target,
+            ),
         };
         let connect_exit_us = radio.connect_ind_exit_us().max(INITIATE_EXIT_US);
         if (pdu_type == 0x00 || target_addr.is_some())
@@ -5118,10 +5142,49 @@ mod tests {
     }
 
     #[test]
-    fn policy_1_connects_when_two_rpa_peers_alternate() {
+    fn resolution_cache_deduplicates_and_evicts_in_fifo_order() {
+        let mut cache = ResolutionCache::default();
+        for value in [1, 2, 1, 3, 4] {
+            cache.insert(value);
+        }
+        assert_eq!(cache.entries, [Some(1), Some(2), Some(3), Some(4)]);
+        cache.insert(5);
+        assert_eq!(cache.entries, [Some(5), Some(2), Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn directed_cache_binds_target_to_advertiser_and_address_type() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let soft = res.soft_mut();
+        setup_cmd(soft, 0x2005, &OWN_ADDR);
+        create_conn(soft, 0, PEER_A);
+        let req = soft.pending_connect().unwrap();
+        let generation = soft.pending_connect_generation();
+        let mut init = prepare_initiator(
+            soft,
+            &CentralConfig::new(FEATURES),
+            &[None; 1],
+            req,
+            generation,
+            0,
+        )
+        .unwrap();
+        let target = rpa_from(&[0x77; 16], [0x33, 0x44, 0x55]);
+        init.directed_resolved.insert((true, PEER_A, target));
+        assert!(init.target_matches(true, OWN_ADDR, true, true, PEER_A, target));
+        assert!(!init.target_matches(true, OWN_ADDR, true, true, PEER_B, target));
+        assert!(!init.target_matches(true, OWN_ADDR, true, false, PEER_A, target));
+        assert!(!init.target_matches(true, OWN_ADDR, false, true, PEER_A, target));
+    }
+
+    fn alternating_rpa_peers(policy: u8, directed: bool) {
         let _guard = crate::hci::test_lock::lock();
         transport::drain_channels_for_test();
 
+        let local_irk = [0x77u8; 16];
         let irk_a = [0x21u8; 16];
         let irk_b = [0x42u8; 16];
         let rpa_a = rpa_from(&irk_a, [0x11, 0x22, 0x73]);
@@ -5136,13 +5199,13 @@ mod tests {
         let mut rl_a = vec![1];
         rl_a.extend_from_slice(&PEER_A);
         rl_a.extend_from_slice(&irk_a);
-        rl_a.extend_from_slice(&[0u8; 16]);
+        rl_a.extend_from_slice(&local_irk);
         setup_cmd(runner.soft_mut(), 0x2027, &rl_a);
 
         let mut rl_b = vec![1];
         rl_b.extend_from_slice(&PEER_B);
         rl_b.extend_from_slice(&irk_b);
-        rl_b.extend_from_slice(&[0u8; 16]);
+        rl_b.extend_from_slice(&local_irk);
         setup_cmd(runner.soft_mut(), 0x2027, &rl_b);
         setup_cmd(runner.soft_mut(), 0x202d, &[1]);
 
@@ -5153,19 +5216,25 @@ mod tests {
         fal_b.extend_from_slice(&PEER_B);
         setup_cmd(runner.soft_mut(), 0x2011, &fal_b);
 
-        // Policy 1: accept any peer in the Filter Accept List.
-        create_conn(runner.soft_mut(), 1, [0; 6]);
+        let peer = if policy == 0 { PEER_A } else { [0; 6] };
+        create_conn(runner.soft_mut(), policy, peer);
 
         let clock = FakeClock::new(0);
         let stops = Rc::new(Cell::new(0));
         let mut radio = FakeRadio::new(&clock, stops);
         radio.set_primed(true);
-        // Strictly alternating RPAs from A, B, A would thrash a 1-slot cache;
-        // a multi-entry cache retains A's resolution across B's advertisement
-        // and connects on the second A advertisement.
-        radio.push(FakeRadio::frame(adv_ind(rpa_a, true)));
-        radio.push(FakeRadio::frame(adv_ind(rpa_b, true)));
-        radio.push(FakeRadio::frame(adv_ind(rpa_a, true)));
+        // A must match again after B. Directed advertising requires both
+        // the peer resolution and the corresponding local TargetA to survive.
+        let target_a = rpa_from(&local_irk, [0x33, 0x44, 0x55]);
+        let target_b = rpa_from(&local_irk, [0x66, 0x77, 0x48]);
+        for (peer, target) in [(rpa_a, target_a), (rpa_b, target_b), (rpa_a, target_a)] {
+            let pdu = if directed {
+                adv_direct(peer, target)
+            } else {
+                adv_ind(peer, true)
+            };
+            radio.push(FakeRadio::frame(pdu));
+        }
         radio.push(FakeRadio::frame(vec![0x01, 0x00]));
 
         let mut completes = Vec::new();
@@ -5200,5 +5269,22 @@ mod tests {
             .collect();
         assert_eq!(connect_inds.len(), 1);
         assert_eq!(&connect_inds[0][8..14], &rpa_a);
+    }
+
+    #[test]
+    fn policy_1_connects_when_two_rpa_peers_alternate() {
+        alternating_rpa_peers(1, false);
+    }
+
+    #[test]
+    fn policy_0_connects_when_two_rpa_peers_alternate() {
+        alternating_rpa_peers(0, false);
+    }
+
+    #[test]
+    fn directed_rpa_peers_alternate_under_both_policies() {
+        for policy in [0, 1] {
+            alternating_rpa_peers(policy, true);
+        }
     }
 }
