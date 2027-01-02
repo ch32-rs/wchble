@@ -6,14 +6,21 @@
 
 use crate::crypto::aes::Aes128;
 
+/// Under `small-ram`, keep room for every persisted bond
+/// (`storage::bond::MAX_BONDS`) plus the zero-peer default entry Trouble uses
+/// to seed the local IRK.
 #[cfg(feature = "small-ram")]
-pub const MAX_RESOLVING_LIST: usize = 4;
+pub const MAX_RESOLVING_LIST: usize = crate::storage::bond::MAX_BONDS + 1;
 #[cfg(not(feature = "small-ram"))]
 pub const MAX_RESOLVING_LIST: usize = 8;
 #[cfg(feature = "small-ram")]
-pub const MAX_FILTER_ACCEPT_LIST: usize = 4;
+pub const MAX_FILTER_ACCEPT_LIST: usize = crate::storage::bond::MAX_BONDS;
 #[cfg(not(feature = "small-ram"))]
 pub const MAX_FILTER_ACCEPT_LIST: usize = 8;
+
+const _: () = assert!(MAX_RESOLVING_LIST >= crate::storage::bond::MAX_BONDS + 1);
+const _: () = assert!(MAX_RESOLVING_LIST <= u8::BITS as usize);
+const _: () = assert!(MAX_FILTER_ACCEPT_LIST >= crate::storage::bond::MAX_BONDS);
 /// 900 s, the default in the privacy spec.
 pub const DEFAULT_TIMEOUT_US: u32 = 900_000_000;
 
@@ -1305,6 +1312,68 @@ mod tests {
         p.fal_clear();
         assert_eq!(p.fal_len(), 0);
         assert_eq!(p.stats().flags & flags::FAL_NONEMPTY, 0);
+    }
+
+    #[test]
+    fn resolving_list_fits_local_irk_seed_and_max_bonds_peers() {
+        let mut p = Privacy::new();
+        p.add(default_entry(IRK)).unwrap();
+        for i in 0..crate::storage::bond::MAX_BONDS {
+            let mut address = [0u8; 6];
+            address[0] = i as u8 + 1;
+            p.add(ResolvingEntry {
+                peer_kind: 0,
+                peer_address: address,
+                peer_irk: [i as u8 + 1; 16],
+                local_irk: IRK,
+                privacy_mode: 1,
+            })
+            .unwrap();
+        }
+        assert_eq!(p.len(), (crate::storage::bond::MAX_BONDS + 1) as u8);
+        assert_eq!(p.local_irk(), Some(IRK));
+        let local_rpa = p.ensure_rpa([0x11, 0x22, 0x33]).unwrap();
+        assert!(p.resolve_local(local_rpa));
+        assert!(!p.resolve_local([0x11; 6]));
+        assert!(!p.resolve_local(rpa_from(&IRK2, [0x11, 0x22, 0x33])));
+
+        for i in 0..crate::storage::bond::MAX_BONDS {
+            let mut expected = [0u8; 6];
+            expected[0] = i as u8 + 1;
+            let peer_irk = [i as u8 + 1; 16];
+            let rpa = rpa_from(&peer_irk, [0x10 + i as u8, 0x22, 0x73]);
+            assert_eq!(p.resolve(rpa), Some((0, expected)));
+        }
+
+        // Fill any remaining slots (on non-small-ram builds) and verify overflow.
+        let mut next = crate::storage::bond::MAX_BONDS + 1;
+        while next < MAX_RESOLVING_LIST {
+            let mut address = [0u8; 6];
+            address[0] = next as u8 + 1;
+            p.add(ResolvingEntry {
+                peer_kind: 0,
+                peer_address: address,
+                peer_irk: [next as u8 + 1; 16],
+                local_irk: IRK,
+                privacy_mode: 1,
+            })
+            .unwrap();
+            next += 1;
+        }
+        assert_eq!(
+            p.add(ResolvingEntry {
+                peer_kind: 0,
+                peer_address: [0xff; 6],
+                peer_irk: [0xee; 16],
+                local_irk: IRK,
+                privacy_mode: 1,
+            })
+            .unwrap_err(),
+            PrivacyError::NoSpace
+        );
+
+        p.clear();
+        assert!(!p.resolve_local(local_rpa));
     }
 
     #[test]

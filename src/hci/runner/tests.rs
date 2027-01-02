@@ -986,6 +986,67 @@ fn resolving_list_commands_track_real_entries() {
 }
 
 #[test]
+fn resolving_list_sync_fits_local_irk_seed_and_max_bonds() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+
+    pollster::block_on(async {
+        inject_cmd(0x202a, &[]);
+        runner.serve_one().await;
+        expect_command_complete(0x202a, HCI_SUCCESS, &[MAX_RESOLVING_LIST as u8]);
+
+        // Trouble's full resolving-list sync installs a zero-peer seed for the
+        // local IRK before adding up to MAX_BONDS bonded peers.
+        let mut seed = [0u8; 39];
+        seed[23..39].fill(0x22);
+        inject_cmd(0x2027, &seed);
+        runner.serve_one().await;
+        expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+
+        for i in 0..crate::storage::bond::MAX_BONDS as u8 {
+            let mut add = [0u8; 39];
+            add[1..7].copy_from_slice(&[i + 1, 2, 3, 4, 5, 6]);
+            add[7..23].fill(0x10 + i);
+            add[23..39].fill(0x22);
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+
+            let mut mode = [0u8; 8];
+            mode[1..7].copy_from_slice(&[i + 1, 2, 3, 4, 5, 6]);
+            mode[7] = 1;
+            inject_cmd(0x204e, &mode);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+        }
+        assert_eq!(
+            runner.privacy_stats().list_len,
+            (crate::storage::bond::MAX_BONDS + 1) as u8
+        );
+
+        let mut next = crate::storage::bond::MAX_BONDS + 1;
+        while next < MAX_RESOLVING_LIST {
+            let mut add = [0u8; 39];
+            add[1..7].copy_from_slice(&[next as u8 + 1, 2, 3, 4, 5, 6]);
+            add[7..23].fill(0x40 + next as u8);
+            add[23..39].fill(0x22);
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            next += 1;
+        }
+        let mut overflow = [0u8; 39];
+        overflow[1..7].copy_from_slice(&[0xff, 2, 3, 4, 5, 6]);
+        overflow[7..23].fill(0x99);
+        overflow[23..39].fill(0x22);
+        inject_cmd(0x2027, &overflow);
+        runner.serve_one().await;
+        expect_command_complete(0x2027, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
+    });
+}
+
+#[test]
 fn reset_clears_privacy_state() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
