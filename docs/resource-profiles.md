@@ -1,8 +1,3 @@
----
-created_at: "2027-01-01T11:42:56+08:00"
-updated_at: "2027-01-01T21:45:25+08:00"
----
-
 # Firmware resource profiles
 
 ## Compare two linked images

@@ -1,8 +1,3 @@
----
-created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2027-01-01T22:02:09+08:00"
----
-
 # wchble
 
 Embassy-style Bluetooth Low Energy layer for WCH MCUs, consumed by

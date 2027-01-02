@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T16:53:14+08:00"
-updated_at: "2026-12-31T17:35:12+08:00"
----
-
 # CH592 HID keyboard
 
 This finite Trouble peripheral uses the shared `BleResources`,

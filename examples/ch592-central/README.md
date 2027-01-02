@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2027-01-01T00:04:35+08:00"
----
-
 # CH592 Central
 
 By default a Trouble GATT client passively scans for a [CH582M GATT peripheral](../ch582-trouble-gatt/README.md),

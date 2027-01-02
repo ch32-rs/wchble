@@ -1,8 +1,3 @@
----
-created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2027-01-02T01:33:19+08:00"
----
-
 # BLE capability parity: WCH EVT examples vs wchble
 
 Each row pairs a WCH BLE example with the corresponding wchble implementation

@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T17:55:32+08:00"
-updated_at: "2026-12-31T18:26:29+08:00"
----
-
 # CH592 extended and periodic advertiser
 
 The [shared transmitter](../ch58x-common/ext_adv.rs) configures a single
