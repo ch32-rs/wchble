@@ -6264,10 +6264,18 @@ fn central_unknown_encryption_request_releases_the_procedure() {
 // Count completed wipes on this test thread without retaining any key material.
 std::thread_local! {
     static LTK_WIPES: Cell<usize> = const { Cell::new(0) };
+    static EXPECTED_WIPE_SLOT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
 pub(super) fn record_ltk_wipe(key: &[u8; 16]) {
     assert!(key.iter().all(|&b| b == 0));
+    if let Some((start, end)) = EXPECTED_WIPE_SLOT.get() {
+        let addr = key.as_ptr().addr();
+        assert!(
+            start <= addr && addr + key.len() <= end,
+            "wiped a temporary"
+        );
+    }
     LTK_WIPES.set(LTK_WIPES.get() + 1);
 }
 
@@ -6290,8 +6298,15 @@ fn central_drops_pending_ltk_and_queued_enable_in_place() {
     h.complete();
     assert_eq!(h.exchange(1, &[]), Control::Continue);
     assert!(h.host.enable_request.is_none());
+    // Verify both wipes happen in the scheduler slot while it is still live.
+    let mut links = crate::ll::sched::LinkTable::<_, 1>::new(0);
+    let id = links.insert(CpLink::central(h.link)).unwrap();
+    let slot = links.link(id).unwrap();
+    let start = core::ptr::from_ref(slot).addr();
+    EXPECTED_WIPE_SLOT.set(Some((start, start + core::mem::size_of_val(slot))));
     let before_drop = LTK_WIPES.get();
-    drop(h.link);
+    links.discard(id).unwrap();
+    EXPECTED_WIPE_SLOT.set(None);
     assert_eq!(LTK_WIPES.get(), before_drop + 2);
 }
 
