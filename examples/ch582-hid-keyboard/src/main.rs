@@ -1170,13 +1170,17 @@ fn run_radio(
             led_state: LedState::Advertising,
             chsel,
         };
-        runner.run(
-            radio,
-            clock,
-            &mut idle_hook,
-            &mut extras,
-            PeripheralConfig::new(LOCAL_FEATURES).with_duration_us(budget),
-        )
+        // SAFETY: `radio.stop` confirms idle before DMA storage is reused; on
+        // `RadioFault` the firmware parks without reusing the buffers.
+        unsafe {
+            runner.run(
+                radio,
+                clock,
+                &mut idle_hook,
+                &mut extras,
+                PeripheralConfig::new(LOCAL_FEATURES).with_duration_us(budget),
+            )
+        }
     };
     if outcome == PeripheralOutcome::RadioFault {
         fault_park(led, clock);

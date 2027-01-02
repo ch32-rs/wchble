@@ -86,6 +86,8 @@ pub(crate) struct FakeRadio {
     /// Report a capture that never completes, to exercise the capture timeout.
     stall_capture: bool,
     stop_ok: bool,
+    /// Per-call `stop` results consumed before falling back to `stop_ok`.
+    stop_results: VecDeque<bool>,
     /// `finish_rx` leaves the engine running, as a primed backend does.
     primed: bool,
     stops: Rc<Cell<u32>>,
@@ -125,6 +127,7 @@ impl FakeRadio {
             response_unconfirmed: None,
             stall_capture: false,
             stop_ok: true,
+            stop_results: VecDeque::new(),
             primed: false,
             stops,
             channel: 0,
@@ -143,6 +146,10 @@ impl FakeRadio {
     /// Makes the next `stop` calls report an unconfirmed idle.
     pub(crate) fn set_stop_ok(&mut self, ok: bool) {
         self.stop_ok = ok;
+    }
+    /// Script one `stop` result, consumed in order before `stop_ok`.
+    pub(crate) fn push_stop_result(&mut self, ok: bool) {
+        self.stop_results.push_back(ok);
     }
     /// Leave the engine running after RX, as a primed response does.
     pub(crate) fn set_primed(&mut self, primed: bool) {
@@ -294,7 +301,7 @@ impl LinkRadio for FakeRadio {
         self.destination = None;
         self.last_stop_us = self.clock.now();
         self.stops.set(self.stops.get() + 1);
-        self.stop_ok
+        self.stop_results.pop_front().unwrap_or(self.stop_ok)
     }
     unsafe fn respond<T: InstantUs>(
         &mut self,

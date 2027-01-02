@@ -491,13 +491,17 @@ fn main() -> ! {
     };
     stat(0, 2);
     let start = clock.now_us();
-    let outcome = runner.run(
-        &mut radio,
-        &clock,
-        &mut idle,
-        &mut Extras,
-        PeripheralConfig::new(LOCAL_FEATURES).with_duration_us(RUN_SECONDS * 1_000_000),
-    );
+    // SAFETY: `radio.stop` confirms idle before DMA storage is reused; the
+    // firmware never re-enters the runner after a fault.
+    let outcome = unsafe {
+        runner.run(
+            &mut radio,
+            &clock,
+            &mut idle,
+            &mut Extras,
+            PeripheralConfig::new(LOCAL_FEATURES).with_duration_us(RUN_SECONDS * 1_000_000),
+        )
+    };
     stat(73, clock.now_us().wrapping_sub(start));
     stat(
         0,

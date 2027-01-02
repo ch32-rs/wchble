@@ -1226,17 +1226,21 @@ fn main() -> ! {
             att_store: &mut att_store,
             chsel,
         };
-        runner.run(
-            &mut radio,
-            &clock,
-            &mut idle_hook,
-            &mut extras,
-            PeripheralConfig::new(LOCAL_FEATURES)
-                .with_duration_us(budget)
-                .with_terminate_before_budget(false)
-                .with_adv_jitter_us(0)
-                .with_disabled_idle_us(3_000),
-        )
+        // SAFETY: `radio.stop` confirms idle before DMA storage is reused; on
+        // `RadioFault` the firmware parks without reusing the buffers.
+        unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle_hook,
+                &mut extras,
+                PeripheralConfig::new(LOCAL_FEATURES)
+                    .with_duration_us(budget)
+                    .with_terminate_before_budget(false)
+                    .with_adv_jitter_us(0)
+                    .with_disabled_idle_us(3_000),
+            )
+        }
     };
     if outcome == PeripheralOutcome::RadioFault {
         park();
