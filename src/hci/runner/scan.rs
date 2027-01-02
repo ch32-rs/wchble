@@ -89,7 +89,10 @@ impl SoftRunner {
         )
     }
 
-    pub(crate) fn directed_target_matches(
+    /// Check a directed TargetA against the selected public (0) or random (1)
+    /// local address, including resolution with the advertiser's local IRK.
+    /// Call after stopping RX, as resolution can require AES.
+    pub fn directed_target_matches(
         &self,
         own_addr_type: u8,
         rx_add: bool,
@@ -144,7 +147,7 @@ impl SoftRunner {
         }
         let event_type = match pdu.pdu_type() {
             ll_scan::PduType::AdvInd => 0x00,
-            ll_scan::PduType::AdvDirectInd => 0x01,
+            ll_scan::PduType::AdvDirectInd if pdu.payload().len() == 12 => 0x01,
             ll_scan::PduType::AdvScanInd => 0x02,
             ll_scan::PduType::AdvNonconnInd => 0x03,
             ll_scan::PduType::ScanRsp => 0x04,

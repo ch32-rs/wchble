@@ -147,9 +147,17 @@ fn record_peer_diag(connection: &Connection<'_, DefaultPacketPool>, target: Opti
     diag_put(9, 0x5044_5232);
 }
 
+#[derive(Clone, Copy)]
+struct ScanMatch {
+    target: Address,
+    // The accept list may need an identity, but PEER_DIAG needs the original RPA.
+    #[cfg(feature = "hogp")]
+    reported: Address,
+}
+
 struct TargetScan<'a> {
     stats: &'a HostStats,
-    found: Cell<Option<Address>>,
+    found: Cell<Option<ScanMatch>>,
     /// Which fixture the current scan window is looking for.
     target_index: Cell<usize>,
     /// Bonded peer IRKs: a rotating RPA still identifies the peer (C3).
@@ -165,6 +173,25 @@ impl EventHandler for TargetScan<'_> {
             .unwrap_or(TARGET_NAME);
         while let Some(Ok(report)) = reports.next() {
             self.stats.inc(host::STAT_OTHER);
+            if report.event_kind == bt_hci::param::LeAdvEventKind::AdvDirectInd {
+                // A directed report has no name or service UUID. Only a
+                // bonded peer may wake this client, including via a raw RPA.
+                #[cfg(feature = "secure")]
+                if self.found.get().is_none() {
+                    if let Some((kind, address)) = crate::reconnect::directed_identity(
+                        report.addr_kind.as_raw(),
+                        report.addr.into_inner(),
+                        crate::bond::boot_bonds(),
+                    ) {
+                        self.found.set(Some(ScanMatch {
+                            target: Address::new(AddrKind::new(kind), BdAddr::new(address)),
+                            #[cfg(feature = "hogp")]
+                            reported: Address::new(report.addr_kind, report.addr),
+                        }));
+                    }
+                }
+                continue;
+            }
             let mut matched = AdStructure::decode(report.data).any(|ad| {
                 matches!(
                     ad,
@@ -213,8 +240,12 @@ impl EventHandler for TargetScan<'_> {
                     }
                 }
                 if self.found.get().is_none() {
-                    self.found
-                        .set(Some(Address::new(report.addr_kind, report.addr)));
+                    let address = Address::new(report.addr_kind, report.addr);
+                    self.found.set(Some(ScanMatch {
+                        target: address,
+                        #[cfg(feature = "hogp")]
+                        reported: address,
+                    }));
                 }
             }
         }
@@ -580,7 +611,7 @@ async fn connect_target<'d>(
     })
     .await;
     session.stop().await;
-    let mut target = found.map_err(|_| 3u32)?.ok_or(3u32)?;
+    let mut target = found.map_err(|_| 3u32)?.ok_or(3u32)?.target;
     // BondLost dropped the bonded rewrite; without the identity here, a
     // mid-scan RPA rotation strands the initiator on a stale target.
     #[cfg(feature = "secure")]
@@ -678,7 +709,7 @@ async fn central_cycle(
         };
         stats.inc(host::STAT_CONNECTIONS);
         #[cfg(feature = "hogp")]
-        record_peer_diag(&connection, scan.found.get());
+        record_peer_diag(&connection, scan.found.get().map(|m| m.reported));
         #[cfg(feature = "secure")]
         PAIRING_WINDOW.store(true, Ordering::Relaxed);
         // `bondable` only sets the Bonding flag if pairing has to restart; a

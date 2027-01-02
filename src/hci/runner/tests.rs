@@ -1530,6 +1530,12 @@ fn directed_adv_is_reported_only_when_targeted() {
     assert_eq!(payload[4], 0x01); // ADV_DIRECT_IND
     assert_eq!(payload[12], 0, "directed reports carry no data");
 
+    // Both addresses fit, but directed advertising cannot carry extra data.
+    let mut oversized = [0; 15];
+    oversized[..14].copy_from_slice(&dma);
+    oversized[1] = 13;
+    assert!(!runner.push_adv_report(&ll_scan::Pdu::parse(&oversized, true).unwrap(), -40));
+
     // Another target address is not this scanner.
     dma[13] = 0x22;
     assert!(!runner.push_adv_report(&ll_scan::Pdu::parse(&dma, true).unwrap(), -40));
@@ -2503,6 +2509,175 @@ fn scan_reports_exclude_adv_a_and_encode_rssi() {
 
 #[path = "../../../examples/ch58x-common/initiate.rs"]
 mod ch585_initiate;
+
+#[path = "../../../examples/ch585-trouble-gatt/src/reconnect.rs"]
+mod ch585_reconnect;
+
+#[test]
+fn ch585_cp_directed_report_selects_only_a_known_bond_without_ad_data() {
+    use crate::storage::bond::PersistedBond;
+    use ch585_reconnect::directed_identity;
+
+    let mut bond = PersistedBond::empty();
+    let peer = [1, 2, 3, 4, 5, 0xc6];
+    bond.address = [0xc6, 5, 4, 3, 2, 1];
+    for kind in [0, 1] {
+        bond.address_kind = kind;
+        bond.is_bonded = false;
+        assert_eq!(directed_identity(kind, peer, &[bond]), None);
+        bond.is_bonded = true;
+        for reported in [kind, kind + 2] {
+            assert_eq!(
+                directed_identity(reported, peer, &[bond]),
+                Some((kind, peer))
+            );
+            assert_eq!(directed_identity(reported ^ 1, peer, &[bond]), None);
+            assert_eq!(directed_identity(reported, [0xc3; 6], &[bond]), None);
+        }
+    }
+}
+
+#[test]
+fn ch585_cp_directed_report_resolves_only_bonded_peer_irks() {
+    use crate::ll::privacy::rpa_from;
+    use crate::storage::bond::PersistedBond;
+    use ch585_reconnect::directed_identity;
+
+    let mut record = PersistedBond::empty();
+    let irk = [0x37; 16];
+    let rpa = rpa_from(&irk, [1, 2, 0x43]);
+    record.address_kind = 1;
+    record.address = [0xc1, 2, 3, 4, 5, 6];
+    record.irk = Some(irk);
+    assert_eq!(directed_identity(1, rpa, &[record]), None);
+    record.is_bonded = true;
+    assert_eq!(directed_identity(0, rpa, &[record]), None);
+    assert_eq!(
+        directed_identity(1, rpa, &[record]),
+        Some((1, [6, 5, 4, 3, 2, 0xc1]))
+    );
+    record.irk = Some([0x38; 16]);
+    assert_eq!(directed_identity(1, rpa, &[record]), None);
+}
+
+fn ch585_directed(header: u8, peer: [u8; 6], target: [u8; 6]) -> [u8; 14] {
+    let mut frame = [0; 14];
+    frame[0] = header | 0x01;
+    frame[1] = 12;
+    frame[2..8].copy_from_slice(&peer);
+    frame[8..].copy_from_slice(&target);
+    frame
+}
+
+#[test]
+fn ch585_directed_wakeup_checks_both_addresses_before_patching_connect_ind() {
+    let _guard = test_lock();
+    let own = [0xc1; 6];
+    let peer = [0xc2; 6];
+    let other = [0xc3; 6];
+    for policy in [0, 1] {
+        for own_random in [false, true] {
+            let mut soft = SoftRunner::new();
+            soft.set_random_addr(own);
+            soft.set_bd_addr(own);
+            soft.privacy.fal_add(1, peer).unwrap();
+            let mut cmd = create_params(if policy == 0 { peer } else { other });
+            cmd[4] = policy;
+            cmd[12] = u8::from(own_random);
+            assert_eq!(soft.create_connection(&cmd), HCI_SUCCESS);
+            let mut targets = ch585_initiate::Targets::new(&soft, &soft.pending_connect().unwrap());
+            let mut params = crate::ll::link::tests::params();
+            let mut ind = [0; 36];
+            params.build_connect_ind(&mut ind, own, own_random).unwrap();
+            let original = (ind, params);
+            let header = 0x60 | (cmd[12] << 7);
+            let valid = ch585_directed(header, peer, own);
+            let mut malformed = valid;
+            malformed[1] = 11;
+            let mut oversized = [0; 15];
+            oversized[..14].copy_from_slice(&valid);
+            oversized[1] = 13;
+            for bad in [
+                &ch585_directed(header, other, own)[..],
+                &ch585_directed(header, peer, other),
+                &ch585_directed(header ^ 0x80, peer, own),
+                &ch585_directed(header ^ 0x40, peer, own),
+                &valid[..13],
+                &malformed,
+                &oversized,
+            ] {
+                targets.observe(&mut soft, bad, |_| None);
+                assert!(!targets.select(bad, &mut ind, &mut params));
+                assert_eq!((ind, params), original);
+            }
+            assert!(targets.select(&valid, &mut ind, &mut params));
+            assert_eq!(ind[2..8], own);
+            assert_eq!(ind[8..14], peer);
+            assert_eq!(ind[0] & 0xe0, 0xa0 | (cmd[12] << 6));
+            assert!(params.peer_random && params.chsel);
+            assert_eq!(params.peer_addr, peer);
+        }
+    }
+}
+
+#[test]
+fn ch585_directed_wakeup_pairs_local_rpa_with_the_accepted_advertiser() {
+    use crate::ll::privacy::{rpa_from, ResolvingEntry};
+    let _guard = test_lock();
+    let mut soft = SoftRunner::new();
+    let own = [0xc1; 6];
+    let peer = [0xc2; 6];
+    let other = [0xc3; 6];
+    soft.set_random_addr(own);
+    for (identity, irk, local) in [(peer, 0x11, 0x33), (other, 0x22, 0)] {
+        soft.privacy
+            .add(ResolvingEntry {
+                peer_kind: 1,
+                peer_address: identity,
+                peer_irk: [irk; 16],
+                local_irk: [local; 16],
+                privacy_mode: 0,
+            })
+            .unwrap();
+        soft.privacy.fal_add(1, identity).unwrap();
+    }
+    soft.privacy.set_enabled(true);
+    let current = rpa_from(&[0x11; 16], [1, 2, 0x43]);
+    let another = rpa_from(&[0x22; 16], [3, 4, 0x45]);
+    let target = rpa_from(&[0x33; 16], [5, 6, 0x47]);
+    let wrong = rpa_from(&[0x44; 16], [5, 6, 0x47]);
+    let mut cmd = create_params(other);
+    cmd[4] = 1;
+    assert_eq!(soft.create_connection(&cmd), HCI_SUCCESS);
+    let mut targets = ch585_initiate::Targets::new(&soft, &soft.pending_connect().unwrap());
+    let mut params = crate::ll::link::tests::params();
+    let mut ind = [0; 36];
+    params.build_connect_ind(&mut ind, own, true).unwrap();
+    let valid = ch585_directed(0xc0, current, target);
+    assert!(!targets.select(&valid, &mut ind, &mut params));
+    targets.observe(&mut soft, &valid, |_| None);
+    for bad in [
+        ch585_directed(0xc0, peer, target),
+        ch585_directed(0xc0, current, wrong),
+        ch585_directed(0x40, current, target),
+        ch585_directed(0xc0, another, target),
+        ch585_directed(0x80, current, target),
+    ] {
+        targets.observe(&mut soft, &bad, |_| None);
+        assert!(!targets.select(&bad, &mut ind, &mut params));
+    }
+    assert!(targets.select(&valid, &mut ind, &mut params));
+    assert_eq!(targets.resolved_identity(&params), Some((1, peer)));
+    assert_eq!(ind[2..8], own);
+    assert_eq!(ind[8..14], current);
+    let rotated = rpa_from(&[0x11; 16], [7, 8, 0x49]);
+    let next = ch585_directed(0xc0, rotated, target);
+    assert!(!targets.select(&next, &mut ind, &mut params));
+    targets.observe(&mut soft, &next, |_| None);
+    assert!(!targets.select(&valid, &mut ind, &mut params));
+    assert!(targets.select(&next, &mut ind, &mut params));
+    assert_eq!(ind[8..14], rotated);
+}
 
 #[test]
 fn ch585_standalone_and_cp_initiate_from_a_resolved_report_after_rpa_rotation() {
