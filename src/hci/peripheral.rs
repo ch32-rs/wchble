@@ -306,6 +306,10 @@ pub trait IdleHook {
     fn on_adv_tick(&mut self, _soft: &mut SoftRunner) {}
 
     /// Called after a connection closes and its session has been dropped.
+    ///
+    /// Also called for a budget-finished one-shot session
+    /// (`with_terminate_before_budget(false)`), after the final stop confirms
+    /// idle; the Host-facing link may still be connected in that case.
     #[inline(always)]
     fn after_close(&mut self, _soft: &mut SoftRunner) {}
 
@@ -459,11 +463,13 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
     /// Run the BLE peripheral advertising and connection loop.
     ///
     /// A finite `duration_us` bounds one run. With
-    /// [`PeripheralConfig::with_terminate_before_budget`] enabled, a connection
-    /// still open at the budget is closed with `LL_TERMINATE_IND`. With it
-    /// disabled, an open connection is a one-shot run: the session is dropped
-    /// after the final stop and the Host-facing link is left as it was, so
-    /// another `run` cannot resume it.
+    /// [`PeripheralConfig::with_terminate_before_budget`] enabled, the runner
+    /// tries to close a connection still open at the budget first
+    /// (`LL_TERMINATE_IND` when a link can send it, otherwise a local close),
+    /// so the actual exit may run past the budget. With it disabled, an open
+    /// connection is a one-shot run: the session is dropped after the final
+    /// stop and the Host-facing link is left as it was, so another `run`
+    /// cannot resume it.
     ///
     /// # Safety
     ///
