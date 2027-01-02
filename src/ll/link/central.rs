@@ -210,10 +210,9 @@ impl<E: AesEngine> CentralLink<E> {
         self.pending_ltk = None;
     }
 
-    fn take_pending_ltk(&mut self) -> Option<[u8; 16]> {
-        let ltk = self.pending_ltk;
-        self.clear_pending_ltk();
-        ltk
+    #[cfg(test)]
+    pub(super) fn has_pending_ltk(&self) -> bool {
+        self.pending_ltk.is_some()
     }
 
     fn clear_pending_enable(&mut self) {
@@ -742,10 +741,12 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
     // the LTK provided in HCI LE_Enable_Encryption (Core 5.4 Vol 4 Part E §7.8.24).
     if l.enc_rsp_seen && l.enc.is_none() {
         l.enc_rsp_seen = false;
-        let prepared = l.take_pending_ltk().and_then(|mut ltk| {
-            let session = l.start.session(&ltk).ok();
-            zeroize_key(&mut ltk);
-            let session = session?;
+        let session = l
+            .pending_ltk
+            .as_ref()
+            .and_then(|ltk| l.start.session(ltk).ok());
+        l.clear_pending_ltk();
+        let prepared = session.and_then(|session| {
             let engine = host.new_aes(session.key());
             let mut enc = Encryption::new(session, crate::ll::enc::EncRole::Central, engine);
             l.start.prepare_start_rsp(&mut enc).ok()?;
@@ -765,7 +766,7 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
     if l.pending_enable.is_none() {
         l.pending_enable = host.take_encryption_request();
     }
-    if let Some(request) = l.pending_enable {
+    if let Some(request) = l.pending_enable.as_ref() {
         if !l.complete_sent {
             l.clear_pending_enable();
             l.enc_change = Some((0x0c, 0));
@@ -778,7 +779,6 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
             l.clear_pending_enable();
             l.enc_change = Some((0x11, 0));
         } else if l.start.is_idle() && l.link_idle() {
-            l.clear_pending_enable();
             host.fill_random(&mut l.enc_random);
             let mut skdm = [0; 8];
             skdm.copy_from_slice(&l.enc_random[..8]);
@@ -786,12 +786,15 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
             ivm.copy_from_slice(&l.enc_random[8..]);
             match l.start.begin(request.rand, request.ediv, skdm, ivm) {
                 Ok(pdu) => {
+                    // Copy directly between the two slots, then wipe the source.
                     l.pending_ltk = Some(request.ltk);
+                    l.clear_pending_enable();
                     l.link.queue(3, pdu.as_bytes()).expect("LL_ENC_REQ fits");
                     l.control.control_queued(0x03, now);
                     host.sec_inc(SEC_ENC_REQ);
                 }
                 Err(_) => {
+                    l.clear_pending_enable();
                     l.clear_pending_ltk();
                     host.sec_error(0x1e);
                     l.enc_change = Some((0x1e, 0));
@@ -1518,6 +1521,8 @@ pub(super) fn zeroize_key(key: &mut [u8; 16]) {
         unsafe { core::ptr::write_volatile(byte, 0) };
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    super::tests::record_ltk_wipe(key);
 }
 
 impl<E: AesEngine> Drop for CentralLink<E> {

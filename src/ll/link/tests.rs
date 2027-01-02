@@ -6261,6 +6261,40 @@ fn central_unknown_encryption_request_releases_the_procedure() {
     assert_eq!(h.host.enc_changes, [(1, 0x1a, 0)]);
 }
 
+// Count completed wipes on this test thread without retaining any key material.
+std::thread_local! {
+    static LTK_WIPES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn record_ltk_wipe(key: &[u8; 16]) {
+    assert!(key.iter().all(|&b| b == 0));
+    LTK_WIPES.set(LTK_WIPES.get() + 1);
+}
+
+#[test]
+fn central_drops_pending_ltk_and_queued_enable_in_place() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+
+    let before = LTK_WIPES.get();
+    h.host.enable_request = Some(enable_request());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.link.has_pending_ltk());
+    assert_eq!(LTK_WIPES.get(), before + 1, "consumed enable request");
+
+    // The first procedure still owns the link, so the second request waits.
+    h.host.enable_request = Some(enable_request());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.host.enable_request.is_none());
+    let before_drop = LTK_WIPES.get();
+    drop(h.link);
+    assert_eq!(LTK_WIPES.get(), before_drop + 2);
+}
+
 #[test]
 fn central_reject_ind_clears_pending_ltk_and_allows_retry() {
     let mut h = CentralHarness::new_encrypted_at(0);
@@ -6274,8 +6308,12 @@ fn central_reject_ind_clears_pending_ltk_and_allows_retry() {
     h.host.enable_request = Some(req_a);
     h.complete();
     assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.link.has_pending_ltk());
     h.complete();
+    let before = LTK_WIPES.get();
     assert_eq!(h.exchange(3, &[0x0d, 0x06]), Control::Continue);
+    assert!(!h.link.has_pending_ltk());
+    assert_eq!(LTK_WIPES.get(), before + 1);
     assert_eq!(h.link.procedure_deadline_us(), None);
     assert_eq!(h.host.enc_changes, [(1, 0x06, 0)]);
 
@@ -6294,7 +6332,11 @@ fn central_reject_ind_clears_pending_ltk_and_allows_retry() {
     enc_rsp[1..9].copy_from_slice(&SKDS);
     enc_rsp[9..13].copy_from_slice(&IVS);
     h.complete();
+    assert!(h.link.has_pending_ltk());
+    let before = LTK_WIPES.get();
     assert_eq!(h.exchange(3, &enc_rsp), Control::Continue);
+    assert!(!h.link.has_pending_ltk());
+    assert_eq!(LTK_WIPES.get(), before + 1);
     let enc_req = h.radio.sent.last().unwrap().clone();
     let skdm: [u8; 8] = enc_req[13..21].try_into().unwrap();
     let ivm: [u8; 4] = enc_req[21..25].try_into().unwrap();
