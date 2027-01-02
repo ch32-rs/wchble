@@ -67,6 +67,13 @@ struct SlotRecord {
     initial_key: LinkKey,
 }
 
+struct PendingConnection {
+    params: ConnectParams,
+    peer_identity: Option<(u8, [u8; 6])>,
+    connect_done: u32,
+    local_features: [u8; 8],
+}
+
 struct RunnerState<const N: usize> {
     slots: [Option<SlotRecord>; N],
     bg_work: Option<(WorkId, u32)>,
@@ -99,7 +106,7 @@ struct RunnerState<const N: usize> {
     /// Submitted `CONNECT_IND` whose trailing `radio.stop()` failed; resolved on
     /// `recover_quiescent` (continuing establishment if still viable or failing
     /// once with `0x3e`) so one Host request never transmits a second `CONNECT_IND`.
-    pending_connect_after_fault: Option<(ConnectParams, u32, [u8; 8])>,
+    pending_connect_after_fault: Option<PendingConnection>,
 }
 
 impl<const N: usize> RunnerState<N> {
@@ -119,6 +126,29 @@ impl<const N: usize> RunnerState<N> {
             stop_unconfirmed: false,
             pending_retire: None,
             pending_connect_after_fault: None,
+        }
+    }
+
+    // Freeze the resolution that selected this AdvA before dropping the
+    // initiator. A stop fault can delay link creation until recovery.
+    fn finish_initiation(
+        &mut self,
+        params: ConnectParams,
+        connect_done: u32,
+        local_features: [u8; 8],
+    ) -> PendingConnection {
+        let peer_identity = self.initiator.as_ref().and_then(|init| {
+            init.resolved.iter().find_map(|&(rpa, kind, identity)| {
+                (params.peer_random && params.peer_addr == rpa).then_some((kind, identity))
+            })
+        });
+        self.initiator = None;
+        self.scan_window_elapsed_us = 0;
+        PendingConnection {
+            params,
+            peer_identity,
+            connect_done,
+            local_features,
         }
     }
 }
@@ -450,20 +480,11 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
             state.need_host_idle = false;
         }
         reconcile_clock_gap_quiescent(links, soft, state, now);
-        if let Some((params, connect_done, local_features)) =
-            state.pending_connect_after_fault.take()
-        {
-            let establish_limit_us = u32::from(params.interval) * 1250 * 6;
+        if let Some(pending) = state.pending_connect_after_fault.take() {
+            let establish_limit_us = u32::from(pending.params.interval) * 1250 * 6;
+            let connect_done = pending.connect_done;
             if now.wrapping_sub(connect_done) < establish_limit_us && links.len() < N {
-                open_central_link(
-                    links,
-                    soft,
-                    &mut state.slots,
-                    params,
-                    connect_done,
-                    now,
-                    local_features,
-                );
+                open_central_link(links, soft, &mut state.slots, pending, now);
             } else {
                 let status = if now.wrapping_sub(connect_done) < establish_limit_us {
                     0x09
@@ -918,27 +939,23 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                             return CentralOutcome::RadioFault;
                         }
                         ScanResult::ConnectStopUnconfirmed(params, connect_done) => {
-                            state.initiator = None;
-                            state.scan_window_elapsed_us = 0;
+                            state.pending_connect_after_fault = Some(state.finish_initiation(
+                                params,
+                                connect_done,
+                                config.local_features,
+                            ));
                             soft.clear_pending_connect();
-                            state.pending_connect_after_fault =
-                                Some((params, connect_done, config.local_features));
                             mark_stop_unconfirmed(state, soft, None);
                             state.last_clock_us = Some(idle_at);
                             return CentralOutcome::RadioFault;
                         }
                         ScanResult::Connect(params, connect_done) => {
-                            state.initiator = None;
-                            state.scan_window_elapsed_us = 0;
-                            open_central_link(
-                                links,
-                                soft,
-                                &mut state.slots,
+                            let pending = state.finish_initiation(
                                 params,
                                 connect_done,
-                                idle_at,
                                 config.local_features,
                             );
+                            open_central_link(links, soft, &mut state.slots, pending, idle_at);
                             soft.clear_pending_connect();
                             state.next_scan =
                                 Some((idle_at.wrapping_add(SCAN_IDLE_US), SCAN_IDLE_US));
@@ -1325,12 +1342,12 @@ fn open_central_link<A: AesFromKey, const N: usize>(
     links: &mut LinkTable<CentralLink<A>, N>,
     soft: &mut SoftRunner,
     slots: &mut [Option<SlotRecord>; N],
-    params: ConnectParams,
-    connect_done: u32,
+    pending: PendingConnection,
     now: u32,
-    local_features: [u8; 8],
 ) {
-    let mut central = CentralLink::new(params, connect_done, now, local_features);
+    let params = pending.params;
+    let mut central = CentralLink::new(params, pending.connect_done, now, pending.local_features);
+    central.set_peer_identity(pending.peer_identity);
     if let Some((octets, time)) = soft.suggested_data_length_explicit() {
         central.set_suggested_data_length(octets, time);
     }
@@ -5499,5 +5516,90 @@ mod tests {
             saw_report,
             "expected a fresh passive scan after link closure"
         );
+    }
+
+    #[test]
+    fn resolved_scan_report_survives_rpa_rotation_through_connection_complete() {
+        let _guard = crate::hci::test_lock::lock();
+        for kind in [0, 1] {
+            transport::drain_channels_for_test();
+            let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+            let (_ctrl, mut runner) = central(CentralResources::init_in_place(&mut slot));
+            let soft = runner.soft_mut();
+            setup_cmd(soft, 0x2001, &0x21fu64.to_le_bytes());
+            setup_cmd(soft, 0x2005, &OWN_ADDR);
+            for (k, irk) in [(kind, 0x21), (kind ^ 1, 0x42)] {
+                let mut rl = vec![k];
+                rl.extend_from_slice(&PEER_A);
+                rl.extend_from_slice(&[irk; 16]);
+                rl.extend_from_slice(&[0; 16]);
+                setup_cmd(soft, 0x2027, &rl);
+            }
+            setup_cmd(soft, 0x202d, &[1]);
+            setup_cmd(soft, 0x200b, &[0, 16, 0, 16, 0, 1, 0]);
+            setup_cmd(soft, 0x200c, &[1, 1]);
+            let old = rpa_from(&[0x21; 16], [1, 2, 0x43]);
+            let current = rpa_from(&[0x21; 16], [3, 4, 0x45]);
+            let other = rpa_from(&[0x42; 16], [5, 6, 0x47]);
+            let pdu = adv_ind(old, true);
+            assert!(soft.push_adv_report(&ll_scan::Pdu::parse(&pdu, true).unwrap(), -45));
+            soft.pump_once();
+            let report = transport::try_receive_controller_packet().unwrap();
+            let b = report.payload();
+            assert_eq!(b[5], kind + 2);
+            assert_eq!(b[6..12], PEER_A);
+            setup_cmd(soft, 0x200c, &[0, 0]);
+            let mut cmd_data = [
+                16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 80, 0, 80, 0, 0, 0, 40, 0, 0, 0, 0, 0,
+            ];
+            cmd_data[5..12].copy_from_slice(&b[5..12]);
+            setup_cmd(soft, 0x200d, &cmd_data);
+            assert!(soft.pending_connect().is_some());
+            let clock = FakeClock::new(0);
+            let mut radio = FakeRadio::new(&clock, Rc::new(Cell::new(0)));
+            radio.set_primed(true);
+            for addr in [other, other, current, other, current] {
+                radio.push(FakeRadio::frame(adv_ind(addr, true)));
+            }
+            radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+            let mut events = Vec::new();
+            let mut idle = StepIdle {
+                clock: clock.clone(),
+                step: |_: &mut SoftRunner| {
+                    while let Some(pkt) = transport::try_receive_controller_packet() {
+                        let b = pkt.payload();
+                        if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x0a {
+                            events.push(b.to_vec());
+                        }
+                    }
+                },
+            };
+            let outcome = unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut idle,
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(80_000),
+                )
+            };
+            assert_eq!(outcome, CentralOutcome::BudgetElapsed);
+            let sent = radio
+                .sent
+                .iter()
+                .filter(|v| v.len() == CONNECT_IND_LEN)
+                .collect::<Vec<_>>();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0][8..14], current);
+            assert_ne!(sent[0][0] & 0x80, 0);
+            assert!(runner.soft().bridge_slot(0).is_connected());
+            assert_eq!(events.len(), 1);
+            let ev = &events[0];
+            assert_eq!(ev[3], 0);
+            assert_eq!(ev[7], kind + 2);
+            assert_eq!(ev[8..14], PEER_A);
+            assert_eq!(ev[14..20], [0; 6]);
+            assert_eq!(ev[20..26], current);
+        }
     }
 }

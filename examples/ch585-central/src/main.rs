@@ -37,6 +37,7 @@ use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use portable_atomic as _;
 
 mod host;
+#[path = "../../ch58x-common/initiate.rs"]
 mod initiate;
 
 #[cfg(feature = "tx-probe")]
@@ -548,13 +549,15 @@ struct Session {
     terminate_requested: Option<u8>,
     began: u32,
     complete_sent: bool,
+    peer_identity: Option<(u8, [u8; 6])>,
     /// Negotiated `(tx octets, tx time, rx octets, rx time)` already exported
     /// through `LE Data Length Change`.
     dl_reported: Option<(u16, u16, u16, u16)>,
 }
 
 impl Session {
-    fn new(params: ConnectParams, connect_end_us: u32, now: u32) -> Self {
+    fn new(initiator: &Initiator, connect_end_us: u32, now: u32) -> Self {
+        let params = initiator.params;
         let conn = CentralConnection::new(params, connect_end_us)
             .with_first_event_bias_us(u32::from(WIN_SIZE) * 625);
         Self {
@@ -572,6 +575,7 @@ impl Session {
             terminate_requested: None,
             began: now,
             complete_sent: false,
+            peer_identity: initiator.targets.resolved_identity(&params),
             dl_reported: None,
         }
     }
@@ -820,9 +824,9 @@ fn connection_event(
                 latency: p.latency,
                 supervision_timeout: p.timeout,
                 master_clock_accuracy: p.sca,
-                peer_rpa: None,
+                peer_rpa: s.peer_identity.map(|_| p.peer_addr),
                 local_rpa: None,
-                peer_identity: None,
+                peer_identity: s.peer_identity,
             };
             if bridge.connected(info).is_err() {
                 inc(59);
@@ -1073,7 +1077,7 @@ fn start_connection(
         55,
         u32::from(params.win_size) | (u32::from(params.win_offset) << 8),
     );
-    let mut session = Session::new(params, connect_done_us, clock.now_us());
+    let mut session = Session::new(initiator, connect_done_us, clock.now_us());
     if let Some((octets, time)) = soft.suggested_data_length_explicit() {
         session.control.data_length.set_suggested_tx(octets, time);
     }
@@ -1392,7 +1396,7 @@ fn main() -> ! {
                     inc(12);
                     put(62, get(62) | (1 << (channel - 37)));
                 } else if let Some(init) = initiator.as_mut() {
-                    init.targets.observe(&mut soft, &rx.0[..packet.len]);
+                    init.targets.observe(&mut soft, &rx.0[..packet.len], |_| None);
                 }
                 if let (Some(init), Some(connect_done)) =
                     (initiator.as_ref(), packet.connect_done)

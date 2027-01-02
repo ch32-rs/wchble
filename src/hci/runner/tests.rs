@@ -2501,11 +2501,11 @@ fn scan_reports_exclude_adv_a_and_encode_rssi() {
     assert_eq!(payload[24], (-42i8) as u8);
 }
 
-#[path = "../../../examples/ch585-central/src/initiate.rs"]
+#[path = "../../../examples/ch58x-common/initiate.rs"]
 mod ch585_initiate;
 
 #[test]
-fn ch585_initiates_from_a_resolved_report_after_rpa_rotation() {
+fn ch585_standalone_and_cp_initiate_from_a_resolved_report_after_rpa_rotation() {
     use crate::ll::privacy::rpa_from;
 
     let _guard = test_lock();
@@ -2577,7 +2577,7 @@ fn ch585_initiates_from_a_resolved_report_after_rpa_rotation() {
         assert!(!targets.select(&raw, &mut ind, &mut params));
         for address in [current, other] {
             assert!(!targets.select(&adv(address), &mut ind, &mut params));
-            targets.observe(&mut runner, &adv(address));
+            targets.observe(&mut runner, &adv(address), |_| None);
         }
         let mut public = adv(current);
         public[0] = 0;
@@ -2588,12 +2588,13 @@ fn ch585_initiates_from_a_resolved_report_after_rpa_rotation() {
         assert_eq!(&ind[8..14], &current);
         assert_ne!(ind[0] & 0x80, 0);
         assert_eq!(params.peer_addr, current);
+        assert_eq!(targets.resolved_identity(&params), Some((kind, identity)));
         assert!(params.peer_random);
 
         // A further rotation replaces the per-peer cache, even on a retry
         // that reuses the same CONNECT_IND buffer.
         let next = rpa_from(&irk, [10, 11, 0x4c]);
-        targets.observe(&mut runner, &adv(next));
+        targets.observe(&mut runner, &adv(next), |_| None);
         assert!(!targets.select(&adv(current), &mut ind, &mut params));
         assert!(targets.select(&adv(next), &mut ind, &mut params));
         assert_eq!(&ind[8..14], &next);
@@ -2605,7 +2606,55 @@ fn ch585_initiates_from_a_resolved_report_after_rpa_rotation() {
         assert!(targets.select(&raw, &mut ind, &mut params));
         assert_eq!(&ind[8..14], &identity);
         assert_eq!(params.peer_random, kind == 1);
+        assert_eq!(targets.resolved_identity(&params), None);
     }
+}
+
+#[test]
+fn ch585_cp_bond_fallback_is_scoped_to_filtered_initiation() {
+    let _guard = test_lock();
+    let mut runner = SoftRunner::new();
+    let own = [0xc1; 6];
+    runner.set_random_addr(own);
+    let identity = [0xc2; 6];
+    runner.privacy.fal_add(1, identity).unwrap();
+    let rpa = crate::ll::privacy::rpa_from(&[0x23; 16], [4, 5, 0x46]);
+    let mut adv = [0x60, 6, 0, 0, 0, 0, 0, 0];
+    adv[2..].copy_from_slice(&rpa);
+    let mut params = crate::ll::link::tests::params();
+    let mut ind = [0; 36];
+    params.build_connect_ind(&mut ind, own, true).unwrap();
+
+    // A boot bond cannot override disabled controller resolution for a
+    // direct request, even when its identity is also on the accept list.
+    let mut command = create_params(identity);
+    command[5] = 3;
+    assert_eq!(runner.create_connection(&command), HCI_SUCCESS);
+    let mut direct = ch585_initiate::Targets::new(&runner, &runner.pending_connect().unwrap());
+    direct.observe(&mut runner, &adv, |_| panic!("unexpected bond lookup"));
+    assert!(!direct.select(&adv, &mut ind, &mut params));
+    runner.clear_pending_connect();
+
+    command[4] = 1;
+    command[6..12].fill(0);
+    assert_eq!(runner.create_connection(&command), HCI_SUCCESS);
+    let mut filtered = ch585_initiate::Targets::new(&runner, &runner.pending_connect().unwrap());
+    filtered.observe(&mut runner, &adv, |_| Some((0, identity)));
+    assert!(!filtered.select(&adv, &mut ind, &mut params));
+    filtered.observe(&mut runner, &adv, |addr| {
+        assert_eq!(addr, rpa);
+        Some((1, identity))
+    });
+    assert!(filtered.select(&adv, &mut ind, &mut params));
+    assert_eq!(ind[0] & 0xa0, 0xa0);
+    assert_eq!(ind[8..14], rpa);
+    assert_eq!(filtered.resolved_identity(&params), Some((1, identity)));
+
+    // A failed TX may reuse the same frame with a different ChSel bit.
+    adv[0] = 0x40;
+    assert!(filtered.select(&adv, &mut ind, &mut params));
+    assert_eq!(ind[0] & 0xa0, 0x80);
+    assert!(!params.chsel);
 }
 
 #[test]
