@@ -48,6 +48,26 @@ macro_rules! ch58x_common {
                 }
             }
 
+            // A stale command may still own DMA storage. Confirm idle before
+            // touching the bounce buffer or handing a new pointer to the LLE.
+            #[inline(always)]
+            fn prepare_basic_tx(
+                &mut self,
+                frame: &[u8],
+                cmd: u32,
+                stop: impl FnOnce(&mut Self) -> bool,
+            ) -> Result<*const u8> {
+                if cmd & 3 != 0 && !stop(self) {
+                    return Err(Error::Busy);
+                }
+                if frame.as_ptr() as usize & 3 == 0 {
+                    Ok(frame.as_ptr())
+                } else {
+                    self.tx_bounce.0[..frame.len()].copy_from_slice(frame);
+                    Ok(self.tx_bounce.0.as_ptr())
+                }
+            }
+
             fn apply_aa_crc(&self) {
                 unsafe {
                     regs::write(BB_BASE, bb::ACCESSADDR, self.access_address);
@@ -470,6 +490,35 @@ macro_rules! ch58x_common {
             }
 
             $($link)*
+        }
+
+        #[cfg(all(test, not(target_arch = "riscv32")))]
+        #[test]
+        fn basic_tx_requires_idle_before_dma_reuse() {
+            extern crate std;
+            use std::boxed::Box;
+            let scratch = Box::leak(Box::new(DmaBuf::<RX_DMA_MIN>::zeroed()));
+            let mut radio = <$ty>::from_scratch(&mut scratch.0);
+            let buf = DmaBuf([0, 1, 1, 42]);
+            let unaligned = &buf.0[1..];
+            radio.tx_bounce.0.fill(0xa5);
+            for cmd in [1, 2, 3, 10] {
+                for frame in [&buf.0[..3], unaligned] {
+                    assert_eq!(radio.prepare_basic_tx(frame, cmd, |_| false), Err(Error::Busy));
+                    assert_eq!(radio.tx_bounce.0, [0xa5; MAX_PDU]);
+                }
+            }
+            // An idle LLE must not pay the stop cost on the timed path.
+            assert_eq!(
+                radio.prepare_basic_tx(&buf.0[..3], 0, |_| panic!("unexpected stop")),
+                Ok(buf.0.as_ptr())
+            );
+            let ptr = radio.prepare_basic_tx(unaligned, 2, |radio| {
+                assert_eq!(radio.tx_bounce.0, [0xa5; MAX_PDU]);
+                true
+            });
+            assert_eq!(ptr, Ok(radio.tx_bounce.0.as_ptr()));
+            assert_eq!(&radio.tx_bounce.0[..3], unaligned);
         }
     };
 }

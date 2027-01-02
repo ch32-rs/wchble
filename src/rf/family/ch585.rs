@@ -685,19 +685,10 @@ ch58x_common! {
         if self.channel > 39 {
             return Err(Error::InvalidState);
         }
-        if unsafe { regs::read(LLE_BASE, lle::CMD) & 0x3 } != 0 {
-            // `phy_status_clear`: the vendor force-stops a stale LLE command
-            // (`ble_ll_hw_api_shut`) instead of rejecting the packet.
-            self.engine_shut();
-        }
-        // The LLE DMAs the frame straight out of `TXBUFPTR`; align it the same
-        // way the vendor's TX buffer is aligned.
-        let tx_ptr = if frame.as_ptr() as usize & 0x3 == 0 {
-            frame.as_ptr()
-        } else {
-            self.tx_bounce.0[..frame.len()].copy_from_slice(frame);
-            self.tx_bounce.0.as_ptr()
-        };
+        let cmd = unsafe { regs::read(LLE_BASE, lle::CMD) };
+        let tx_ptr = self.prepare_basic_tx(frame, cmd, |radio| {
+            crate::rf::LinkRadio::stop(radio, clock)
+        })?;
 
         // Unscheduled advertising retains its proven 60-us pre-arm. A
         // scheduled response follows the working V208 basic-TX ordering:
@@ -808,8 +799,8 @@ ch58x_common! {
             regs::write(LLE_BASE, lle::IRQSTAT, lle5_irq::TX_DONE);
         }
         if rc.is_err() {
-            // The LLE may still be draining `frame`; force-stop it before the
-            // caller's borrow ends (vendor `phy_status_clear`).
+            // Best effort only. The caller still owns the frame and must
+            // confirm idle before reuse, even when the bounded wait expires.
             self.engine_shut();
             let stopped = clock.now_us();
             while unsafe { regs::read(LLE_BASE, lle::CMD) } & 0x3 != 0 {

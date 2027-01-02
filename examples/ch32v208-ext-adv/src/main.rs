@@ -159,13 +159,12 @@ impl InstantUs for Clock {
 static CLOCK: Clock = Clock::new();
 
 /// Shut the engine and wait for an acknowledged idle command.
-fn stop(radio: &mut Ch32v208Radio, clock: &Clock) -> bool {
-    if LinkRadio::stop(radio, clock) {
-        true
-    } else {
+fn stop(radio: &mut Ch32v208Radio, clock: &Clock) {
+    if !LinkRadio::stop(radio, clock) {
         inc(STOP_FAIL);
         put(STAGE, STAGE_STOP_FAIL);
-        false
+        // Keep the radio and DMA buffers in place until reset.
+        park();
     }
 }
 
@@ -275,7 +274,7 @@ fn adv_round(
         if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, Some(primary_start)) }.is_err()
         {
             inc(TX_ERRORS);
-            let _ = stop(radio, clock);
+            stop(radio, clock);
             continue;
         }
         inc(PRIMARY_TX);
@@ -304,7 +303,7 @@ fn adv_round(
             Ok(()) => inc(AUX_TX),
             Err(_) => {
                 inc(TX_ERRORS);
-                let _ = stop(radio, clock);
+                stop(radio, clock);
             }
         }
         put(LAST_AUX_CHANNEL, u32::from(aux_channel));
@@ -352,7 +351,7 @@ fn adv_round(
                     }
                     Err(_) => {
                         inc(TX_ERRORS);
-                        let _ = stop(radio, clock);
+                        stop(radio, clock);
                     }
                 }
                 radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
@@ -422,9 +421,7 @@ fn main() -> ! {
     }
     radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
-    if !stop(&mut radio, clock) {
-        park();
-    }
+    stop(&mut radio, clock);
     clock.delay_us(500_000);
 
     let mut soft = SoftRunner::new();
@@ -517,9 +514,7 @@ fn main() -> ! {
             clock.delay_us(remain);
         }
     }
-    if !stop(&mut radio, clock) {
-        park();
-    }
+    stop(&mut radio, clock);
     put(RUN_US, clock.now_us().wrapping_sub(run_start));
     put(STAGE, STAGE_DONE);
     park();
