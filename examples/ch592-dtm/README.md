@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T17:48:56+08:00"
-updated_at: "2026-12-31T18:23:16+08:00"
----
-
 # CH592 Direct Test Mode
 
 Run a ten-second in-process HCI test with a [CH582M peer](../ch582-dtm).

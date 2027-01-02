@@ -1,8 +1,3 @@
----
-created_at: "2026-12-05T11:53:58+08:00"
-updated_at: "2027-01-01T00:02:53+08:00"
----
-
 # Chip and family navigation
 
 **CH57x bring-up uses CH573.** Verify the target with `probe-rs info` each session.

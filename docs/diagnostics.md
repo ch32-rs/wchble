@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T09:57:40+08:00"
-updated_at: "2027-01-01T23:02:50+08:00"
----
-
 # Core Diagnostic & Verification Methods
 
 Standard, reproducible diagnostic procedures used in `wchble` to isolate RF timing, link-layer backpressure, SRAM/stack limits, and cross-chip regressions.

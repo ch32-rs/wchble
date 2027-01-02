@@ -1,8 +1,3 @@
----
-created_at: "2026-12-28T21:36:09+08:00"
-updated_at: "2027-01-02T01:33:03+08:00"
----
-
 # WCH BLE / 2.4G MCU Support Matrix
 
 See [capability evidence](ble-capability-parity.md) for test results,

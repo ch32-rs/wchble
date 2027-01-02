@@ -1,8 +1,3 @@
----
-created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2027-01-01T21:45:25+08:00"
----
-
 # wchble BLE bring-up backlog
 
 Updated 2027-01-01. Open checkboxes here are **active product-readiness

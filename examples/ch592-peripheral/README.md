@@ -1,8 +1,3 @@
----
-created_at: "2026-12-22T11:30:43+08:00"
-updated_at: "2026-12-31T20:45:06+08:00"
----
-
 # CH592 connect-only peripheral
 
 Finite LE 1M peripheral for the CH592. It is a port of

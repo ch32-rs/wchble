@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T23:09:57+08:00"
-updated_at: "2026-12-31T23:24:57+08:00"
----
-
 # CH592 Central keyboard client
 
 This finite test pairs with a [CH582M keyboard](../ch582-hid-keyboard/)

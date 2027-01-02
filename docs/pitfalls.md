@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T09:57:40+08:00"
-updated_at: "2027-01-01T22:03:26+08:00"
----
-
 # Engineering Pitfalls & Lessons Learned
 
 Searchable, traceable catalog of hard-won hardware, link-layer, memory, security, and cross-chip pitfalls encountered during `wchble` bring-up across CH32V208, CH573, CH582M (`ch583`), CH585, and CH592.

@@ -1,8 +1,3 @@
----
-created_at: "2026-12-31T16:18:02+08:00"
-updated_at: "2027-01-01T13:02:51+08:00"
----
-
 # CH592 secure peripheral
 
 This finite example uses Trouble LE Secure Connections Just Works, a single

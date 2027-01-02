@@ -1,8 +1,3 @@
----
-created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2027-01-01T02:45:45+08:00"
----
-
 # ch592-trouble-adv
 
 Single-link, unencrypted Trouble GATT peripheral for the 26 KiB CH592.
