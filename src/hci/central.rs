@@ -5168,7 +5168,23 @@ mod tests {
         create_conn(runner.soft_mut(), 0, PEER_B);
         radio.push(FakeRadio::frame(adv_ind(PEER_B, true)));
 
-        let mut statuses = Vec::new();
+        let mut cmd_statuses = Vec::new();
+        let mut conn_statuses = Vec::new();
+        let mut drain_events = || {
+            while let Some(pkt) = transport::try_receive_controller_packet() {
+                let b = pkt.payload();
+                if pkt.kind != PacketKind::Event {
+                    continue;
+                }
+                if b[0] == 0x0f && b[4] == 0x0d && b[5] == 0x20 {
+                    cmd_statuses.push(b[2]);
+                } else if b[0] == 0x3e && b[2] == 0x01 {
+                    conn_statuses.push(b[3]);
+                }
+            }
+        };
+        drain_events();
+
         assert_eq!(
             unsafe {
                 runner.run(
@@ -5176,14 +5192,7 @@ mod tests {
                     &clock,
                     &mut StepIdle {
                         clock: clock.clone(),
-                        step: |_: &mut SoftRunner| {
-                            while let Some(pkt) = transport::try_receive_controller_packet() {
-                                let b = pkt.payload();
-                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x01 {
-                                    statuses.push(b[3]);
-                                }
-                            }
-                        },
+                        step: |_: &mut SoftRunner| drain_events(),
                     },
                     &mut NoopExtras::default(),
                     CentralConfig::new(FEATURES).with_duration_us(10_000),
@@ -5192,7 +5201,13 @@ mod tests {
             CentralOutcome::BudgetElapsed
         );
 
-        assert_eq!(statuses, vec![0x09]);
+        if MAX_LINKS == 1 {
+            assert_eq!(cmd_statuses, vec![0x0c]);
+            assert!(conn_statuses.is_empty());
+        } else {
+            assert_eq!(cmd_statuses, vec![0x00]);
+            assert_eq!(conn_statuses, vec![0x09]);
+        }
         assert!(runner.soft().pending_connect().is_none());
         let connect_inds_after = radio
             .sent
