@@ -345,6 +345,9 @@ pub struct SoftRunner {
     /// The RF owner could not confirm the radio stopped after a link end; a
     /// Reset must not report success or drop the queued events until it does.
     radio_stop_unconfirmed: bool,
+    /// Count of HCI Resets that completed successfully, so an RF owner can
+    /// tell whether a successful Reset superseded its deferred link hooks.
+    reset_generation: u32,
     /// Bitmask of slots holding an establishing link (after `CONNECT_IND` and
     /// before the first data-channel reply publishes the connection). Keeps
     /// those links visible to HCI Reset and slot-capacity checks.
@@ -447,6 +450,7 @@ impl SoftRunner {
             core::ptr::addr_of_mut!((*dst).reset_pending).write(false);
             core::ptr::addr_of_mut!((*dst).reset_radio_ack).write(true);
             core::ptr::addr_of_mut!((*dst).radio_stop_unconfirmed).write(false);
+            core::ptr::addr_of_mut!((*dst).reset_generation).write(0);
             core::ptr::addr_of_mut!((*dst).establishing_mask).write(0);
             core::ptr::addr_of_mut!((*dst).event_mask).write(u64::MAX);
             core::ptr::addr_of_mut!((*dst).le_event_mask).write(0x1f);
@@ -941,6 +945,11 @@ impl SoftRunner {
         self.radio_stop_unconfirmed = false;
     }
 
+    /// Count of HCI Resets that completed successfully since initialization.
+    pub fn reset_generation(&self) -> u32 {
+        self.reset_generation
+    }
+
     /// Legacy/ext/periodic/sync/DTM roles that need an RF-owner Reset ack.
     fn radio_needs_reset_ack(&self) -> bool {
         self.roles_active()
@@ -1371,6 +1380,7 @@ impl SoftRunner {
     fn finish_reset(&mut self) {
         self.reset_pending = false;
         self.reset_radio_ack = true;
+        self.reset_generation = self.reset_generation.wrapping_add(1);
         self.pending_input = [None; MAX_LINKS];
         self.flush_slot = 0;
         self.event_mask = u64::MAX;
