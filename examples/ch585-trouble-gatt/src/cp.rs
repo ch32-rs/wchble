@@ -165,15 +165,21 @@ impl EventHandler for TargetScan<'_> {
             .unwrap_or(TARGET_NAME);
         while let Some(Ok(report)) = reports.next() {
             self.stats.inc(host::STAT_OTHER);
-            #[cfg(feature = "secure")]
-            if let Some((kind, address)) = crate::reconnect::directed_identity(
-                report.event_kind,
-                report.addr_kind.as_raw(),
-                report.addr.into_inner(),
-                crate::bond::boot_bonds(),
-            ) {
+            if report.event_kind == bt_hci::param::LeAdvEventKind::AdvDirectInd {
+                // A directed report has no name or service UUID. Only a
+                // bonded peer may wake this client, including via a raw RPA.
+                #[cfg(feature = "secure")]
                 if self.found.get().is_none() {
-                    self.found.set(Some(Address::new(AddrKind::new(kind), BdAddr::new(address))));
+                    if let Some((kind, address)) = crate::reconnect::directed_identity(
+                        report.addr_kind.as_raw(),
+                        report.addr.into_inner(),
+                        crate::bond::boot_bonds(),
+                    ) {
+                        self.found.set(Some(Address::new(
+                            AddrKind::new(kind),
+                            BdAddr::new(address),
+                        )));
+                    }
                 }
                 continue;
             }

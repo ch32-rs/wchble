@@ -1530,6 +1530,12 @@ fn directed_adv_is_reported_only_when_targeted() {
     assert_eq!(payload[4], 0x01); // ADV_DIRECT_IND
     assert_eq!(payload[12], 0, "directed reports carry no data");
 
+    // Both addresses fit, but directed advertising cannot carry extra data.
+    let mut oversized = [0; 15];
+    oversized[..14].copy_from_slice(&dma);
+    oversized[1] = 13;
+    assert!(!runner.push_adv_report(&ll_scan::Pdu::parse(&oversized, true).unwrap(), -40));
+
     // Another target address is not this scanner.
     dma[13] = 0x22;
     assert!(!runner.push_adv_report(&ll_scan::Pdu::parse(&dma, true).unwrap(), -40));
@@ -2510,7 +2516,6 @@ mod ch585_reconnect;
 #[test]
 fn ch585_cp_directed_report_selects_only_a_known_bond_without_ad_data() {
     use crate::storage::bond::PersistedBond;
-    use bt_hci::param::LeAdvEventKind::{AdvDirectInd, AdvInd};
     use ch585_reconnect::directed_identity;
 
     let mut bond = PersistedBond::empty();
@@ -2519,24 +2524,40 @@ fn ch585_cp_directed_report_selects_only_a_known_bond_without_ad_data() {
     for kind in [0, 1] {
         bond.address_kind = kind;
         bond.is_bonded = false;
-        assert_eq!(directed_identity(AdvDirectInd, kind, peer, &[bond]), None);
+        assert_eq!(directed_identity(kind, peer, &[bond]), None);
         bond.is_bonded = true;
         for reported in [kind, kind + 2] {
             assert_eq!(
-                directed_identity(AdvDirectInd, reported, peer, &[bond]),
+                directed_identity(reported, peer, &[bond]),
                 Some((kind, peer))
             );
-            assert_eq!(
-                directed_identity(AdvDirectInd, reported ^ 1, peer, &[bond]),
-                None
-            );
-            assert_eq!(
-                directed_identity(AdvDirectInd, reported, [0xc3; 6], &[bond]),
-                None
-            );
-            assert_eq!(directed_identity(AdvInd, reported, peer, &[bond]), None);
+            assert_eq!(directed_identity(reported ^ 1, peer, &[bond]), None);
+            assert_eq!(directed_identity(reported, [0xc3; 6], &[bond]), None);
         }
     }
+}
+
+#[test]
+fn ch585_cp_directed_report_resolves_only_bonded_peer_irks() {
+    use crate::ll::privacy::rpa_from;
+    use crate::storage::bond::PersistedBond;
+    use ch585_reconnect::directed_identity;
+
+    let mut record = PersistedBond::empty();
+    let irk = [0x37; 16];
+    let rpa = rpa_from(&irk, [1, 2, 0x43]);
+    record.address_kind = 1;
+    record.address = [0xc1, 2, 3, 4, 5, 6];
+    record.irk = Some(irk);
+    assert_eq!(directed_identity(1, rpa, &[record]), None);
+    record.is_bonded = true;
+    assert_eq!(directed_identity(0, rpa, &[record]), None);
+    assert_eq!(
+        directed_identity(1, rpa, &[record]),
+        Some((1, [6, 5, 4, 3, 2, 0xc1]))
+    );
+    record.irk = Some([0x38; 16]);
+    assert_eq!(directed_identity(1, rpa, &[record]), None);
 }
 
 fn ch585_directed(header: u8, peer: [u8; 6], target: [u8; 6]) -> [u8; 14] {
