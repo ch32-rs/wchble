@@ -12,6 +12,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use defmt::info;
 use defmt_rtt as _;
@@ -225,8 +229,7 @@ fn tx_burst(radio: &mut Ch573Radio, clock: &UsClock, frame: &[u8]) {
             continue;
         }
         for i in 0u32..2 {
-            // SAFETY: tx_basic completes or stops the engine before return.
-            match unsafe { radio.tx_basic(clock, frame, 0, None) } {
+            match radio.tx_or_park(clock, frame, None) {
                 Ok(()) => {
                     info!("tx ch{=u8} ok #{=u32}", ch, i);
                     if i == 0 && ch == 37 {
@@ -336,7 +339,7 @@ fn main() -> ! {
         radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
         for &ch in &[37u8, 38, 39] {
             if radio.set_channel(ch).is_ok() {
-                if let Err(e) = unsafe { radio.tx_basic(&clock, &tx_frame[..n], 0, None) } {
+                if let Err(e) = radio.tx_or_park(&clock, &tx_frame[..n], None) {
                     info!("adv tx ch{=u8} err {:?}", ch, e);
                 }
             }

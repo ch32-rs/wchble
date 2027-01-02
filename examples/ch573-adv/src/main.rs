@@ -7,6 +7,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use defmt::info;
 use defmt_rtt as _;
@@ -207,7 +211,7 @@ fn main() -> ! {
             if radio.set_channel(ch).is_err() {
                 continue;
             }
-            if let Err(e) = unsafe { radio.tx_basic(&clock, &frame[..n], 0, None) } {
+            if let Err(e) = radio.tx_or_park(&clock, &frame[..n], None) {
                 info!("tx ch{=u8} err {:?}", ch, e);
             }
         }

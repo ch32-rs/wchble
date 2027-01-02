@@ -7,6 +7,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use hal::rcc;
 use qingke_rt::entry;
@@ -382,8 +386,7 @@ fn main() -> ! {
         let deadline = end.wrapping_add(RSP_OFFSET_US);
         let entry = clock.now_us();
         let kicks_before = tx_kick_count();
-        // SAFETY: same contract as the advertisement call above.
-        let result = unsafe { radio.tx_basic(&clock, &rsp_buf[..rsp_len], 0, Some(deadline)) };
+        let result = radio.tx_or_park(&clock, &rsp_buf[..rsp_len], Some(deadline));
         let ret = clock.now_us();
         let margin = deadline.wrapping_sub(entry);
         if margin < 0x8000_0000 {

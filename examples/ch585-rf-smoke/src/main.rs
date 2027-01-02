@@ -31,6 +31,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use core::fmt::{self, Write};
 use hal::rcc;
@@ -279,7 +283,7 @@ fn crc_test_loop(radio: &mut Ch585Radio, clock: &UsClock) -> ! {
     radio.set_aa_crc(ADV_AA, init);
     clock.delay_us(1_000);
     loop {
-        let _ = unsafe { radio.tx_basic(clock, frame, 0, None) };
+        let _ = radio.tx_or_park(clock, frame, None);
         clock.delay_us(1_000);
     }
 }
@@ -292,9 +296,7 @@ fn tx_burst(radio: &mut Ch585Radio, clock: &UsClock, out: &mut Log, frame: &[u8]
         }
         for i in 0u32..2 {
             let t0 = clock.now_us();
-            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops the
-            // engine on error; `frame` only has to live for the call.
-            match unsafe { radio.tx_basic(clock, frame, 0, None) } {
+            match radio.tx_or_park(clock, frame, None) {
                 Ok(()) => {
                     let us = clock.now_us().wrapping_sub(t0);
                     let st = mmio(LLE_BASE, lle::IRQSTAT);
@@ -826,7 +828,7 @@ fn fake_central(radio: &mut Ch585Radio, clock: &UsClock, rxbuf: &mut [u8], out: 
         // 2. CONNECT_IND inside the CH573 chained listen window.
         radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
         let _ = radio.set_channel(37);
-        let ci_rc = unsafe { radio.tx_basic(clock, &ci, 0, None) };
+        let ci_rc = radio.tx_or_park(clock, &ci, None);
         let ci_end = clock.now_us();
         if ci_rc.is_err() {
             unsafe { FC[3] += 1 };
@@ -848,7 +850,7 @@ fn fake_central(radio: &mut Ch585Radio, clock: &UsClock, rxbuf: &mut [u8], out: 
             // `tx_basic` programs the channel/AA and then waits for the
             // absolute start, so pass the anchor without waiting here: an
             // external spin leaves the prepare past its 10 us late limit.
-            if unsafe { radio.tx_basic(clock, &data, 0, Some(anchor)) }.is_err() {
+            if radio.tx_or_park(clock, &data, Some(anchor)).is_err() {
                 unsafe { FC[3] += 1 };
             } else {
                 unsafe { FC[2] += 1 };
@@ -965,7 +967,7 @@ fn main() -> ! {
         let data = [0x07u8, 0x06, 0xa1, 0x09, 0x00, 0x00, 0x00, 0x00];
         loop {
             let start = Some(clock.now_us().wrapping_add(500));
-            let _ = unsafe { radio.tx_basic(&clock, &data, 0, start) };
+            let _ = radio.tx_or_park(&clock, &data, start);
             clock.delay_us(2_000);
         }
     }
@@ -1057,7 +1059,7 @@ fn main() -> ! {
             let start = Some(clock.now_us().wrapping_add(500));
             #[cfg(not(feature = "fake-data-sched"))]
             let start = None;
-            let ok = unsafe { radio.tx_basic(&clock, &data, 0, start) }.is_ok();
+            let ok = radio.tx_or_park(&clock, &data, start).is_ok();
             #[cfg(feature = "fake-data-alt")]
             unsafe {
                 let slot = k;
@@ -1131,7 +1133,7 @@ fn main() -> ! {
         {
             radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
             if radio.set_channel(37).is_ok() {
-                let _ = unsafe { radio.tx_basic(&clock, &frame[..n], 0, None) };
+                let _ = radio.tx_or_park(&clock, &frame[..n], None);
             }
             clock.delay_us(20_000);
             round = round.wrapping_add(1);
@@ -1140,7 +1142,7 @@ fn main() -> ! {
         radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
         for &ch in &[37u8, 38, 39] {
             if radio.set_channel(ch).is_ok() {
-                if let Err(e) = unsafe { radio.tx_basic(&clock, &frame[..n], 0, None) } {
+                if let Err(e) = radio.tx_or_park(&clock, &frame[..n], None) {
                     let _ = writeln!(out, "adv tx ch{} err {:?}", ch, e);
                 }
             }
@@ -1150,7 +1152,7 @@ fn main() -> ! {
         radio.set_aa_crc(0x7176_4129, 0x55_5555);
         if radio.set_channel(39).is_ok() {
             let rf_frame = [0x00u8, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
-            let _ = unsafe { radio.tx_basic(&clock, &rf_frame, 0, None) };
+            let _ = radio.tx_or_park(&clock, &rf_frame, None);
         }
 
         // `peer-rx` listens on ch37 every round (CH573 -> CH585 interop) and
