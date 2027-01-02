@@ -14,13 +14,15 @@ fn cp_listen_us(slots: u16) -> u32 {
 
 /// A late grant or slow setup consumes part of the scan window. Never extend
 /// listening beyond either the requested duration or the capture cutoff.
-pub fn cp_scan_until(now: u32, slots: u16, end_us: u32) -> u32 {
+pub fn cp_scan_until(now: u32, slots: u16, end_us: u32) -> Option<u32> {
     let requested = now.wrapping_add(cp_listen_us(slots));
     let cutoff = end_us.wrapping_sub(CP_SCAN_CAPTURE_US);
-    if time_reached(requested, cutoff) {
-        cutoff
+    if time_reached(now, cutoff) {
+        None
+    } else if time_reached(requested, cutoff) {
+        Some(cutoff)
     } else {
-        requested
+        Some(requested)
     }
 }
 
@@ -286,7 +288,7 @@ mod tests {
 
             assert_eq!(
                 cp_scan_until(near, 24, scan.end_us),
-                near.wrapping_add(15_000)
+                Some(near.wrapping_add(15_000))
             );
 
             let early = target.wrapping_sub(10_000);
@@ -304,10 +306,10 @@ mod tests {
             };
             links.begin_background(ticket, early).unwrap();
             let delayed = early.wrapping_add(500);
-            assert_eq!(
-                cp_scan_until(delayed, 24, ticket.end_us()).wrapping_add(CP_SCAN_CAPTURE_US),
-                ticket.end_us()
-            );
+            let cutoff = ticket.end_us().wrapping_sub(CP_SCAN_CAPTURE_US);
+            assert_eq!(cp_scan_until(delayed, 24, ticket.end_us()), Some(cutoff));
+            assert_eq!(cp_scan_until(cutoff, 24, ticket.end_us()), None);
+            assert_eq!(cp_scan_until(ticket.end_us(), 24, ticket.end_us()), None);
             links
                 .complete_background(
                     ticket,

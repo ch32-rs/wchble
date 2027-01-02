@@ -1728,6 +1728,7 @@ struct CpInitiator {
 
 #[cfg(feature = "cp")]
 enum CpScan {
+    Missed,
     Idle,
     /// Target advertisement seen and the CONNECT_IND completed on air.
     Connect(ConnectParams, u32),
@@ -1930,15 +1931,15 @@ fn cp_receive_scan(
     clock: &Clock,
     rx: &mut DmaBuf<RX_DMA_MIN>,
     conn_buf: &mut CpConnInd,
-    until: u32,
-    expires: u32,
+    slots: u16,
+    end_us: u32,
     mut initiator: Option<&mut CpInitiator>,
-) -> Option<CpScanPacket> {
+) -> Result<Option<CpScanPacket>, ()> {
     radio.clear_rx_status();
     let now = clock.now_us();
-    if reached(now, until) || reached(now, expires) {
-        return None;
-    }
+    // Err means RX never started. A normal empty window is Ok(None).
+    let until = cp_scan_until(now, slots, end_us).ok_or(())?;
+    let expires = until.wrapping_add(CP_SCAN_CAPTURE_US);
     let window = until.wrapping_sub(now).saturating_mul(2);
     // SAFETY: `rx` is a static DMA buffer; every path returns only after
     // `stop` confirms idle or parks, so no window outlives this call.
@@ -1946,7 +1947,7 @@ fn cp_receive_scan(
         if !radio.stop(clock) {
             park();
         }
-        return None;
+        return Err(());
     }
     let mut capture = None;
     let crc_ok = loop {
@@ -1956,7 +1957,7 @@ fn cp_receive_scan(
             if !radio.stop(clock) {
                 park();
             }
-            return None;
+            return Ok(None);
         }
         if status.done {
             break status.crc_ok;
@@ -1973,7 +1974,7 @@ fn cp_receive_scan(
             if !radio.stop(clock) {
                 park();
             }
-            return None;
+            return Ok(None);
         }
     };
     let len = usize::from(rx.0[1]) + 2;
@@ -2080,15 +2081,7 @@ fn cp_receive_scan(
             init.resolved = Some((address, kind, identity));
         }
     }
-    Some(packet)
-}
-
-/// Next scan channel; the initiator covers all three advertising channels.
-#[cfg(feature = "cp")]
-fn cp_scan_channel(index: &mut u8) -> u8 {
-    let channel = 37 + *index;
-    *index = (*index + 1) % 3;
-    channel
+    Ok(Some(packet))
 }
 
 /// One passive-scan background fragment: feed reports to the Host, and arm the
@@ -2143,18 +2136,19 @@ fn cp_scan_fragment<F: Future>(
         }
     }
     radio.set_channel(scan_channel).unwrap();
-    let until = cp_scan_until(clock.now_us(), soft.scan_state().window_slots, end_us);
-    let expires = earlier(finish, until.wrapping_add(CP_SCAN_CAPTURE_US));
     let mut out = CpScan::Idle;
-    if let Some(packet) = cp_receive_scan(
+    let Ok(received) = cp_receive_scan(
         radio,
         clock,
         rx,
         conn_buf,
-        until,
-        expires,
+        soft.scan_state().window_slots,
+        earlier(finish, end_us),
         initiator.as_mut(),
-    ) {
+    ) else {
+        return CpScan::Missed;
+    };
+    if let Some(packet) = received {
         if packet.crc_ok && packet.len >= 8 && soft.scan_state().enabled {
             if let Some(pdu) = wchble::ll::scan::Pdu::parse(&rx.0[..packet.len], true) {
                 if soft.push_adv_report(&pdu, 0) {
@@ -2347,15 +2341,15 @@ fn cp_loop<F: Future>(
                     continue;
                 }
                 let mut connected = None;
+                let mut scan_missed = false;
                 if bg_is_scan {
-                    let channel = cp_scan_channel(&mut scan_channel);
-                    if let CpScan::Connect(params, end) = cp_scan_fragment(
+                    match cp_scan_fragment(
                         radio,
                         clock,
                         soft,
                         rx,
                         conn_buf,
-                        channel,
+                        37 + scan_channel,
                         ticket.end_us(),
                         &core::array::from_fn::<u32, MAX_LINKS, _>(|i| {
                             live[i].map_or(0, |(_, aa)| aa)
@@ -2365,7 +2359,9 @@ fn cp_loop<F: Future>(
                         app_stats,
                         finish,
                     ) {
-                        connected = Some((params, end));
+                        CpScan::Connect(params, end) => connected = Some((params, end)),
+                        CpScan::Idle => {}
+                        CpScan::Missed => scan_missed = true,
                     }
                 } else {
                     match pp_adv_fragment(
@@ -2401,7 +2397,13 @@ fn cp_loop<F: Future>(
                     inc(34);
                 }
                 bg_work = None;
+                if scan_missed {
+                    inc(45);
+                    adv_schedule.retry_cp(idle, true, &mut next_scan);
+                    continue;
+                }
                 if bg_is_scan {
+                    scan_channel = (scan_channel + 1) % 3;
                     put(48, get(48).wrapping_add(1));
                 } else {
                     // 43 is outside the engine and trace slots; 40 is the
