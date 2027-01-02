@@ -930,7 +930,7 @@ fn resolving_list_commands_track_real_entries() {
     pollster::block_on(async {
         inject_cmd(0x202a, &[]);
         runner.serve_one().await;
-        expect_command_complete(0x202a, HCI_SUCCESS, &[8]);
+        expect_command_complete(0x202a, HCI_SUCCESS, &[MAX_RESOLVING_LIST as u8]);
 
         inject_cmd(0x2027, &add);
         runner.serve_one().await;
@@ -982,6 +982,67 @@ fn resolving_list_commands_track_real_entries() {
         inject_cmd(0x202d, &[2]);
         runner.serve_one().await;
         expect_command_complete(0x202d, HCI_INVALID_PARAMETERS, &[]);
+    });
+}
+
+#[test]
+fn resolving_list_sync_fits_local_irk_seed_and_max_bonds() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+
+    pollster::block_on(async {
+        inject_cmd(0x202a, &[]);
+        runner.serve_one().await;
+        expect_command_complete(0x202a, HCI_SUCCESS, &[MAX_RESOLVING_LIST as u8]);
+
+        // Trouble's full resolving-list sync installs a zero-peer seed for the
+        // local IRK before adding up to MAX_BONDS bonded peers.
+        let mut seed = [0u8; 39];
+        seed[23..39].fill(0x22);
+        inject_cmd(0x2027, &seed);
+        runner.serve_one().await;
+        expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+
+        for i in 0..crate::storage::bond::MAX_BONDS as u8 {
+            let mut add = [0u8; 39];
+            add[1..7].copy_from_slice(&[i + 1, 2, 3, 4, 5, 6]);
+            add[7..23].fill(0x10 + i);
+            add[23..39].fill(0x22);
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+
+            let mut mode = [0u8; 8];
+            mode[1..7].copy_from_slice(&[i + 1, 2, 3, 4, 5, 6]);
+            mode[7] = 1;
+            inject_cmd(0x204e, &mode);
+            runner.serve_one().await;
+            expect_command_complete(0x204e, HCI_SUCCESS, &[]);
+        }
+        assert_eq!(
+            runner.privacy_stats().list_len,
+            (crate::storage::bond::MAX_BONDS + 1) as u8
+        );
+
+        let mut next = crate::storage::bond::MAX_BONDS + 1;
+        while next < MAX_RESOLVING_LIST {
+            let mut add = [0u8; 39];
+            add[1..7].copy_from_slice(&[next as u8 + 1, 2, 3, 4, 5, 6]);
+            add[7..23].fill(0x40 + next as u8);
+            add[23..39].fill(0x22);
+            inject_cmd(0x2027, &add);
+            runner.serve_one().await;
+            expect_command_complete(0x2027, HCI_SUCCESS, &[]);
+            next += 1;
+        }
+        let mut overflow = [0u8; 39];
+        overflow[1..7].copy_from_slice(&[0xff, 2, 3, 4, 5, 6]);
+        overflow[7..23].fill(0x99);
+        overflow[23..39].fill(0x22);
+        inject_cmd(0x2027, &overflow);
+        runner.serve_one().await;
+        expect_command_complete(0x2027, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
     });
 }
 
@@ -1210,7 +1271,7 @@ fn filter_accept_list_commands_report_real_status() {
     pollster::block_on(async {
         inject_cmd(0x200f, &[]);
         runner.serve_one().await;
-        expect_command_complete(0x200f, HCI_SUCCESS, &[8]);
+        expect_command_complete(0x200f, HCI_SUCCESS, &[MAX_FILTER_ACCEPT_LIST as u8]);
 
         inject_cmd(0x2011, &member);
         runner.serve_one().await;
@@ -1265,12 +1326,15 @@ fn filter_accept_list_rejects_bad_lengths_identities_and_overflow() {
         runner.serve_one().await;
         expect_command_complete(0x2012, HCI_SUCCESS, &[]);
 
-        for n in 0..8u8 {
+        for n in 0..MAX_FILTER_ACCEPT_LIST as u8 {
             inject_cmd(0x2011, &[0, n, 0, 0, 0, 0, 0]);
             runner.serve_one().await;
             expect_command_complete(0x2011, HCI_SUCCESS, &[]);
         }
-        inject_cmd(0x2011, &[0, 9, 0, 0, 0, 0, 0]);
+        inject_cmd(
+            0x2011,
+            &[0, MAX_FILTER_ACCEPT_LIST as u8 + 1, 0, 0, 0, 0, 0],
+        );
         runner.serve_one().await;
         expect_command_complete(0x2011, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
     });
@@ -1417,7 +1481,7 @@ fn fal_edits_are_disallowed_only_during_filtered_advertising() {
         // The size is still readable while advertising.
         inject_cmd(0x200f, &[]);
         runner.serve_one().await;
-        expect_command_complete(0x200f, HCI_SUCCESS, &[8]);
+        expect_command_complete(0x200f, HCI_SUCCESS, &[MAX_FILTER_ACCEPT_LIST as u8]);
 
         inject_cmd(0x200a, &[0]);
         runner.serve_one().await;

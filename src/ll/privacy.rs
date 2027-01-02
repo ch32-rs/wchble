@@ -6,8 +6,21 @@
 
 use crate::crypto::aes::Aes128;
 
+/// Under `small-ram`, keep room for every persisted bond
+/// (`storage::bond::MAX_BONDS`) plus the zero-peer default entry Trouble uses
+/// to seed the local IRK.
+#[cfg(feature = "small-ram")]
+pub const MAX_RESOLVING_LIST: usize = crate::storage::bond::MAX_BONDS + 1;
+#[cfg(not(feature = "small-ram"))]
 pub const MAX_RESOLVING_LIST: usize = 8;
+#[cfg(feature = "small-ram")]
+pub const MAX_FILTER_ACCEPT_LIST: usize = crate::storage::bond::MAX_BONDS;
+#[cfg(not(feature = "small-ram"))]
 pub const MAX_FILTER_ACCEPT_LIST: usize = 8;
+
+const _: () = assert!(MAX_RESOLVING_LIST >= crate::storage::bond::MAX_BONDS + 1);
+const _: () = assert!(MAX_RESOLVING_LIST <= u8::BITS as usize);
+const _: () = assert!(MAX_FILTER_ACCEPT_LIST >= crate::storage::bond::MAX_BONDS);
 /// 900 s, the default in the privacy spec.
 pub const DEFAULT_TIMEOUT_US: u32 = 900_000_000;
 
@@ -89,7 +102,7 @@ impl core::fmt::Debug for Privacy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Privacy")
             .field("len", &self.len())
-            .field("local_irk", &self.local_table.is_some())
+            .field("local_irk", &self.has_local_irk())
             .field("rpa", &self.rpa)
             .field("enabled", &self.resolution_enabled)
             .field("fal_len", &self.fal_len)
@@ -180,6 +193,7 @@ pub struct Privacy {
     #[cfg(not(feature = "small-ram"))]
     tables: [Option<Aes128>; MAX_RESOLVING_LIST],
     local_irk: [u8; 16],
+    #[cfg(not(feature = "small-ram"))]
     local_table: Option<Aes128>,
     rpa: Option<[u8; 6]>,
     stamp_valid: bool,
@@ -220,6 +234,7 @@ impl Privacy {
             #[cfg(not(feature = "small-ram"))]
             tables: core::array::from_fn(|_| None),
             local_irk: [0; 16],
+            #[cfg(not(feature = "small-ram"))]
             local_table: None,
             rpa: None,
             stamp_valid: false,
@@ -384,13 +399,16 @@ impl Privacy {
         };
         let changed = irk != self.local_irk;
         self.local_irk = irk;
-        self.local_table = if irk == [0; 16] {
-            None
-        } else {
-            Some(Aes128::new(&aes_key(&irk)))
-        };
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.local_table = if irk == [0; 16] {
+                None
+            } else {
+                Some(Aes128::new(&aes_key(&irk)))
+            };
+        }
         self.stats.flags &= !flags::LOCAL_IRK;
-        if self.local_table.is_some() {
+        if self.has_local_irk() {
             self.stats.flags |= flags::LOCAL_IRK;
         }
         if changed {
@@ -398,8 +416,19 @@ impl Privacy {
         }
     }
 
+    fn has_local_irk(&self) -> bool {
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.local_table.is_some()
+        }
+        #[cfg(feature = "small-ram")]
+        {
+            self.local_irk != [0; 16]
+        }
+    }
+
     pub fn local_irk(&self) -> Option<[u8; 16]> {
-        if self.local_table.is_some() {
+        if self.has_local_irk() {
             Some(self.local_irk)
         } else {
             None
@@ -426,10 +455,20 @@ impl Privacy {
     }
 
     fn set_rpa(&mut self, prand: [u8; 3], rotated: bool) {
-        let Some(table) = self.local_table.as_ref() else {
-            return;
+        #[cfg(not(feature = "small-ram"))]
+        let hash = {
+            let Some(table) = self.local_table.as_ref() else {
+                return;
+            };
+            ah_with(table, prand)
         };
-        let hash = ah_with(table, prand);
+        #[cfg(feature = "small-ram")]
+        let hash = {
+            if !self.has_local_irk() {
+                return;
+            }
+            ah(&self.local_irk, prand)
+        };
         let rpa = [hash[0], hash[1], hash[2], prand[0], prand[1], prand[2]];
         self.rpa = Some(rpa);
         self.stats.rpa = rpa;
@@ -443,7 +482,7 @@ impl Privacy {
 
     /// RF event boundary: rotate when due, otherwise stamp the first time.
     pub fn poll(&mut self, now_us: u32, random: [u8; 3]) -> Poll {
-        if self.local_table.is_none() {
+        if !self.has_local_irk() {
             return Poll::Idle;
         }
         let Some(prand) = prand_from(random) else {
@@ -541,12 +580,22 @@ impl Privacy {
         if !is_resolvable(address) {
             return false;
         }
-        let Some(table) = self.local_table.as_ref() else {
-            return false;
-        };
         let prand = [address[3], address[4], address[5]];
         let hash = [address[0], address[1], address[2]];
-        ah_with(table, prand) == hash
+        #[cfg(not(feature = "small-ram"))]
+        {
+            let Some(table) = self.local_table.as_ref() else {
+                return false;
+            };
+            ah_with(table, prand) == hash
+        }
+        #[cfg(feature = "small-ram")]
+        {
+            if !self.has_local_irk() {
+                return false;
+            }
+            ah(&self.local_irk, prand) == hash
+        }
     }
 
     /// Resolve TargetA with the local IRK of the record paired with AdvA
@@ -1263,6 +1312,68 @@ mod tests {
         p.fal_clear();
         assert_eq!(p.fal_len(), 0);
         assert_eq!(p.stats().flags & flags::FAL_NONEMPTY, 0);
+    }
+
+    #[test]
+    fn resolving_list_fits_local_irk_seed_and_max_bonds_peers() {
+        let mut p = Privacy::new();
+        p.add(default_entry(IRK)).unwrap();
+        for i in 0..crate::storage::bond::MAX_BONDS {
+            let mut address = [0u8; 6];
+            address[0] = i as u8 + 1;
+            p.add(ResolvingEntry {
+                peer_kind: 0,
+                peer_address: address,
+                peer_irk: [i as u8 + 1; 16],
+                local_irk: IRK,
+                privacy_mode: 1,
+            })
+            .unwrap();
+        }
+        assert_eq!(p.len(), (crate::storage::bond::MAX_BONDS + 1) as u8);
+        assert_eq!(p.local_irk(), Some(IRK));
+        let local_rpa = p.ensure_rpa([0x11, 0x22, 0x33]).unwrap();
+        assert!(p.resolve_local(local_rpa));
+        assert!(!p.resolve_local([0x11; 6]));
+        assert!(!p.resolve_local(rpa_from(&IRK2, [0x11, 0x22, 0x33])));
+
+        for i in 0..crate::storage::bond::MAX_BONDS {
+            let mut expected = [0u8; 6];
+            expected[0] = i as u8 + 1;
+            let peer_irk = [i as u8 + 1; 16];
+            let rpa = rpa_from(&peer_irk, [0x10 + i as u8, 0x22, 0x73]);
+            assert_eq!(p.resolve(rpa), Some((0, expected)));
+        }
+
+        // Fill any remaining slots (on non-small-ram builds) and verify overflow.
+        let mut next = crate::storage::bond::MAX_BONDS + 1;
+        while next < MAX_RESOLVING_LIST {
+            let mut address = [0u8; 6];
+            address[0] = next as u8 + 1;
+            p.add(ResolvingEntry {
+                peer_kind: 0,
+                peer_address: address,
+                peer_irk: [next as u8 + 1; 16],
+                local_irk: IRK,
+                privacy_mode: 1,
+            })
+            .unwrap();
+            next += 1;
+        }
+        assert_eq!(
+            p.add(ResolvingEntry {
+                peer_kind: 0,
+                peer_address: [0xff; 6],
+                peer_irk: [0xee; 16],
+                local_irk: IRK,
+                privacy_mode: 1,
+            })
+            .unwrap_err(),
+            PrivacyError::NoSpace
+        );
+
+        p.clear();
+        assert!(!p.resolve_local(local_rpa));
     }
 
     #[test]
