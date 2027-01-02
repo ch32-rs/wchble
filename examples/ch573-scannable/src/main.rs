@@ -20,7 +20,7 @@ use wchble::rf::family::ch573::{
 };
 use wchble::rf::regs;
 use wchble::rf::txrx::RX_DMA_MIN;
-use wchble::rf::{new_radio_with_dma, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
 use {panic_halt as _, portable_atomic as _};
 
@@ -101,6 +101,7 @@ const STAGE_INIT: u32 = 1;
 const STAGE_RUNNING: u32 = 2;
 const STAGE_DONE: u32 = 3;
 const STAGE_INIT_FAIL: u32 = 0xe1;
+const STAGE_STOP_FAIL: u32 = 0xee;
 
 fn put(i: usize, v: u32) {
     unsafe {
@@ -277,11 +278,14 @@ fn main() -> ! {
 
         let mut tx_end = clock.now_us();
         if DO_ADV {
-            // SAFETY: the frame only has to live for the call; the chained arm
-            // leaves the engine listening on success.
+            // SAFETY: a failed TX or chained arm must reach idle before
+            // the next iteration can reuse either buffer.
             if unsafe { radio.tx_then_listen(&clock, &adv_buf[..adv_len], None, rx) }.is_err() {
                 inc(ADV_TX_ERR);
-                radio.shut();
+                if !radio.stop(&clock) {
+                    put(STAGE, STAGE_STOP_FAIL);
+                    park();
+                }
                 continue;
             }
             inc(ADV_TX_OK);
