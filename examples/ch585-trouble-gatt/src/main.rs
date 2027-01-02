@@ -2103,7 +2103,7 @@ fn cp_scan_fragment<F: Future>(
     finish: u32,
 ) -> CpScan {
     if reached(clock.now_us(), finish) {
-        return CpScan::Idle;
+        return CpScan::Missed;
     }
     radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
     // The Host may cancel a pending creation; drop the prepared frame with it
