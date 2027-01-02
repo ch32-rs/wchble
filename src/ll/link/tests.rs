@@ -6260,3 +6260,127 @@ fn central_unknown_encryption_request_releases_the_procedure() {
     assert_eq!(h.link.procedure_deadline_us(), None);
     assert_eq!(h.host.enc_changes, [(1, 0x1a, 0)]);
 }
+
+// Count completed wipes on this test thread without retaining any key material.
+std::thread_local! {
+    static LTK_WIPES: Cell<usize> = const { Cell::new(0) };
+    static EXPECTED_WIPE_SLOT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+pub(super) fn record_ltk_wipe(key: &[u8; 16]) {
+    assert!(key.iter().all(|&b| b == 0));
+    if let Some((start, end)) = EXPECTED_WIPE_SLOT.get() {
+        let addr = key.as_ptr().addr();
+        assert!(
+            start <= addr && addr + key.len() <= end,
+            "wiped a temporary"
+        );
+    }
+    LTK_WIPES.set(LTK_WIPES.get() + 1);
+}
+
+#[test]
+fn central_drops_pending_ltk_and_queued_enable_in_place() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+
+    let before = LTK_WIPES.get();
+    h.host.enable_request = Some(enable_request());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.link.has_pending_ltk());
+    assert_eq!(LTK_WIPES.get(), before + 1, "consumed enable request");
+
+    // The first procedure still owns the link, so the second request waits.
+    h.host.enable_request = Some(enable_request());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.host.enable_request.is_none());
+    // Verify both wipes happen in the scheduler slot while it is still live.
+    let mut links = crate::ll::sched::LinkTable::<_, 1>::new(0);
+    let id = links.insert(CpLink::central(h.link)).unwrap();
+    let slot = links.link(id).unwrap();
+    let start = core::ptr::from_ref(slot).addr();
+    EXPECTED_WIPE_SLOT.set(Some((start, start + core::mem::size_of_val(slot))));
+    let before_drop = LTK_WIPES.get();
+    links.discard(id).unwrap();
+    EXPECTED_WIPE_SLOT.set(None);
+    assert_eq!(LTK_WIPES.get(), before_drop + 2);
+}
+
+#[test]
+fn central_reject_ind_clears_pending_ltk_and_allows_retry() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+
+    // First attempt: Host enables encryption with LTK A, peer rejects with LL_REJECT_IND (0x06).
+    let mut req_a = enable_request();
+    req_a.ltk = [0xaa; 16];
+    h.host.enable_request = Some(req_a);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    assert!(h.link.has_pending_ltk());
+    h.complete();
+    let before = LTK_WIPES.get();
+    assert_eq!(h.exchange(3, &[0x0d, 0x06]), Control::Continue);
+    assert!(!h.link.has_pending_ltk());
+    assert_eq!(LTK_WIPES.get(), before + 1);
+    assert_eq!(h.link.procedure_deadline_us(), None);
+    assert_eq!(h.host.enc_changes, [(1, 0x06, 0)]);
+
+    // Second attempt: Host retries with LTK B and the peer accepts; encryption succeeds with LTK B.
+    let mut req_b = enable_request();
+    let ltk_b = [0xbb; 16];
+    req_b.ltk = ltk_b;
+    h.host.enable_request = Some(req_b);
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+
+    const SKDS: [u8; 8] = [0x21; 8];
+    const IVS: [u8; 4] = [0x31; 4];
+    let mut enc_rsp = [0u8; 13];
+    enc_rsp[0] = 0x04;
+    enc_rsp[1..9].copy_from_slice(&SKDS);
+    enc_rsp[9..13].copy_from_slice(&IVS);
+    h.complete();
+    assert!(h.link.has_pending_ltk());
+    let before = LTK_WIPES.get();
+    assert_eq!(h.exchange(3, &enc_rsp), Control::Continue);
+    assert!(!h.link.has_pending_ltk());
+    assert_eq!(LTK_WIPES.get(), before + 1);
+    let enc_req = h.radio.sent.last().unwrap().clone();
+    let skdm: [u8; 8] = enc_req[13..21].try_into().unwrap();
+    let ivm: [u8; 4] = enc_req[21..25].try_into().unwrap();
+    h.complete();
+    assert_eq!(h.exchange(3, &[0x05]), Control::Continue);
+
+    let session = SessionKey::from_parts(&ltk_b, &skdm, &SKDS, &ivm, &IVS);
+    let mut peer = Encryption::new(
+        session.clone(),
+        crate::ll::enc::EncRole::Peripheral,
+        crate::crypto::Aes128::new(session.key()),
+    );
+    peer.enable_tx();
+    peer.enable_rx();
+    let mut wire = [0u8; MAX_ENCRYPTED];
+    let mut plain = [0u8; MAX_PLAINTEXT];
+    let len = peer.encrypt(0x03, &[0x06], &mut wire).unwrap();
+    h.complete();
+    assert_eq!(h.exchange(3, &wire[..len]), Control::Continue);
+    let sent = h.radio.sent.last().unwrap().clone();
+    assert_eq!(peer.decrypt(0x03, &sent[2..], &mut plain).unwrap(), 1);
+    assert_eq!(plain[0], 0x06);
+    assert_eq!(h.host.enc_changes, [(1, 0x06, 0), (1, 0x00, 1)]);
+    assert!(h.link.encrypted());
+}
+
+#[test]
+fn central_zeroize_key_wipes_all_bytes() {
+    let mut key = [0x5au8; 16];
+    crate::ll::link::central::zeroize_key(&mut key);
+    assert_eq!(key, [0u8; 16]);
+}
