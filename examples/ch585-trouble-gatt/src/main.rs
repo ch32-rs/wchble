@@ -59,6 +59,8 @@ mod bond;
 use wchble_trouble::client_att;
 #[cfg(feature = "cp")]
 mod cp;
+#[cfg(all(feature = "cp", feature = "secure"))]
+mod reconnect;
 #[cfg(feature = "cp")]
 #[path = "../../ch58x-common/initiate.rs"]
 mod initiate;
@@ -1958,7 +1960,7 @@ fn cp_receive_scan(
                     | u32::from(adv_addr[5]) << 8
                     | u32::from(adv_random) << 16,
             );
-            if header & 0x0f == 0 {
+            if header & 0x0f == 0 || (header & 0x0f == 1 && len == 14) {
                 init_inc(3);
             }
             let ind = &mut conn_buf.0 .0[..init.ind_len];

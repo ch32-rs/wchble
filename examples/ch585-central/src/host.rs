@@ -14,7 +14,8 @@ use embassy_time::Duration;
 use trouble_host::advertise::AdStructure;
 use trouble_host::prelude::*;
 #[cfg(feature = "scan-a1")]
-use bt_hci::param::{FilterDuplicates, LeAdvEventKind};
+use bt_hci::param::FilterDuplicates;
+use bt_hci::param::LeAdvEventKind;
 
 #[cfg(feature = "scan-a1")]
 pub const TARGET_NAME: &[u8] = b"wch573";
@@ -112,22 +113,29 @@ impl HostStats {
 struct TargetScan<'a> {
     stats: &'a HostStats,
     found: Cell<Option<Address>>,
+    // This demo has no bond store. Only reconnect to a previously connected peer.
+    previous: Cell<Option<Address>>,
 }
 
 impl EventHandler for TargetScan<'_> {
     fn on_adv_reports(&self, mut reports: LeAdvReportsIter<'_>) {
         while let Some(Ok(report)) = reports.next() {
             self.stats.inc(STAT_SCAN_REPORTS);
-            let matched = AdStructure::decode(report.data).any(|ad| {
-                matches!(
-                    ad,
-                    Ok(AdStructure::CompleteLocalName(name)) if name == TARGET_NAME
-                )
-            });
+            let peer = Address::new(report.addr_kind, report.addr);
+            let matched = if report.event_kind == LeAdvEventKind::AdvDirectInd {
+                self.previous.get() == Some(peer)
+            } else {
+                AdStructure::decode(report.data).any(|ad| {
+                    matches!(
+                        ad,
+                        Ok(AdStructure::CompleteLocalName(name)) if name == TARGET_NAME
+                    )
+                })
+            };
             if matched {
                 self.stats.inc(STAT_TARGET_MATCHES);
                 if self.found.get().is_none() {
-                    self.found.set(Some(Address::new(report.addr_kind, report.addr)));
+                    self.found.set(Some(peer));
                 }
             }
             #[cfg(feature = "scan-a1")]
@@ -235,6 +243,7 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
     let scan = TargetScan {
         stats,
         found: Cell::new(None),
+        previous: Cell::new(None),
     };
 
     let runner_task = async {
@@ -301,6 +310,7 @@ pub async fn run(controller: wchble::hci::SoftController, stats: &HostStats) -> 
                     continue;
                 }
             };
+            scan.previous.set(Some(connection.peer_address()));
             stats.inc(STAT_CONNECTIONS);
             stats.phase(PHASE_CONNECTED);
 

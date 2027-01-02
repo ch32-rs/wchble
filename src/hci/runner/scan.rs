@@ -89,7 +89,10 @@ impl SoftRunner {
         )
     }
 
-    pub(crate) fn directed_target_matches(
+    /// Check a directed TargetA against the selected public (0) or random (1)
+    /// local address, including resolution with the advertiser's local IRK.
+    /// Call after stopping RX, as resolution can require AES.
+    pub fn directed_target_matches(
         &self,
         own_addr_type: u8,
         rx_add: bool,

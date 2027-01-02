@@ -165,6 +165,18 @@ impl EventHandler for TargetScan<'_> {
             .unwrap_or(TARGET_NAME);
         while let Some(Ok(report)) = reports.next() {
             self.stats.inc(host::STAT_OTHER);
+            #[cfg(feature = "secure")]
+            if let Some((kind, address)) = crate::reconnect::directed_identity(
+                report.event_kind,
+                report.addr_kind.as_raw(),
+                report.addr.into_inner(),
+                crate::bond::boot_bonds(),
+            ) {
+                if self.found.get().is_none() {
+                    self.found.set(Some(Address::new(AddrKind::new(kind), BdAddr::new(address))));
+                }
+                continue;
+            }
             let mut matched = AdStructure::decode(report.data).any(|ad| {
                 matches!(
                     ad,
