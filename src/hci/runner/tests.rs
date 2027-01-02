@@ -2896,6 +2896,30 @@ fn directed_target_uses_the_record_paired_with_the_advertiser() {
 }
 
 #[test]
+fn create_connection_only_validates_peer_type_for_direct_initiation() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+    runner.set_random_addr([0xc1; 6]);
+    let mut params = create_params([0xc2; 6]);
+    for peer_type in [0x02, 0x03, 0xff] {
+        params[5] = peer_type;
+        params[4] = 0;
+        inject_cmd(0x200d, &params);
+        pollster::block_on(runner.serve_one());
+        expect_command_status(0x200d, HCI_INVALID_PARAMETERS);
+        assert!(runner.pending_connect().is_none());
+
+        params[4] = 1;
+        inject_cmd(0x200d, &params);
+        pollster::block_on(runner.serve_one());
+        expect_command_status(0x200d, HCI_SUCCESS);
+        assert!(runner.pending_connect().unwrap().use_accept_list);
+        runner.clear_pending_connect();
+    }
+}
+
+#[test]
 fn initiator_policy_one_uses_the_accept_list() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
