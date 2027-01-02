@@ -44,11 +44,13 @@ impl Default for AdvState {
 
 impl AdvState {
     /// Advertising channels selected by [`Self::channel_map`] (BLE indices).
-    pub fn channels(&self) -> impl Iterator<Item = u8> + '_ {
+    pub fn channels(&self) -> impl Iterator<Item = u8> + 'static {
+        // Snapshot the map so the radio owner can service the Host during a sweep.
+        let channel_map = self.channel_map;
         [37u8, 38, 39]
             .into_iter()
             .enumerate()
-            .filter_map(|(bit, ch)| ((self.channel_map >> bit) & 1 != 0).then_some(ch))
+            .filter_map(move |(bit, ch)| ((channel_map >> bit) & 1 != 0).then_some(ch))
     }
 
     /// Interval converted to microseconds.
@@ -968,3 +970,7 @@ mod adv_schedule;
 #[cfg(test)]
 #[path = "../../examples/ch58x-common/tx_adv.rs"]
 mod tx_adv;
+
+#[cfg(test)]
+#[path = "../../examples/ch585-trouble-gatt/src/adv_schedule.rs"]
+mod ch585_adv_schedule;

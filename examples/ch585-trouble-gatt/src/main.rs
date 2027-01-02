@@ -47,6 +47,10 @@ compile_error!("`x2-ext-adv` coexistence currently uses the PP Peripheral schedu
 #[cfg(all(feature = "multi-link", feature = "hogp"))]
 compile_error!("`multi-link` drives three plain Central links; HOGP runs one HID cycle");
 
+pub mod adv_schedule;
+use adv_schedule::AdvSchedule;
+#[cfg(feature = "cp")]
+use adv_schedule::{cp_scan_until, CP_SCAN_CAPTURE_US, CP_SWITCH_GUARD_US};
 #[cfg(feature = "x2-ext-adv")]
 mod beacon;
 #[cfg(feature = "secure")]
@@ -1140,7 +1144,8 @@ fn pp_adv_fragment<F: Future>(
     radio: &mut Ch585Radio,
     clock: &Clock,
     soft: &mut SoftRunner,
-    channel: u8,
+    schedule: &mut AdvSchedule,
+    channel_index: &mut u8,
     adv_buf: &mut DmaBuf<64>,
     rsp_buf: &mut DmaBuf<64>,
     rx: &mut DmaBuf<RX_DMA_MIN>,
@@ -1163,6 +1168,7 @@ fn pp_adv_fragment<F: Future>(
         inc(63);
         return PpAdv::Finished;
     };
+    let channel = schedule.begin_fragment(&soft.ll.adv, clock.now_us(), channel_index);
     radio.set_channel(channel).unwrap();
     inc(3);
     // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
@@ -1264,19 +1270,6 @@ fn pp_adv_fragment<F: Future>(
     }
 }
 
-/// Next advertising channel that the current map allows.
-#[cfg(any(feature = "pp", feature = "cp"))]
-fn pp_adv_channel(soft: &SoftRunner, index: &mut u8) -> u8 {
-    for _ in 0..3 {
-        let channel = 37 + *index;
-        *index = (*index + 1) % 3;
-        if soft.ll.adv.channel_map & (1 << (channel - 37)) != 0 {
-            return channel;
-        }
-    }
-    37
-}
-
 #[cfg(feature = "x2-ext-adv-coex")]
 fn ext_primary_channel(channel_map: u8, index: &mut u8) -> u8 {
     for _ in 0..3 {
@@ -1287,6 +1280,19 @@ fn ext_primary_channel(channel_map: u8, index: &mut u8) -> u8 {
         }
     }
     37
+}
+
+/// Back off after a missed reservation. No event started, so there is no
+/// advDelay to draw and no change to the selected advertising channel.
+#[cfg(feature = "pp")]
+fn pp_missed_adv(soft: &SoftRunner, now: u32) -> u32 {
+    inc(45);
+    #[cfg(feature = "x2-ext-adv-coex")]
+    if soft.ll.ext_adv.enabled {
+        ext_inc(EXT_AUX_SKIP);
+        return now.wrapping_add(u32::from(soft.ll.ext_adv.interval_slots) * 625);
+    }
+    now.wrapping_add(soft.adv_interval_us())
 }
 
 /// X3.4a RF loop: the scheduler interleaves up to two links with a
@@ -1331,7 +1337,7 @@ fn pp_loop<F: Future>(
     let mut ext_round = 0u32;
     #[cfg(feature = "x2-ext-adv-coex")]
     let mut ext_seen_enabled = false;
-    let mut next_adv = started;
+    let mut adv_schedule = AdvSchedule::new(started);
     while !reached(clock.now_us(), finish) {
         #[cfg(feature = "x2-ext-adv-coex")]
         let ext_enabled = soft.ll.ext_adv.enabled;
@@ -1344,12 +1350,18 @@ fn pp_loop<F: Future>(
         } else if !ext_enabled {
             ext_seen_enabled = false;
         }
-        #[cfg(feature = "x2-ext-adv-coex")]
-        let background_enabled = soft.ll.adv.enabled || ext_enabled;
         #[cfg(not(feature = "x2-ext-adv-coex"))]
-        let background_enabled = soft.ll.adv.enabled;
+        let ext_enabled = false;
         let now = clock.now_us();
-        if adv_work.is_none() && background_enabled && reached(now, next_adv) {
+        let start = if ext_enabled {
+            // Keep the existing lead for the extended AUX round.
+            reached(now, adv_schedule.next_us).then(|| now.wrapping_add(ADV_SCHEDULE_LEAD_US))
+        } else if soft.adv_enabled() {
+            adv_schedule.window_start(now, ADV_SCHEDULE_LEAD_US)
+        } else {
+            None
+        };
+        if let Some(start_us) = start.filter(|_| adv_work.is_none()) {
             #[cfg(feature = "x2-ext-adv-coex")]
             let span_us = if ext_enabled {
                 300u32.wrapping_add(soft.ll.ext_adv.round_span_us(0))
@@ -1358,7 +1370,6 @@ fn pp_loop<F: Future>(
             };
             #[cfg(not(feature = "x2-ext-adv-coex"))]
             let span_us = ADV_SPAN_US;
-            let start_us = now.wrapping_add(ADV_SCHEDULE_LEAD_US);
             let window = BackgroundWindow {
                 kind: BackgroundKind::Advertising,
                 start_us,
@@ -1369,20 +1380,7 @@ fn pp_loop<F: Future>(
             match links.insert_background(window, clock.now_us()) {
                 Ok(id) => adv_work = Some(id),
                 Err(_) => {
-                    inc(45);
-                    #[cfg(feature = "x2-ext-adv-coex")]
-                    if ext_enabled {
-                        ext_inc(EXT_AUX_SKIP);
-                    }
-                    #[cfg(feature = "x2-ext-adv-coex")]
-                    let interval_us = if soft.ll.ext_adv.enabled {
-                        u32::from(soft.ll.ext_adv.interval_slots) * 625
-                    } else {
-                        soft.adv_interval_us()
-                    };
-                    #[cfg(not(feature = "x2-ext-adv-coex"))]
-                    let interval_us = soft.adv_interval_us();
-                    next_adv = clock.now_us().wrapping_add(interval_us);
+                    adv_schedule.next_us = pp_missed_adv(soft, clock.now_us());
                 }
             }
         }
@@ -1438,20 +1436,20 @@ fn pp_loop<F: Future>(
                         let _ = links.complete(ticket, outcome);
                         let _ = links.remove(ticket.id());
                         put(2, 2);
-                        next_adv = clock.now_us();
                     }
                     Control::Reset => {
                         let _ = links.complete(ticket, outcome);
                         // Reset is global: retire every slot, not just this one.
                         stop(radio, clock);
                         let _ = links.reset();
+                        adv_work = None;
                         soft.bridge.reset_finished();
                         if let Some(slot1) = soft.link_bridge_mut(1) {
                             slot1.reset_finished();
                         }
                         soft.reset_radio_stopped();
                         put(2, 2);
-                        next_adv = clock.now_us();
+                        adv_schedule.next_us = clock.now_us();
                     }
                     Control::Finish => break,
                     Control::StopTimeout => {
@@ -1466,7 +1464,7 @@ fn pp_loop<F: Future>(
                     if let Some(work) = adv_work.take() {
                         let _ = links.remove_background(work);
                         ext_inc(EXT_AUX_SKIP);
-                        next_adv = clock
+                        adv_schedule.next_us = clock
                             .now_us()
                             .wrapping_add(u32::from(soft.ll.ext_adv.interval_slots) * 625);
                     }
@@ -1475,33 +1473,15 @@ fn pp_loop<F: Future>(
             Decision::RunBackground { ticket, .. } => {
                 if links.begin_background(ticket, now).is_err() {
                     let _ = links.cancel_background(ticket);
+                    let _ = links.remove_background(ticket.id());
                     adv_work = None;
-                    inc(45);
-                    #[cfg(feature = "x2-ext-adv-coex")]
-                    if ext_enabled {
-                        ext_inc(EXT_AUX_SKIP);
-                    }
-                    #[cfg(feature = "x2-ext-adv-coex")]
-                    let interval_us = if soft.ll.ext_adv.enabled {
-                        u32::from(soft.ll.ext_adv.interval_slots) * 625
-                    } else {
-                        soft.adv_interval_us()
-                    };
-                    #[cfg(not(feature = "x2-ext-adv-coex"))]
-                    let interval_us = soft.adv_interval_us();
-                    next_adv = clock.now_us().wrapping_add(interval_us);
+                    adv_schedule.next_us = pp_missed_adv(soft, clock.now_us());
                     continue;
                 }
                 #[cfg(feature = "x2-ext-adv-coex")]
-                let channel = if ext_enabled {
-                    ext_primary_channel(soft.ll.ext_adv.channel_map, &mut adv_channel)
-                } else {
-                    pp_adv_channel(soft, &mut adv_channel)
-                };
-                #[cfg(not(feature = "x2-ext-adv-coex"))]
-                let channel = pp_adv_channel(soft, &mut adv_channel);
-                #[cfg(feature = "x2-ext-adv-coex")]
-                let step = if soft.ll.ext_adv.enabled {
+                let step = if ext_enabled {
+                    let channel =
+                        ext_primary_channel(soft.ll.ext_adv.channel_map, &mut adv_channel);
                     let completed = ext_adv_event(
                         radio,
                         clock,
@@ -1524,7 +1504,8 @@ fn pp_loop<F: Future>(
                         radio,
                         clock,
                         soft,
-                        channel,
+                        &mut adv_schedule,
+                        &mut adv_channel,
                         adv_buf,
                         rsp_buf,
                         rx,
@@ -1542,7 +1523,8 @@ fn pp_loop<F: Future>(
                     radio,
                     clock,
                     soft,
-                    channel,
+                    &mut adv_schedule,
+                    &mut adv_channel,
                     adv_buf,
                     rsp_buf,
                     rx,
@@ -1628,14 +1610,11 @@ fn pp_loop<F: Future>(
                     PpAdv::Finished => break,
                 }
                 #[cfg(feature = "x2-ext-adv-coex")]
-                let interval_us = if soft.ll.ext_adv.enabled {
-                    u32::from(soft.ll.ext_adv.interval_slots) * 625
-                } else {
-                    soft.adv_interval_us()
-                };
-                #[cfg(not(feature = "x2-ext-adv-coex"))]
-                let interval_us = soft.adv_interval_us();
-                next_adv = clock.now_us().wrapping_add(interval_us);
+                if ext_enabled {
+                    adv_schedule.next_us = clock
+                        .now_us()
+                        .wrapping_add(u32::from(soft.ll.ext_adv.interval_slots) * 625);
+                }
             }
             // A link event was skipped, not a background expiry: the
             // reservation (if any) stays in the table until RunBackground
@@ -1645,20 +1624,7 @@ fn pp_loop<F: Future>(
             }
             Decision::BackgroundMissed { .. } => {
                 adv_work = None;
-                inc(45);
-                #[cfg(feature = "x2-ext-adv-coex")]
-                if ext_enabled {
-                    ext_inc(EXT_AUX_SKIP);
-                }
-                #[cfg(feature = "x2-ext-adv-coex")]
-                let interval_us = if soft.ll.ext_adv.enabled {
-                    u32::from(soft.ll.ext_adv.interval_slots) * 625
-                } else {
-                    soft.adv_interval_us()
-                };
-                #[cfg(not(feature = "x2-ext-adv-coex"))]
-                let interval_us = soft.adv_interval_us();
-                next_adv = clock.now_us().wrapping_add(interval_us);
+                adv_schedule.next_us = pp_missed_adv(soft, clock.now_us());
             }
             Decision::Close { id, reason, .. } => {
                 stop(radio, clock);
@@ -1670,7 +1636,6 @@ fn pp_loop<F: Future>(
                 #[cfg(feature = "secure")]
                 flush_bonds(store, att_store, clock, None);
                 put(2, 2);
-                next_adv = clock.now_us();
             }
             Decision::Invalid { id, .. } => {
                 stop(radio, clock);
@@ -1722,13 +1687,15 @@ fn pp_loop<F: Future>(
                 match request {
                     RadioRequest::Reset => {
                         stop(radio, clock);
+                        let _ = links.reset();
+                        adv_work = None;
                         soft.bridge.reset_finished();
                         if let Some(slot1) = soft.link_bridge_mut(1) {
                             slot1.reset_finished();
                         }
                         soft.reset_radio_stopped();
                         put(2, 2);
-                        next_adv = clock.now_us();
+                        adv_schedule.next_us = clock.now_us();
                     }
                     RadioRequest::Disconnect { reason } => diag_disconnect(reason),
                 }
@@ -1761,6 +1728,7 @@ struct CpInitiator {
 
 #[cfg(feature = "cp")]
 enum CpScan {
+    Missed,
     Idle,
     /// Target advertisement seen and the CONNECT_IND completed on air.
     Connect(ConnectParams, u32),
@@ -1776,8 +1744,6 @@ struct CpScanPacket {
     connect_done: Option<u32>,
 }
 
-#[cfg(feature = "cp")]
-const CP_SCAN_WINDOW_US: u32 = 6_000;
 /// A1 evidence: policy-1 initiator activity.
 ///
 /// 0 magic, 1 prepares, 2 accept-list length, 3 connectable advertisements
@@ -1816,8 +1782,6 @@ fn init_inc(index: usize) {
     };
     init_put(index, current.wrapping_add(1));
 }
-#[cfg(feature = "cp")]
-const CP_SCAN_CAPTURE_US: u32 = 700;
 #[cfg(feature = "cp")]
 const CP_INITIATOR_TIMEOUT_US: u32 = 6_000_000;
 #[cfg(feature = "cp")]
@@ -1967,15 +1931,15 @@ fn cp_receive_scan(
     clock: &Clock,
     rx: &mut DmaBuf<RX_DMA_MIN>,
     conn_buf: &mut CpConnInd,
-    until: u32,
-    expires: u32,
+    slots: u16,
+    end_us: u32,
     mut initiator: Option<&mut CpInitiator>,
-) -> Option<CpScanPacket> {
+) -> Result<Option<CpScanPacket>, ()> {
     radio.clear_rx_status();
     let now = clock.now_us();
-    if reached(now, until) || reached(now, expires) {
-        return None;
-    }
+    // Err means RX never started. A normal empty window is Ok(None).
+    let until = cp_scan_until(now, slots, end_us).ok_or(())?;
+    let expires = until.wrapping_add(CP_SCAN_CAPTURE_US);
     let window = until.wrapping_sub(now).saturating_mul(2);
     // SAFETY: `rx` is a static DMA buffer; every path returns only after
     // `stop` confirms idle or parks, so no window outlives this call.
@@ -1983,7 +1947,7 @@ fn cp_receive_scan(
         if !radio.stop(clock) {
             park();
         }
-        return None;
+        return Err(());
     }
     let mut capture = None;
     let crc_ok = loop {
@@ -1993,7 +1957,7 @@ fn cp_receive_scan(
             if !radio.stop(clock) {
                 park();
             }
-            return None;
+            return Ok(None);
         }
         if status.done {
             break status.crc_ok;
@@ -2010,7 +1974,7 @@ fn cp_receive_scan(
             if !radio.stop(clock) {
                 park();
             }
-            return None;
+            return Ok(None);
         }
     };
     let len = usize::from(rx.0[1]) + 2;
@@ -2117,15 +2081,7 @@ fn cp_receive_scan(
             init.resolved = Some((address, kind, identity));
         }
     }
-    Some(packet)
-}
-
-/// Next scan channel; the initiator covers all three advertising channels.
-#[cfg(feature = "cp")]
-fn cp_scan_channel(index: &mut u8) -> u8 {
-    let channel = 37 + *index;
-    *index = (*index + 1) % 3;
-    channel
+    Ok(Some(packet))
 }
 
 /// One passive-scan background fragment: feed reports to the Host, and arm the
@@ -2139,7 +2095,7 @@ fn cp_scan_fragment<F: Future>(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     conn_buf: &mut CpConnInd,
     scan_channel: u8,
-    window_us: u32,
+    end_us: u32,
     used: &[u32],
     initiator: &mut Option<CpInitiator>,
     mut app: Pin<&mut F>,
@@ -2147,7 +2103,7 @@ fn cp_scan_fragment<F: Future>(
     finish: u32,
 ) -> CpScan {
     if reached(clock.now_us(), finish) {
-        return CpScan::Idle;
+        return CpScan::Missed;
     }
     radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
     // The Host may cancel a pending creation; drop the prepared frame with it
@@ -2180,19 +2136,19 @@ fn cp_scan_fragment<F: Future>(
         }
     }
     radio.set_channel(scan_channel).unwrap();
-    let now = clock.now_us();
-    let until = now.wrapping_add(window_us);
-    let expires = earlier(finish, until.wrapping_add(CP_SCAN_CAPTURE_US));
     let mut out = CpScan::Idle;
-    if let Some(packet) = cp_receive_scan(
+    let Ok(received) = cp_receive_scan(
         radio,
         clock,
         rx,
         conn_buf,
-        until,
-        expires,
+        soft.scan_state().window_slots,
+        earlier(finish, end_us),
         initiator.as_mut(),
-    ) {
+    ) else {
+        return CpScan::Missed;
+    };
+    if let Some(packet) = received {
         if packet.crc_ok && packet.len >= 8 && soft.scan_state().enabled {
             if let Some(pdu) = wchble::ll::scan::Pdu::parse(&rx.0[..packet.len], true) {
                 if soft.push_adv_report(&pdu, 0) {
@@ -2268,26 +2224,18 @@ fn cp_loop<F: Future>(
     use wchble::ll::link::central::CentralLink;
     use wchble::ll::link::cp::CpLink;
     use wchble::ll::sched::{
-        BackgroundKind, BackgroundWindow, CompleteResult, Decision, EventOutcome, LinkId,
+        BackgroundKind, CompleteResult, Decision, EventOutcome, LinkId,
         LinkTable, WorkId,
     };
-    // Advertising fragment bound, scan window plus its capture tail, and the
-    // gap admitted after a switch.
-    const ADV_SPAN_US: u32 = 900;
-    const ADV_EXIT_US: u32 = 160;
-    const SCAN_EXIT_US: u32 = 160;
-    const SWITCH_GUARD_US: u32 = 300;
-
-    let mut links: LinkTable<CpLink<Ch585Aes>, MAX_LINKS> = LinkTable::new(SWITCH_GUARD_US);
+    let mut links: LinkTable<CpLink<Ch585Aes>, MAX_LINKS> = LinkTable::new(CP_SWITCH_GUARD_US);
     let mut live: [Option<(LinkId, u32)>; MAX_LINKS] = [None; MAX_LINKS];
     let mut bg_work: Option<WorkId> = None;
     let mut bg_is_scan = false;
-    let mut scan_bias = false;
     let mut adv_channel = 0u8;
     let mut scan_channel = 0u8;
     // Advertising and scanning keep separate due times: an advertising
     // fragment must not throttle the scan cadence the initiator depends on.
-    let mut next_adv = started;
+    let mut adv_schedule = AdvSchedule::new(started);
     let mut next_scan = started;
     let mut initiator: Option<CpInitiator> = None;
     while !reached(clock.now_us(), finish) {
@@ -2299,40 +2247,10 @@ fn cp_loop<F: Future>(
                 || initiator.is_some();
             let want_adv = soft.ll.adv.enabled && links.len() < MAX_LINKS;
             let scan_due = want_scan && reached(now, next_scan);
-            let adv_due = want_adv && reached(now, next_adv);
-            let scan = match (adv_due, scan_due) {
-                (_, false) => false,
-                (false, true) => true,
-                (true, true) => {
-                    scan_bias = !scan_bias;
-                    scan_bias
-                }
-            };
-            if scan_due || adv_due {
-                let start_us = now;
-                let window = if scan {
-                    // Honor the Host's scan window/interval: one 6 ms window
-                    // per pass leaves too little air time to find a peer.
-                    let span = u32::from(scan_state.window_slots)
-                        .saturating_mul(625)
-                        .max(CP_SCAN_WINDOW_US)
-                        .saturating_add(CP_SCAN_CAPTURE_US + 100);
-                    BackgroundWindow {
-                        kind: BackgroundKind::Scanning,
-                        start_us,
-                        end_us: start_us.wrapping_add(span),
-                        exit_us: SCAN_EXIT_US,
-                        priority: 0,
-                    }
-                } else {
-                    BackgroundWindow {
-                        kind: BackgroundKind::Advertising,
-                        start_us,
-                        end_us: start_us.wrapping_add(ADV_SPAN_US),
-                        exit_us: ADV_EXIT_US,
-                        priority: 0,
-                    }
-                };
+            if let Some(window) =
+                adv_schedule.cp_window(now, want_adv, scan_due, scan_state.window_slots)
+            {
+                let scan = window.kind == BackgroundKind::Scanning;
                 match links.insert_background(window, now) {
                     Ok(id) => {
                         bg_work = Some(id);
@@ -2340,8 +2258,7 @@ fn cp_loop<F: Future>(
                     }
                     Err(_) => {
                         inc(45);
-                        next_scan = now.wrapping_add(1_000);
-                        next_adv = now.wrapping_add(1_000);
+                        adv_schedule.retry_cp(now, scan, &mut next_scan);
                     }
                 }
             }
@@ -2390,12 +2307,12 @@ fn cp_loop<F: Future>(
                         live[usize::from(slot)] = None;
                         put(2, 2);
                         next_scan = clock.now_us();
-                        next_adv = clock.now_us();
                     }
                     wchble::ll::link::Control::Reset => {
                         let _ = links.complete(ticket, outcome);
                         stop(radio, clock);
                         let _ = links.reset();
+                        bg_work = None;
                         live = [None; MAX_LINKS];
                         initiator = None;
                         soft.clear_pending_connect();
@@ -2403,7 +2320,7 @@ fn cp_loop<F: Future>(
                         soft.reset_radio_stopped();
                         put(2, 2);
                         next_scan = clock.now_us();
-                        next_adv = clock.now_us();
+                        adv_schedule.next_us = clock.now_us();
                     }
                     wchble::ll::link::Control::Finish => break,
                     wchble::ll::link::Control::StopTimeout => {
@@ -2417,26 +2334,23 @@ fn cp_loop<F: Future>(
             Decision::RunBackground { ticket, .. } => {
                 if links.begin_background(ticket, now).is_err() {
                     let _ = links.cancel_background(ticket);
+                    let _ = links.remove_background(ticket.id());
                     bg_work = None;
                     inc(45);
-                    next_scan = clock.now_us().wrapping_add(1_000);
-                    next_adv = clock.now_us().wrapping_add(1_000);
+                    adv_schedule.retry_cp(clock.now_us(), bg_is_scan, &mut next_scan);
                     continue;
                 }
                 let mut connected = None;
+                let mut scan_missed = false;
                 if bg_is_scan {
-                    let channel = cp_scan_channel(&mut scan_channel);
-                    let scan_window_us = u32::from(soft.scan_state().window_slots)
-                        .saturating_mul(625)
-                        .max(CP_SCAN_WINDOW_US);
-                    if let CpScan::Connect(params, end) = cp_scan_fragment(
+                    match cp_scan_fragment(
                         radio,
                         clock,
                         soft,
                         rx,
                         conn_buf,
-                        channel,
-                        scan_window_us,
+                        37 + scan_channel,
+                        ticket.end_us(),
                         &core::array::from_fn::<u32, MAX_LINKS, _>(|i| {
                             live[i].map_or(0, |(_, aa)| aa)
                         }),
@@ -2445,15 +2359,17 @@ fn cp_loop<F: Future>(
                         app_stats,
                         finish,
                     ) {
-                        connected = Some((params, end));
+                        CpScan::Connect(params, end) => connected = Some((params, end)),
+                        CpScan::Idle => {}
+                        CpScan::Missed => scan_missed = true,
                     }
                 } else {
-                    let channel = pp_adv_channel(soft, &mut adv_channel);
                     match pp_adv_fragment(
                         radio,
                         clock,
                         soft,
-                        channel,
+                        &mut adv_schedule,
+                        &mut adv_channel,
                         adv_buf,
                         rsp_buf,
                         rx,
@@ -2481,7 +2397,13 @@ fn cp_loop<F: Future>(
                     inc(34);
                 }
                 bg_work = None;
+                if scan_missed {
+                    inc(45);
+                    adv_schedule.retry_cp(idle, true, &mut next_scan);
+                    continue;
+                }
                 if bg_is_scan {
+                    scan_channel = (scan_channel + 1) % 3;
                     put(48, get(48).wrapping_add(1));
                 } else {
                     // 43 is outside the engine and trace slots; 40 is the
@@ -2494,9 +2416,6 @@ fn cp_loop<F: Future>(
                         .saturating_mul(625)
                         .max(1_000);
                     next_scan = clock.now_us().wrapping_add(interval);
-                } else {
-                    let interval_us = soft.adv_interval_us();
-                    next_adv = clock.now_us().wrapping_add(interval_us);
                 }
                 if let Some((params, end)) = connected {
                     if bg_is_scan {
@@ -2553,8 +2472,7 @@ fn cp_loop<F: Future>(
             Decision::BackgroundMissed { .. } => {
                 bg_work = None;
                 inc(45);
-                next_scan = clock.now_us().wrapping_add(1_000);
-                next_adv = clock.now_us().wrapping_add(1_000);
+                adv_schedule.retry_cp(clock.now_us(), bg_is_scan, &mut next_scan);
             }
             Decision::Close { id, reason, .. } => {
                 stop(radio, clock);
@@ -2565,7 +2483,6 @@ fn cp_loop<F: Future>(
                 flush_bonds(store, att_store, clock, None);
                 put(2, 2);
                 next_scan = clock.now_us();
-                next_adv = clock.now_us();
             }
             Decision::Invalid { id, .. } => {
                 stop(radio, clock);
@@ -2588,6 +2505,14 @@ fn cp_loop<F: Future>(
             Decision::Idle { until_us } => {
                 #[cfg(feature = "secure")]
                 flush_bonds(store, att_store, clock, None);
+                // Until an advertising window is queued, the link table has
+                // no visibility of the advertising deadline.
+                let until_us = if bg_work.is_none() && soft.adv_enabled() && links.len() < MAX_LINKS
+                {
+                    earlier(until_us, adv_schedule.next_us)
+                } else {
+                    until_us
+                };
                 idle(
                     soft,
                     app.as_mut(),
@@ -2610,6 +2535,8 @@ fn cp_loop<F: Future>(
                 match request {
                     RadioRequest::Reset => {
                         stop(radio, clock);
+                        let _ = links.reset();
+                        bg_work = None;
                         cp_finish_reset(soft);
                         soft.reset_radio_stopped();
                         live = [None; MAX_LINKS];
@@ -2617,7 +2544,7 @@ fn cp_loop<F: Future>(
                         soft.clear_pending_connect();
                         put(2, 2);
                         next_scan = clock.now_us();
-                        next_adv = clock.now_us();
+                        adv_schedule.next_us = clock.now_us();
                     }
                     RadioRequest::Disconnect { reason } => diag_disconnect(reason),
                 }
@@ -2938,7 +2865,7 @@ fn main() -> ! {
     #[cfg(not(any(feature = "pp", feature = "cp")))]
     let mut session: Option<Session> = None;
     #[cfg(not(any(feature = "pp", feature = "cp")))]
-    let mut next_adv = started;
+    let mut adv_schedule = AdvSchedule::new(started);
     put(2, 2);
     #[cfg(feature = "pp")]
     {
@@ -3015,7 +2942,7 @@ fn main() -> ! {
                 wchble::ll::link::Control::Closed(_) => {
                     session = None;
                     put(2, 2);
-                    next_adv = clock.now_us();
+                    adv_schedule.next_us = clock.now_us();
                     continue;
                 }
                 wchble::ll::link::Control::Reset => {
@@ -3055,14 +2982,11 @@ fn main() -> ! {
                 .all(|&(kind, address, irk)| soft.privacy_has_peer(kind, address, &irk)),
         );
         #[cfg(feature = "x2-ext-adv")]
-        let idle_until = if soft.ll.ext_adv.enabled && !reached(now, next_adv) {
-            next_adv
-        } else {
-            now.wrapping_add(3000)
-        };
+        let wait_for_adv = soft.ll.ext_adv.enabled && !reached(now, adv_schedule.next_us);
         #[cfg(not(feature = "x2-ext-adv"))]
-        let idle_until = if soft.adv_enabled() && !reached(now, next_adv) {
-            next_adv
+        let wait_for_adv = soft.adv_enabled();
+        let idle_until = if wait_for_adv {
+            adv_schedule.next_us
         } else {
             now.wrapping_add(3000)
         };
@@ -3077,7 +3001,7 @@ fn main() -> ! {
         // primary channels each pointing at its own AUX_ADV_IND.
         #[cfg(feature = "x2-ext-adv")]
         {
-            if !soft.ll.ext_adv.enabled || !reached(clock.now_us(), next_adv) {
+            if !soft.ll.ext_adv.enabled || !reached(clock.now_us(), adv_schedule.next_us) {
                 continue;
             }
             // Seed the duration countdown once per enable.
@@ -3104,13 +3028,13 @@ fn main() -> ! {
             } else {
                 ext_inc(EXT_EVENTS);
             }
-            next_adv = clock
+            adv_schedule.next_us = clock
                 .now_us()
                 .wrapping_add(u32::from(soft.ll.ext_adv.interval_slots) * 625);
             continue;
         }
         #[cfg(not(feature = "x2-ext-adv"))]
-        if !soft.adv_enabled() || !reached(clock.now_us(), next_adv) {
+        if !soft.adv_enabled() || adv_schedule.window_start(clock.now_us(), 0).is_none() {
             continue;
         }
         #[cfg(not(feature = "x2-ext-adv"))]
@@ -3125,10 +3049,7 @@ fn main() -> ! {
                 inc(63);
                 break;
             };
-            for channel in [37u8, 38, 39] {
-                if soft.ll.adv.channel_map & (1 << (channel - 37)) == 0 {
-                    continue;
-                }
+            for channel in adv_schedule.begin_sweep(&soft.ll.adv, clock.now_us()) {
                 if reached(clock.now_us(), finish) {
                     break;
                 }
@@ -3245,7 +3166,6 @@ fn main() -> ! {
                     inc(9);
                 }
             }
-            next_adv = clock.now_us().wrapping_add(soft.adv_interval_us());
         }
     }
     stop(&mut radio, &clock);
