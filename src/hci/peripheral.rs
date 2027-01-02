@@ -31,6 +31,34 @@ pub(super) fn earlier(a: u32, b: u32) -> u32 {
     }
 }
 
+/// Deliver `after_close` hooks for a link retired by
+/// [`PeripheralRunner::recover_quiescent`] once no live link or Reset is
+/// pending.
+#[inline(never)]
+fn flush_pending_after_close<I, E>(
+    soft: &mut SoftRunner,
+    state: &mut RunnerState,
+    idle: &mut I,
+    extras: &mut E,
+) where
+    I: IdleHook,
+    E: LinkExtras,
+{
+    if !state.pending_after_close {
+        return;
+    }
+    if soft.bridge_slot(0).is_connected() || soft.reset_pending() {
+        return;
+    }
+    let extras_after_close = state.pending_extras_after_close;
+    state.pending_extras_after_close = false;
+    state.pending_after_close = false;
+    if extras_after_close {
+        extras.after_close(soft);
+    }
+    idle.after_close(soft);
+}
+
 use super::connection::{ConnectionInfo, RadioRequest};
 use super::controller::SoftController;
 use super::link::{AesFromKey, LinkExtras, RunnerHost};
@@ -44,6 +72,9 @@ struct RunnerState {
     /// An unconfirmed radio stop latches the runner faulted until
     /// [`PeripheralRunner::recover_quiescent`] observes idle.
     stop_unconfirmed: bool,
+    /// A [`link::Session`] initialized in `self.session` that is still live.
+    /// On a stop fault the session is kept in place until recovery drops it.
+    session_live: bool,
     /// A link retired by [`PeripheralRunner::recover_quiescent`] still owes
     /// its `IdleHook::after_close` (and extras) notification on the next run.
     pending_after_close: bool,
@@ -54,6 +85,7 @@ impl RunnerState {
     const fn new() -> Self {
         Self {
             stop_unconfirmed: false,
+            session_live: false,
             pending_after_close: false,
             pending_extras_after_close: false,
         }
@@ -83,7 +115,7 @@ impl<A: AesFromKey> BleResources<A> {
     pub fn init_in_place<'a>(slot: &'a mut MaybeUninit<Self>) -> &'a mut Self {
         let ptr = slot.as_mut_ptr();
         // SAFETY: `ptr` points to valid, uninitialized `BleResources` storage.
-        // `DmaBuf<N>` is `#[repr(transparent)]` over `[u8; N]`, so zeroing its
+        // `DmaBuf<N>` is `#[repr(align(4))]` over `[u8; N]`, so zeroing its
         // bytes produces valid `DmaBuf` values, and `SoftRunner::new_in_place`
         // initializes `soft` in place without stack temporaries.
         unsafe {
@@ -142,8 +174,9 @@ pub enum PeripheralOutcome {
     BudgetElapsed,
     /// Failed to build a scan response PDU; the radio was stopped cleanly.
     BuildScanRspFailed,
-    /// Radio failed to stop cleanly. Check [`PeripheralRunner::is_faulted`]
-    /// to see whether hardware idle remains unconfirmed.
+    /// Radio failed to stop cleanly, or channel setup failed before arming
+    /// DMA. Check [`PeripheralRunner::is_faulted`] to distinguish an
+    /// unconfirmed stop from a radio that stayed idle.
     RadioFault,
 }
 
@@ -348,11 +381,13 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
     /// Attempt to confirm the radio idle after an unconfirmed stop and clear
     /// the fault latch so scheduling can resume.
     ///
-    /// Returns `true` only once `radio.stop(clock)` confirms idle. On `false`
-    /// the runner stays faulted without rearming or touching DMA buffers. A
-    /// link still open when the stop failed is retired cleanly once quiescence
-    /// is confirmed, and its `after_close` hooks run on the next
-    /// [`Self::run`].
+    /// Returns `true` immediately when the runner is not faulted, without
+    /// probing the radio. Otherwise returns `true` only once
+    /// `radio.stop(clock)` confirms idle. On `false` the runner stays faulted
+    /// without rearming or touching DMA buffers. A link or session still open
+    /// when the stop failed is retired cleanly once quiescence is confirmed,
+    /// and its `after_close` hooks run on the next [`Self::run`] (unless a
+    /// Reset supersedes them first).
     ///
     /// # Safety
     ///
@@ -376,8 +411,20 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         // SAFETY: `init_in_place` always initializes `soft`.
         let soft = unsafe { res.soft.assume_init_mut() };
         soft.radio_stop_confirmed();
+        let had_session = res.state.session_live;
+        if had_session {
+            res.state.session_live = false;
+            // SAFETY: the faulted session was initialized by `init_session`
+            // and kept in place until `stop` confirmed idle.
+            unsafe { core::ptr::drop_in_place(res.session.as_mut_ptr()) };
+        }
         if soft.bridge_slot(0).is_connected() {
             soft.close_link_slot(0, 0x1f);
+            res.state.pending_after_close = true;
+            res.state.pending_extras_after_close = true;
+        } else if had_session {
+            // Session accepted on air but never published to the Host: no
+            // Disconnection Complete, but both close hooks are still owed.
             res.state.pending_after_close = true;
             res.state.pending_extras_after_close = true;
         }
@@ -395,43 +442,28 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         soft.mark_radio_stop_unconfirmed(HCI_HARDWARE_FAILURE);
     }
 
-    /// Deliver `after_close` hooks for a link retired by
-    /// [`Self::recover_quiescent`] once no live link or Reset is pending.
-    #[inline(never)]
-    fn flush_pending_after_close<I, E>(&mut self, idle: &mut I, extras: &mut E)
-    where
-        I: IdleHook,
-        E: LinkExtras<Aes = A>,
-    {
-        let res = &mut *self.resources;
-        if !res.state.pending_after_close {
-            return;
-        }
-        // SAFETY: `init_in_place` always initializes `soft`.
-        let soft = unsafe { res.soft.assume_init_mut() };
-        if soft.bridge_slot(0).is_connected() || soft.reset_pending() {
-            return;
-        }
-        let extras_after_close = res.state.pending_extras_after_close;
-        res.state.pending_extras_after_close = false;
-        res.state.pending_after_close = false;
-        if extras_after_close {
-            extras.after_close(soft);
-        }
-        idle.after_close(soft);
-    }
-
     /// Run the BLE peripheral advertising and connection loop.
+    ///
+    /// Link state persists in [`BleResources`] across finite runs so callers
+    /// can resume cleanly after [`PeripheralOutcome::BudgetElapsed`].
+    ///
+    /// # Safety
+    ///
+    /// `radio`'s [`LinkRadio::stop`] must truthfully confirm that the hardware
+    /// can no longer read TX or write RX storage.
     ///
     /// If this call returns [`PeripheralOutcome::RadioFault`] with
     /// [`Self::is_faulted`] `true`, hardware idle is still unconfirmed: the
-    /// caller must keep `radio` and the [`BleResources`] backing `self` valid,
-    /// unmodified, and at the same addresses — without moving, reusing, or
-    /// dropping either — until [`Self::recover_quiescent`] confirms idle or
-    /// the device resets. Re-entering `run` while faulted returns
+    /// caller must keep both `radio` (including any internal DMA bounce
+    /// storage) and the [`BleResources`] backing `self` valid, unmodified, and
+    /// at the same addresses — without moving, reusing, or dropping either —
+    /// until [`Self::recover_quiescent`] confirms idle or the device resets.
+    /// Host-side [`Self::soft_mut`] pumping (for example to answer a Reset) is
+    /// allowed; re-entering `run` while faulted returns
     /// [`PeripheralOutcome::RadioFault`] without touching the radio or DMA
     /// buffers.
-    pub fn run<R, C, I, E>(
+    #[inline(never)]
+    pub unsafe fn run<R, C, I, E>(
         &mut self,
         radio: &mut R,
         clock: &C,
@@ -448,7 +480,6 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         if self.is_faulted() {
             return PeripheralOutcome::RadioFault;
         }
-        self.flush_pending_after_close(idle, extras);
         let finish = config
             .duration_us
             .map(|budget| clock.now_us().wrapping_add(budget));
@@ -489,7 +520,6 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
     {
         let mut rng = clock.now_us() | 1;
         while finish.is_none_or(|f| !reached(clock.now_us(), f)) {
-            idle.on_event(PeripheralEvent::State(PeripheralState::Advertising));
             // SAFETY: `init_in_place` always initializes `soft`.
             let soft = unsafe { self.resources.soft.assume_init_mut() };
             if let Some(request) = soft.bridge.take_radio_request() {
@@ -501,6 +531,10 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                         }
                         soft.bridge.reset_finished();
                         soft.reset_radio_stopped();
+                        // A successful Reset supersedes a retired link's
+                        // deferred close hooks.
+                        self.resources.state.pending_after_close = false;
+                        self.resources.state.pending_extras_after_close = false;
                         idle.on_event(PeripheralEvent::RadioReset);
                     }
                     RadioRequest::Disconnect { reason } => {
@@ -508,6 +542,8 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                     }
                 }
             }
+            flush_pending_after_close(soft, &mut self.resources.state, idle, extras);
+            idle.on_event(PeripheralEvent::State(PeripheralState::Advertising));
             idle.on_adv_tick(soft);
             if soft.adv_enabled() {
                 soft.poll_privacy(clock.now_us());
@@ -542,14 +578,21 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                     AdvStep::ChannelErr => return AdvertiseOutcome::ChannelErr,
                     AdvStep::Fault => return AdvertiseOutcome::StopUnconfirmed,
                     AdvStep::Connect(params, end) => {
-                        if !self
-                            .run_connection(radio, clock, idle, extras, config, params, end, finish)
-                        {
+                        let close = self.run_connection(
+                            radio, clock, idle, extras, config, params, end, finish,
+                        );
+                        if close == ConnectionEnd::StopUnconfirmed {
                             return AdvertiseOutcome::StopUnconfirmed;
                         }
                         if !radio.stop(clock) {
                             idle.on_event(PeripheralEvent::RadioFault);
                             return AdvertiseOutcome::StopUnconfirmed;
+                        }
+                        if close == ConnectionEnd::BudgetFinished {
+                            // The session budget ended without closing the
+                            // link; report the close only once the radio is
+                            // confirmed idle.
+                            idle.after_close(self.resources.soft_mut());
                         }
                         idle.on_event(PeripheralEvent::State(PeripheralState::Advertising));
                         radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
@@ -617,8 +660,10 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             return AdvStep::ChannelErr;
         }
         idle.on_event(PeripheralEvent::AdvTxAttempt);
-        // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
-        // the engine on error; `adv` lives for the entire call.
+        // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or
+        // returns an error after which `stop` must confirm idle before the
+        // frame is reused; `adv` lives for the entire call and the failed
+        // stop latches the fault below.
         if unsafe { radio.tx_basic(clock, &self.resources.adv.0[..adv_len], 10_000, None) }.is_err()
         {
             idle.on_event(PeripheralEvent::AdvTxErr);
@@ -734,7 +779,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         params: ConnectParams,
         end: u32,
         finish: Option<u32>,
-    ) -> bool
+    ) -> ConnectionEnd
     where
         R: LinkRadio,
         C: InstantUs,
@@ -750,6 +795,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             init_session(session_ptr, soft, params, end, began, config.local_features);
             &mut *session_ptr
         };
+        self.resources.state.session_live = true;
         if soft.ll.adv.random_addr && crate::ll::privacy::is_resolvable(soft.ll.adv.own_addr) {
             session.set_own_rpa(soft.ll.adv.own_addr);
         }
@@ -782,6 +828,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             finish
         };
         let mut terminating = false;
+        let mut budget_finished = false;
 
         let ok = loop {
             if let Some((terminate_at, _)) = schedule {
@@ -816,11 +863,14 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                 }
                 Control::Closed(_) | Control::Reset => break true,
                 Control::Finish => {
-                    if config.terminate_before_budget
-                        && !link::close_session(&mut host, radio, clock, &*session, 0x16)
-                    {
-                        idle.on_event(PeripheralEvent::RadioFault);
-                        break false;
+                    if config.terminate_before_budget {
+                        if !link::close_session(&mut host, radio, clock, &*session, 0x16) {
+                            idle.on_event(PeripheralEvent::RadioFault);
+                            break false;
+                        }
+                    } else {
+                        // Budget ended without closing the Host-facing link.
+                        budget_finished = true;
                     }
                     break true;
                 }
@@ -831,13 +881,35 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             }
         };
 
+        if !ok {
+            // Keep the session in place until `recover_quiescent` confirms
+            // idle; it is then dropped and its close hooks are delivered.
+            return ConnectionEnd::StopUnconfirmed;
+        }
         // SAFETY: `session_ptr` was initialized by `init_session` and is no longer borrowed.
         unsafe { core::ptr::drop_in_place(session_ptr) };
-        if ok {
-            idle.after_close(self.resources.soft_mut());
+        self.resources.state.session_live = false;
+        if budget_finished {
+            // The caller reports `IdleHook::after_close` only after its own
+            // `radio.stop` confirms idle.
+            return ConnectionEnd::BudgetFinished;
         }
-        ok
+        idle.after_close(self.resources.soft_mut());
+        ConnectionEnd::Closed
     }
+}
+
+/// How [`PeripheralRunner::run_connection`] left the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionEnd {
+    /// `close_session` stopped the radio and notified both close hooks.
+    Closed,
+    /// The session budget ended without closing the Host link; the caller
+    /// stops the radio and reports `IdleHook::after_close` once confirmed.
+    BudgetFinished,
+    /// A radio stop could not be confirmed; the session stays live for
+    /// [`PeripheralRunner::recover_quiescent`].
+    StopUnconfirmed,
 }
 
 enum AdvStep {
@@ -1170,11 +1242,63 @@ mod tests {
         }
     }
 
+    /// Idle hook that only counts `after_close` notifications.
+    struct HookIdle {
+        closes: u32,
+    }
+
+    impl IdleHook for HookIdle {
+        fn on_idle(&mut self, _soft: &mut SoftRunner, _until_us: u32, _deadline: Option<u32>) {}
+        fn after_close(&mut self, _soft: &mut SoftRunner) {
+            self.closes += 1;
+        }
+    }
+
+    /// Extras that only count `after_close` notifications.
+    #[derive(Default)]
+    struct HookExtras {
+        closes: u32,
+    }
+
+    impl LinkExtras for HookExtras {
+        type Aes = crate::crypto::Aes128;
+        fn after_close(&mut self, _soft: &mut SoftRunner) {
+            self.closes += 1;
+        }
+    }
+
+    fn test_connection_info() -> ConnectionInfo {
+        ConnectionInfo {
+            handle: 1,
+            role: crate::ll::Role::Peripheral,
+            peer_address_type: 0,
+            peer_address: [1, 2, 3, 4, 5, 6],
+            interval: 6,
+            latency: 0,
+            supervision_timeout: 400,
+            master_clock_accuracy: 0,
+            peer_rpa: None,
+            local_rpa: None,
+            peer_identity: None,
+        }
+    }
+
+    fn test_connect_params() -> ConnectParams {
+        ConnectParams::parse(
+            &crate::ll::conn::tests::connect_pdu(),
+            true,
+            [0xc0; 6],
+            true,
+        )
+        .unwrap()
+    }
+
     struct FakeRadio {
         stop_ok: bool,
         channel_err: bool,
         stop_calls: u32,
         tx_calls: u32,
+        ops: u32,
     }
 
     impl FakeRadio {
@@ -1184,6 +1308,7 @@ mod tests {
                 channel_err: false,
                 stop_calls: 0,
                 tx_calls: 0,
+                ops: 0,
             }
         }
     }
@@ -1197,6 +1322,7 @@ mod tests {
         }
         fn shut(&mut self) {}
         fn set_channel(&mut self, _channel: Channel) -> Result<()> {
+            self.ops += 1;
             if self.channel_err {
                 Err(Error::InvalidState)
             } else {
@@ -1206,8 +1332,12 @@ mod tests {
         fn channel(&self) -> Channel {
             37
         }
-        fn set_aa_crc(&mut self, _access_address: u32, _crc_init: u32) {}
-        fn set_phy(&mut self, _tx: PhyMode, _rx: PhyMode) {}
+        fn set_aa_crc(&mut self, _access_address: u32, _crc_init: u32) {
+            self.ops += 1;
+        }
+        fn set_phy(&mut self, _tx: PhyMode, _rx: PhyMode) {
+            self.ops += 1;
+        }
         fn set_whiten_disabled(&mut self, _disabled: bool) {}
         fn set_encrypt(&mut self, _enabled: bool) {}
         fn set_callback(&mut self, _cb: Option<RfCallback>) {}
@@ -1218,6 +1348,7 @@ mod tests {
             _timeout_half_us: u32,
             _start_cputime: Option<u32>,
         ) -> Result<()> {
+            self.ops += 1;
             self.tx_calls += 1;
             Err(Error::Timeout)
         }
@@ -1227,6 +1358,7 @@ mod tests {
             _rxbuf: &mut [u8],
             _window_half_us: u32,
         ) -> Result<()> {
+            self.ops += 1;
             Err(Error::Timeout)
         }
         fn rssi(&self) -> i8 {
@@ -1244,6 +1376,7 @@ mod tests {
         }
         fn note_capture(&mut self, _now_us: u32) {}
         fn stop<T: InstantUs>(&mut self, _clock: &T) -> bool {
+            self.ops += 1;
             self.stop_calls += 1;
             self.stop_ok
         }
@@ -1361,13 +1494,17 @@ mod tests {
             clock: &clock,
         };
         let mut extras = NoopExtras::default();
-        let outcome = runner.run(
-            &mut radio,
-            &clock,
-            &mut idle,
-            &mut extras,
-            PeripheralConfig::new([0; 8]).with_duration_us(10_000),
-        );
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
         assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
         assert!(radio.stop_calls >= 1);
     }
@@ -1386,14 +1523,19 @@ mod tests {
             clock: &clock,
         };
         let mut extras = NoopExtras::default();
-        let outcome = runner.run(
-            &mut radio,
-            &clock,
-            &mut idle,
-            &mut extras,
-            PeripheralConfig::new([0; 8]).with_duration_us(10_000),
-        );
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
         assert_eq!(outcome, PeripheralOutcome::RadioFault);
+        assert!(runner.is_faulted());
     }
 
     #[test]
@@ -1411,6 +1553,7 @@ mod tests {
         soft.ll.adv.enabled = true;
         soft.ll.adv.channel_map = 7;
         assert!(soft.ll.adv.set_adv_data(3, &[2, 1, 1]));
+        assert!(soft.ll.adv.set_scan_rsp(3, &[2, 1, 7]));
         let mut fut = core::pin::pin!(poll_fn(|_| Poll::<()>::Pending));
         let mut idle = FutureIdle {
             future: fut.as_mut(),
@@ -1419,12 +1562,16 @@ mod tests {
         let mut extras = NoopExtras::default();
         let cfg = PeripheralConfig::new([0; 8]).with_duration_us(100_000);
 
-        let outcome = runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg);
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe { runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg) };
         assert_eq!(outcome, PeripheralOutcome::RadioFault);
         assert!(runner.is_faulted());
         assert_eq!(radio.tx_calls, 1);
         assert_eq!(radio.stop_calls, 1);
         let adv_snapshot = runner.resources.adv.0;
+        let rsp_snapshot = runner.resources.rsp.0;
+        let ops_snapshot = radio.ops;
         assert_eq!(adv_snapshot[10], 1);
 
         // HCI Reset is refused with Hardware Failure while idle is unconfirmed.
@@ -1441,14 +1588,19 @@ mod tests {
         assert_eq!(reset_status, Some(0x03));
 
         // Re-entering `run` while faulted must not touch the radio or rebuild
-        // the advertising frame in the DMA buffer.
+        // either advertising buffer.
         assert!(runner.soft_mut().ll.adv.set_adv_data(3, &[2, 1, 2]));
-        let outcome = runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg);
+        assert!(runner.soft_mut().ll.adv.set_scan_rsp(3, &[2, 1, 8]));
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe { runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg) };
         assert_eq!(outcome, PeripheralOutcome::RadioFault);
         assert!(runner.is_faulted());
+        assert_eq!(radio.ops, ops_snapshot);
         assert_eq!(radio.tx_calls, 1);
         assert_eq!(radio.stop_calls, 1);
         assert_eq!(runner.resources.adv.0, adv_snapshot);
+        assert_eq!(runner.resources.rsp.0, rsp_snapshot);
 
         // Recovery keeps refusing until `stop` confirms idle.
         assert!(!unsafe { runner.recover_quiescent(&mut radio, &clock) });
@@ -1459,72 +1611,43 @@ mod tests {
         assert!(unsafe { runner.recover_quiescent(&mut radio, &clock) });
         assert!(!runner.is_faulted());
 
-        // Once recovered, the runner rearms and rebuilds the frame.
-        let outcome = runner.run(
-            &mut radio,
-            &clock,
-            &mut idle,
-            &mut extras,
-            PeripheralConfig::new([0; 8]).with_duration_us(10_000),
-        );
+        // Once recovered, the runner rearms and rebuilds the frames.
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
         assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
         assert!(radio.tx_calls >= 2);
         assert_eq!(runner.resources.adv.0[10], 2);
+        assert_eq!(runner.resources.rsp.0[10], 8);
     }
 
     #[test]
     fn recovery_retires_interrupted_link_and_runs_after_close() {
         extern crate std;
         use crate::hci::transport::{self, PacketKind};
-        use crate::ll::Role;
 
         let _guard = crate::hci::test_lock::lock();
         transport::drain_channels_for_test();
-
-        struct Idle {
-            closes: u32,
-        }
-        impl IdleHook for Idle {
-            fn on_idle(&mut self, _soft: &mut SoftRunner, _until_us: u32, _deadline: Option<u32>) {}
-            fn after_close(&mut self, _soft: &mut SoftRunner) {
-                self.closes += 1;
-            }
-        }
-        #[derive(Default)]
-        struct Extras {
-            closes: u32,
-        }
-        impl LinkExtras for Extras {
-            type Aes = crate::crypto::Aes128;
-            fn after_close(&mut self, _soft: &mut SoftRunner) {
-                self.closes += 1;
-            }
-        }
 
         let mut slot = MaybeUninit::<BleResources>::uninit();
         let resources = BleResources::init_in_place(&mut slot);
         let (_controller, mut runner) = peripheral(resources);
         let clock = FakeClock::new();
         let mut radio = FakeRadio::new(false);
-        let mut idle = Idle { closes: 0 };
-        let mut extras = Extras::default();
-        let info = ConnectionInfo {
-            handle: 1,
-            role: Role::Peripheral,
-            peer_address_type: 0,
-            peer_address: [1, 2, 3, 4, 5, 6],
-            interval: 6,
-            latency: 0,
-            supervision_timeout: 400,
-            master_clock_accuracy: 0,
-            peer_rpa: None,
-            local_rpa: None,
-            peer_identity: None,
-        };
+        let mut idle = HookIdle { closes: 0 };
+        let mut extras = HookExtras::default();
         runner
             .soft_mut()
             .bridge_slot_mut(0)
-            .connected(info)
+            .connected(test_connection_info())
             .unwrap();
         let soft = runner.soft_mut();
         soft.ll.adv.enabled = true;
@@ -1532,8 +1655,10 @@ mod tests {
         assert!(soft.ll.adv.set_adv_data(3, &[2, 1, 1]));
 
         let cfg = PeripheralConfig::new([0; 8]).with_duration_us(100_000);
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
         assert_eq!(
-            runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg),
+            unsafe { runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg) },
             PeripheralOutcome::RadioFault
         );
         assert!(runner.is_faulted());
@@ -1562,16 +1687,256 @@ mod tests {
         }
         assert_eq!(reasons, std::vec![0x1f]);
 
-        // The next run delivers the deferred after_close hooks.
-        let outcome = runner.run(
-            &mut radio,
-            &clock,
-            &mut idle,
-            &mut extras,
-            PeripheralConfig::new([0; 8]).with_duration_us(10_000),
-        );
+        // The next run delivers the deferred after_close hooks once.
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
         assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
         assert_eq!((idle.closes, extras.closes), (1, 1));
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
+        assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
+        assert_eq!((idle.closes, extras.closes), (1, 1));
+    }
+
+    #[test]
+    fn unpublished_session_fault_keeps_close_hooks_on_recovery() {
+        let _guard = crate::hci::test_lock::lock();
+        let mut slot = MaybeUninit::<BleResources>::uninit();
+        let resources = BleResources::init_in_place(&mut slot);
+        let (_controller, mut runner) = peripheral(resources);
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new(false);
+        let mut idle = HookIdle { closes: 0 };
+        let mut extras = HookExtras::default();
+        let began = clock.now_us();
+        // SAFETY: the session slot is uninitialized and no previous session
+        // is live; `init_session` writes a fresh session in place.
+        unsafe {
+            init_session(
+                runner.resources.session.as_mut_ptr(),
+                runner.soft_mut(),
+                test_connect_params(),
+                began.wrapping_add(624),
+                began,
+                [0; 8],
+            );
+        }
+        runner.resources.state.session_live = true;
+        let soft = runner.soft_mut();
+        soft.ll.adv.enabled = true;
+        soft.ll.adv.channel_map = 7;
+        assert!(soft.ll.adv.set_adv_data(3, &[2, 1, 1]));
+
+        let cfg = PeripheralConfig::new([0; 8]).with_duration_us(100_000);
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        assert_eq!(
+            unsafe { runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg) },
+            PeripheralOutcome::RadioFault
+        );
+        assert!(runner.is_faulted());
+        assert!(runner.resources.state.session_live);
+        assert!(!runner.soft().bridge_slot(0).is_connected());
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        // The session stays live until idle is confirmed.
+        assert!(!unsafe { runner.recover_quiescent(&mut radio, &clock) });
+        assert!(runner.resources.state.session_live);
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        radio.stop_ok = true;
+        assert!(unsafe { runner.recover_quiescent(&mut radio, &clock) });
+        assert!(!runner.is_faulted());
+        assert!(!runner.resources.state.session_live);
+        assert!(!runner.soft().bridge_slot(0).is_connected());
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        // Both close hooks are delivered once on the next run. The link was
+        // never published, so no Host Disconnection Complete is queued.
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
+        assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
+        assert_eq!((idle.closes, extras.closes), (1, 1));
+    }
+
+    #[test]
+    fn budget_finished_session_defers_after_close_until_stop_confirms() {
+        let _guard = crate::hci::test_lock::lock();
+        let mut slot = MaybeUninit::<BleResources>::uninit();
+        let resources = BleResources::init_in_place(&mut slot);
+        let (_controller, mut runner) = peripheral(resources);
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new(false);
+        let mut idle = HookIdle { closes: 0 };
+        let mut extras = HookExtras::default();
+        runner
+            .soft_mut()
+            .bridge_slot_mut(0)
+            .connected(test_connection_info())
+            .unwrap();
+        let params = test_connect_params();
+        let began = clock.now_us();
+        let cfg = PeripheralConfig::new([0; 8])
+            .with_terminate_before_budget(false)
+            .with_duration_us(10_000);
+        // SAFETY: FakeRadio never touches memory after `stop`; the session
+        // slot is uninitialized and no previous session is live.
+        let ended = unsafe {
+            runner.run_connection(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                &cfg,
+                params,
+                began,
+                Some(began),
+            )
+        };
+        assert_eq!(ended, ConnectionEnd::BudgetFinished);
+        assert!(!runner.resources.state.session_live);
+        // IdleHook is deferred until the outer `radio.stop` confirms idle.
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        // Simulate that outer stop failing: the runner latches and recovery
+        // retires the still-open link, delivering both hooks exactly once.
+        runner.latch_fault();
+        assert!(runner.is_faulted());
+        assert!(runner.soft().bridge_slot(0).is_connected());
+        assert!(!unsafe { runner.recover_quiescent(&mut radio, &clock) });
+        radio.stop_ok = true;
+        assert!(unsafe { runner.recover_quiescent(&mut radio, &clock) });
+        assert!(!runner.is_faulted());
+        assert!(!runner.soft().bridge_slot(0).is_connected());
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        let soft = runner.soft_mut();
+        soft.ll.adv.enabled = true;
+        soft.ll.adv.channel_map = 7;
+        assert!(soft.ll.adv.set_adv_data(3, &[2, 1, 1]));
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
+        assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
+        assert_eq!((idle.closes, extras.closes), (1, 1));
+    }
+
+    #[test]
+    fn reset_supersedes_retired_link_close_hooks() {
+        extern crate std;
+        use crate::hci::transport;
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+        let mut slot = MaybeUninit::<BleResources>::uninit();
+        let resources = BleResources::init_in_place(&mut slot);
+        let (_controller, mut runner) = peripheral(resources);
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new(false);
+        let mut idle = HookIdle { closes: 0 };
+        let mut extras = HookExtras::default();
+        runner
+            .soft_mut()
+            .bridge_slot_mut(0)
+            .connected(test_connection_info())
+            .unwrap();
+        let soft = runner.soft_mut();
+        soft.ll.adv.enabled = true;
+        soft.ll.adv.channel_map = 7;
+        assert!(soft.ll.adv.set_adv_data(3, &[2, 1, 1]));
+
+        // Fault while connected, then recover: the retired link owes its
+        // close hooks on the next run.
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut idle,
+                    &mut extras,
+                    PeripheralConfig::new([0; 8]).with_duration_us(100_000),
+                )
+            },
+            PeripheralOutcome::RadioFault
+        );
+        radio.stop_ok = true;
+        assert!(unsafe { runner.recover_quiescent(&mut radio, &clock) });
+        assert!(!runner.is_faulted());
+        assert!(!runner.soft().bridge_slot(0).is_connected());
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        // A Host Reset queued before the next run needs RF confirmation and
+        // supersedes the pending close hooks.
+        let pkt = transport::command_packet(0x0c03, &[]).unwrap();
+        transport::try_send_host_packet(pkt).unwrap();
+        let _ = runner.soft_mut().pump_once();
+        assert!(runner.soft().reset_pending());
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
+        assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
+        let _ = runner.soft_mut().pump_once();
+        assert!(!runner.soft().reset_pending());
+        assert_eq!((idle.closes, extras.closes), (0, 0));
+
+        // The superseded hooks never replay on a later run.
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut idle,
+                &mut extras,
+                PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+            )
+        };
+        assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
+        assert_eq!((idle.closes, extras.closes), (0, 0));
     }
 
     #[test]
@@ -1597,8 +1962,10 @@ mod tests {
 
         // Channel setup failed before any DMA was armed: RadioFault without a
         // unconfirmed stop latch.
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
         assert_eq!(
-            runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg),
+            unsafe { runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg) },
             PeripheralOutcome::RadioFault
         );
         assert!(!runner.is_faulted());
@@ -1606,8 +1973,10 @@ mod tests {
 
         // Once the channel sets up, a failed TX stop latches as usual.
         radio.channel_err = false;
+        // SAFETY: FakeRadio never touches memory after `stop`; buffers
+        // outlive the call.
         assert_eq!(
-            runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg),
+            unsafe { runner.run(&mut radio, &clock, &mut idle, &mut extras, cfg) },
             PeripheralOutcome::RadioFault
         );
         assert!(runner.is_faulted());

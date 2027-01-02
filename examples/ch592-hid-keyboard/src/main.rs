@@ -378,13 +378,17 @@ fn run(server: &'static keyboard::Server, keys: &'static keyboard::Keyboard) -> 
     let mut idle = idle;
     let start = clock.now_us();
     put(0, 2);
-    let outcome = runner.run(
-        &mut radio,
-        &clock,
-        &mut idle,
-        &mut Extras::<false>,
-        PeripheralConfig::new(FEATURES).with_duration_us(SECONDS * 1_000_000),
-    );
+    // SAFETY: `radio.stop` confirms idle before DMA storage is reused; on any
+    // non-budget exit the firmware parks without reusing the buffers.
+    let outcome = unsafe {
+        runner.run(
+            &mut radio,
+            &clock,
+            &mut idle,
+            &mut Extras::<false>,
+            PeripheralConfig::new(FEATURES).with_duration_us(SECONDS * 1_000_000),
+        )
+    };
     if outcome != PeripheralOutcome::BudgetElapsed {
         park(15);
     }
