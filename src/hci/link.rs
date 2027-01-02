@@ -91,7 +91,7 @@ pub trait LinkExtras {
     #[inline(always)]
     fn diag_skipped_event(&mut self) {}
 
-    /// Fill `peer_rpa`/`peer_identity` before the bridge publishes the link.
+    /// Resolve the peer before publication if initiation did not already do so.
     #[inline(always)]
     fn resolve_peer(&mut self, _soft: &mut SoftRunner, _info: &mut ConnectionInfo) {}
     /// The bridge accepted the link (privacy bookkeeping, for example).
@@ -372,7 +372,9 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
         // One HCI label per live link: the engine reports one connection per
         // slot, and two slots must not publish the same handle.
         info.handle = 1 + u16::from(self.slot);
-        self.extras.resolve_peer(self.soft, info);
+        if info.peer_identity.is_none() {
+            self.extras.resolve_peer(self.soft, info);
+        }
         if self.bridge_mut().connected(*info).is_err() {
             return false;
         }

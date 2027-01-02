@@ -59,6 +59,9 @@ mod bond;
 use wchble_trouble::client_att;
 #[cfg(feature = "cp")]
 mod cp;
+#[cfg(feature = "cp")]
+#[path = "../../ch58x-common/initiate.rs"]
+mod initiate;
 #[cfg(feature = "hogp")]
 use wchble_trouble::hogp;
 mod host;
@@ -79,10 +82,10 @@ static RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static ADV: StaticCell<DmaBuf<64>> = StaticCell::new();
 static RSP: StaticCell<DmaBuf<64>> = StaticCell::new();
 static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
-/// Two CONNECT_IND variants (ChSel 0/1), built once per pending request.
+/// Aligned CONNECT_IND template. Selection patches ChSel, RxAdd and AdvA.
 #[cfg(feature = "cp")]
 #[repr(align(32))]
-struct CpConnInd(DmaBuf<128>);
+struct CpConnInd(DmaBuf<64>);
 #[cfg(feature = "cp")]
 static CP_CONN_IND: StaticCell<CpConnInd> = StaticCell::new();
 
@@ -701,9 +704,8 @@ impl<'a, F: Future> wchble::hci::link::LinkExtras for Extra<'a, F> {
         if info.peer_address_type != 0 && wchble::ll::privacy::is_resolvable(info.peer_address) {
             info.peer_rpa = Some(info.peer_address);
             let started = self.clock.now_us();
-            // Only an incoming CONNECT_IND records a pending address; a
-            // Central must resolve the advertiser's RPA here, or the Host
-            // would pair with the identity address and fail the DHKey check.
+            // Incoming CONNECT_IND can have a pending address. A Central
+            // that matched a raw RPA has no initiation-time identity.
             info.peer_identity = soft
                 .resolve_pending_peer()
                 .or_else(|| soft.resolve_peer(info.peer_address, true))
@@ -1713,17 +1715,11 @@ use wchble::rf::LinkRadio;
 
 #[cfg(feature = "cp")]
 struct CpInitiator {
-    request: wchble::hci::runner::CreateConnRequest,
+    generation: u32,
     params: ConnectParams,
     ind_len: usize,
     deadline_us: u32,
-    /// Policy 1 snapshot: the CONNECT_IND is built before the AdvA is known.
-    accept_list: bool,
-    fal: [(u8, [u8; 6]); CP_FAL_MAX],
-    fal_len: usize,
-    /// Last RPA resolved for this accept list. Resolving inside the T_IFS
-    /// budget is too slow, so the first advertisement is only a cache fill.
-    resolved: Option<([u8; 6], u8, [u8; 6])>,
+    targets: initiate::Targets,
 }
 
 #[cfg(feature = "cp")]
@@ -1738,9 +1734,6 @@ enum CpScan {
 struct CpScanPacket {
     len: usize,
     crc_ok: bool,
-    peer_chsel: bool,
-    peer_addr: [u8; 6],
-    peer_random: bool,
     connect_done: Option<u32>,
 }
 
@@ -1785,8 +1778,6 @@ fn init_inc(index: usize) {
 #[cfg(feature = "cp")]
 const CP_INITIATOR_TIMEOUT_US: u32 = 6_000_000;
 #[cfg(feature = "cp")]
-const CP_CONN_IND_CSEL_OFFSET: usize = 64;
-#[cfg(feature = "cp")]
 const CP_FAL_MAX: usize = wchble::ll::privacy::MAX_FILTER_ACCEPT_LIST;
 #[cfg(feature = "cp")]
 const CP_WIN_SIZE: u8 = 8;
@@ -1808,21 +1799,6 @@ const CP_AAS: [(u32, u32); 4] = [
     (0x3c4d_5e6f, 0x0079_abcd),
 ];
 
-/// A1: a cached RPA matches when its resolved identity is in the accept list.
-#[cfg(feature = "cp")]
-fn cp_accept_identity(
-    accept: &[(u8, [u8; 6])],
-    cached: Option<([u8; 6], u8, [u8; 6])>,
-    address: [u8; 6],
-) -> bool {
-    match cached {
-        Some((rpa, kind, identity)) if rpa == address => accept
-            .iter()
-            .any(|&(k, a)| a == identity && k & 1 == kind & 1),
-        _ => false,
-    }
-}
-
 /// Resolve an on-air RPA through live IRKs, then the boot snapshot after
 /// BondLost pruned the live list (Host accept([identity]) still needs it).
 #[cfg(feature = "secure")]
@@ -1837,7 +1813,7 @@ fn resolve_accept_identity(address: [u8; 6]) -> Option<(u8, [u8; 6])> {
     None
 }
 
-/// Build both CONNECT_IND variants once per pending request, with an AA that
+/// Build the CONNECT_IND template once per pending request, with an AA that
 /// no live link is using.
 #[cfg(feature = "cp")]
 fn cp_prepare_initiator(
@@ -1851,7 +1827,7 @@ fn cp_prepare_initiator(
         .copied()
         .find(|(aa, _)| !used.contains(aa))
         .unwrap_or(CP_AAS[0]);
-    let mut params = ConnectParams {
+    let params = ConnectParams {
         peer_addr: request.peer_addr,
         peer_random: request.peer_random,
         chsel: false,
@@ -1872,32 +1848,13 @@ fn cp_prepare_initiator(
         soft.clear_pending_connect();
         return None;
     };
-    params.chsel = true;
-    if params.build_connect_ind(
-        &mut conn_buf.0 .0[CP_CONN_IND_CSEL_OFFSET..],
-        own_addr,
-        own_random,
-    ) != Some(ind_len)
-    {
-        let _ = soft.connection_failed(0x12);
-        soft.clear_pending_connect();
-        return None;
-    }
-    params.chsel = false;
-    let mut fal = [(0u8, [0u8; 6]); CP_FAL_MAX];
-    let mut fal_len = 0;
-    if request.use_accept_list {
-        for index in 0..CP_FAL_MAX {
-            if let Some(entry) = soft.filter_accept_entry(index) {
-                fal[fal_len] = entry;
-                fal_len += 1;
-            }
-        }
-    }
+    let mut members = (0..CP_FAL_MAX)
+        .filter(|_| request.use_accept_list)
+        .filter_map(|index| soft.filter_accept_entry(index));
     init_put(0, 0x3149_4e49);
     init_inc(1);
-    init_put(2, fal_len as u32);
-    if let Some(&(kind, address)) = fal[..fal_len].first() {
+    init_put(2, members.clone().count() as u32);
+    if let Some((kind, address)) = members.next() {
         let lo = u32::from(address[0]) | u32::from(address[1]) << 8
             | u32::from(address[2]) << 16 | u32::from(address[3]) << 24;
         let hi = u32::from(address[4]) | u32::from(address[5]) << 8 | u32::from(kind) << 16;
@@ -1910,14 +1867,11 @@ fn cp_prepare_initiator(
         }
     }
     Some(CpInitiator {
-        request,
+        generation: soft.pending_connect_generation(),
         params,
         ind_len,
         deadline_us: 0,
-        accept_list: request.use_accept_list,
-        fal,
-        fal_len,
-        resolved: None,
+        targets: initiate::Targets::new(soft, &request),
     })
 }
 
@@ -1933,7 +1887,7 @@ fn cp_receive_scan(
     conn_buf: &mut CpConnInd,
     slots: u16,
     end_us: u32,
-    mut initiator: Option<&mut CpInitiator>,
+    initiator: Option<&mut CpInitiator>,
 ) -> Result<Option<CpScanPacket>, ()> {
     radio.clear_rx_status();
     let now = clock.now_us();
@@ -1982,14 +1936,10 @@ fn cp_receive_scan(
         // A header claiming more than the fixture's buffer is never parsed.
         len: if crc_ok && len <= 40 { len } else { 0 },
         crc_ok,
-        peer_chsel: false,
-        peer_addr: [0; 6],
-        peer_random: false,
         connect_done: None,
     };
-    let mut late_resolve = None;
-    if crc_ok && len <= 40 {
-        if let Some(init) = initiator.as_deref_mut() {
+    if crc_ok && (8..=39).contains(&len) {
+        if let Some(init) = initiator {
             let header = rx.0[0];
             let adv_random = header & 0x40 != 0;
             let mut adv_addr = [0u8; 6];
@@ -2011,53 +1961,10 @@ fn cp_receive_scan(
             if header & 0x0f == 0 {
                 init_inc(3);
             }
-            let matched = if init.accept_list {
-                // Policy 1 ignores Peer_Address and matches the snapshot;
-                // random vs public is part of the member identity.
-                let kind = u8::from(adv_random);
-                let accept = &init.fal[..init.fal_len];
-                if accept.iter().any(|&(k, a)| k & 1 == kind && a == adv_addr) {
-                    true
-                } else if adv_random {
-                    // The Host writes bonded peers under their identity, so an
-                    // RPA matches only through the resolving list. The lookup
-                    // uses the cached resolution; a miss fills it after the
-                    // window and the next advertisement connects.
-                    if cp_accept_identity(accept, init.resolved, adv_addr) {
-                        true
-                    } else {
-                        late_resolve = Some(adv_addr);
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                adv_random == init.request.peer_random && adv_addr == init.request.peer_addr
-            };
-            if header & 0x0f == 0 && matched {
-                packet.peer_chsel = header & 0x20 != 0;
-                packet.peer_addr = adv_addr;
-                packet.peer_random = adv_random;
-                // Policy 1: both ChSel variants were built before the AdvA was
-                // known, so patch RxAdd and AdvA in place.
-                if init.accept_list {
-                    for ind in [0, CP_CONN_IND_CSEL_OFFSET] {
-                        conn_buf.0 .0[ind + 8..ind + 14].copy_from_slice(&adv_addr);
-                        if adv_random {
-                            conn_buf.0 .0[ind] |= 0x80;
-                        } else {
-                            conn_buf.0 .0[ind] &= !0x80;
-                        }
-                    }
-                }
-                let ind = if packet.peer_chsel {
-                    CP_CONN_IND_CSEL_OFFSET
-                } else {
-                    0
-                };
+            let ind = &mut conn_buf.0 .0[..init.ind_len];
+            if init.targets.select(&rx.0[..len], ind, &mut init.params) {
                 init_inc(4);
-                match radio.initiate_tx(clock, &conn_buf.0 .0[ind..ind + init.ind_len]) {
+                match radio.initiate_tx(clock, ind) {
                     Ok(done) => {
                         init_inc(5);
                         packet.connect_done = Some(done);
@@ -2073,13 +1980,6 @@ fn cp_receive_scan(
     // The packet was read only after `done`; no further use without idle.
     if !radio.stop(clock) {
         park();
-    }
-    if let (Some(init), Some(address)) = (initiator, late_resolve) {
-        // Outside the RX window: one AES block per peer IRK is far more than
-        // the 150 us T_IFS budget allows.
-        if let Some((kind, identity)) = resolve_accept_identity(address) {
-            init.resolved = Some((address, kind, identity));
-        }
     }
     Ok(Some(packet))
 }
@@ -2106,19 +2006,19 @@ fn cp_scan_fragment<F: Future>(
         return CpScan::Missed;
     }
     radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-    // The Host may cancel a pending creation; drop the prepared frame with it
-    // so the radio never sends a CONNECT_IND for a request already failed.
-    if initiator.is_some() && soft.pending_connect().is_none() {
-        *initiator = None;
-    }
-    if initiator.is_none() {
-        if let Some(request) = soft.pending_connect() {
-            if let Some(mut prepared) = cp_prepare_initiator(soft, conn_buf, used, request) {
-                prepared.deadline_us = clock.now_us().wrapping_add(CP_INITIATOR_TIMEOUT_US);
-                *initiator = Some(prepared);
+    // A cancel and retry can both arrive between scan windows.
+    if let Some(request) = soft.pending_connect() {
+        if initiator.as_ref().is_none_or(|i| i.generation != soft.pending_connect_generation()) {
+            *initiator = cp_prepare_initiator(soft, conn_buf, used, request);
+            if let Some(init) = initiator.as_mut() {
+                init.deadline_us = clock.now_us().wrapping_add(CP_INITIATOR_TIMEOUT_US);
                 put(2, 4);
             }
+        } else if let Some(init) = initiator.as_mut() {
+            init.targets.refresh_privacy(soft);
         }
+    } else {
+        *initiator = None;
     }
     if let Some(init) = initiator.as_ref() {
         if reached(clock.now_us(), init.deadline_us) {
@@ -2156,14 +2056,13 @@ fn cp_scan_fragment<F: Future>(
                 }
             }
         }
-        if let (Some(init), Some(connect_done)) = (initiator.as_ref(), packet.connect_done) {
-            let mut params = init.params;
-            params.chsel = packet.peer_chsel;
-            // Policy 1: the peer is whoever the accept list matched, not the
-            // ignored Peer_Address field.
-            params.peer_addr = packet.peer_addr;
-            params.peer_random = packet.peer_random;
-            out = CpScan::Connect(params, connect_done);
+        if let Some(init) = initiator.as_mut() {
+            if let Some(done) = packet.connect_done {
+                out = CpScan::Connect(init.params, done);
+            } else if packet.crc_ok {
+                // RX is stopped. Keep the bond fallback specific to policy 1.
+                init.targets.observe(soft, &rx.0[..packet.len], resolve_accept_identity);
+            }
         }
     }
     if matches!(out, CpScan::Idle) {
@@ -2421,9 +2320,11 @@ fn cp_loop<F: Future>(
                     if bg_is_scan {
                         // Outbound Central: the Host asked for this address.
                         soft.clear_pending_connect();
-                        initiator = None;
+                        let identity = initiator.take()
+                            .and_then(|init| init.targets.resolved_identity(&params));
                         radio.set_aa_crc(params.access_addr, params.crc_init);
-                        let central = CentralLink::new(params, end, clock.now_us(), LOCAL_FEATURES);
+                        let mut central = CentralLink::new(params, end, clock.now_us(), LOCAL_FEATURES);
+                        central.set_peer_identity(identity);
                         match links.insert(CpLink::central(central)) {
                             Ok(id) => {
                                 live[usize::from(id.slot())] = Some((id, params.access_addr));

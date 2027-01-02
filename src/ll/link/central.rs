@@ -85,6 +85,7 @@ pub struct CentralLink<E: AesEngine> {
     dl_reported: Option<(u16, u16, u16, u16)>,
     began: u32,
     complete_sent: bool,
+    peer_identity: Option<(u8, [u8; 6])>,
     event_served: bool,
     start: CentralStart,
     enc: Option<Encryption<E>>,
@@ -149,6 +150,7 @@ impl<E: AesEngine> CentralLink<E> {
             dl_reported: None,
             began: now,
             complete_sent: false,
+            peer_identity: None,
             event_served: false,
             start: CentralStart::new(),
             enc: None,
@@ -167,6 +169,12 @@ impl<E: AesEngine> CentralLink<E> {
             update_request: None,
             deferred_terminate: None,
         }
+    }
+
+    /// Record the identity resolved from the advertiser's RPA at initiation.
+    /// Keep the actual AdvA in the link parameters for the radio and pairing.
+    pub fn set_peer_identity(&mut self, identity: Option<(u8, [u8; 6])>) {
+        self.peer_identity = identity;
     }
 
     fn enc_supported(&self) -> bool {
@@ -504,9 +512,9 @@ fn report_connection<E: AesEngine, H: LinkHost>(
         latency: p.latency,
         supervision_timeout: p.timeout,
         master_clock_accuracy: p.sca,
-        peer_rpa: None,
+        peer_rpa: l.peer_identity.map(|_| p.peer_addr),
         local_rpa: None,
-        peer_identity: None,
+        peer_identity: l.peer_identity,
     };
     if !host.publish_connection(&mut info) {
         host.stat_inc(STAT_BRIDGE_FAIL);
