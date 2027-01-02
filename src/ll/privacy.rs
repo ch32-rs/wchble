@@ -6,7 +6,13 @@
 
 use crate::crypto::aes::Aes128;
 
+#[cfg(feature = "small-ram")]
+pub const MAX_RESOLVING_LIST: usize = 4;
+#[cfg(not(feature = "small-ram"))]
 pub const MAX_RESOLVING_LIST: usize = 8;
+#[cfg(feature = "small-ram")]
+pub const MAX_FILTER_ACCEPT_LIST: usize = 4;
+#[cfg(not(feature = "small-ram"))]
 pub const MAX_FILTER_ACCEPT_LIST: usize = 8;
 /// 900 s, the default in the privacy spec.
 pub const DEFAULT_TIMEOUT_US: u32 = 900_000_000;
@@ -89,7 +95,7 @@ impl core::fmt::Debug for Privacy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Privacy")
             .field("len", &self.len())
-            .field("local_irk", &self.local_table.is_some())
+            .field("local_irk", &self.has_local_irk())
             .field("rpa", &self.rpa)
             .field("enabled", &self.resolution_enabled)
             .field("fal_len", &self.fal_len)
@@ -180,6 +186,7 @@ pub struct Privacy {
     #[cfg(not(feature = "small-ram"))]
     tables: [Option<Aes128>; MAX_RESOLVING_LIST],
     local_irk: [u8; 16],
+    #[cfg(not(feature = "small-ram"))]
     local_table: Option<Aes128>,
     rpa: Option<[u8; 6]>,
     stamp_valid: bool,
@@ -220,6 +227,7 @@ impl Privacy {
             #[cfg(not(feature = "small-ram"))]
             tables: core::array::from_fn(|_| None),
             local_irk: [0; 16],
+            #[cfg(not(feature = "small-ram"))]
             local_table: None,
             rpa: None,
             stamp_valid: false,
@@ -384,13 +392,16 @@ impl Privacy {
         };
         let changed = irk != self.local_irk;
         self.local_irk = irk;
-        self.local_table = if irk == [0; 16] {
-            None
-        } else {
-            Some(Aes128::new(&aes_key(&irk)))
-        };
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.local_table = if irk == [0; 16] {
+                None
+            } else {
+                Some(Aes128::new(&aes_key(&irk)))
+            };
+        }
         self.stats.flags &= !flags::LOCAL_IRK;
-        if self.local_table.is_some() {
+        if self.has_local_irk() {
             self.stats.flags |= flags::LOCAL_IRK;
         }
         if changed {
@@ -398,8 +409,19 @@ impl Privacy {
         }
     }
 
+    fn has_local_irk(&self) -> bool {
+        #[cfg(not(feature = "small-ram"))]
+        {
+            self.local_table.is_some()
+        }
+        #[cfg(feature = "small-ram")]
+        {
+            self.local_irk != [0; 16]
+        }
+    }
+
     pub fn local_irk(&self) -> Option<[u8; 16]> {
-        if self.local_table.is_some() {
+        if self.has_local_irk() {
             Some(self.local_irk)
         } else {
             None
@@ -426,10 +448,20 @@ impl Privacy {
     }
 
     fn set_rpa(&mut self, prand: [u8; 3], rotated: bool) {
-        let Some(table) = self.local_table.as_ref() else {
-            return;
+        #[cfg(not(feature = "small-ram"))]
+        let hash = {
+            let Some(table) = self.local_table.as_ref() else {
+                return;
+            };
+            ah_with(table, prand)
         };
-        let hash = ah_with(table, prand);
+        #[cfg(feature = "small-ram")]
+        let hash = {
+            if !self.has_local_irk() {
+                return;
+            }
+            ah(&self.local_irk, prand)
+        };
         let rpa = [hash[0], hash[1], hash[2], prand[0], prand[1], prand[2]];
         self.rpa = Some(rpa);
         self.stats.rpa = rpa;
@@ -443,7 +475,7 @@ impl Privacy {
 
     /// RF event boundary: rotate when due, otherwise stamp the first time.
     pub fn poll(&mut self, now_us: u32, random: [u8; 3]) -> Poll {
-        if self.local_table.is_none() {
+        if !self.has_local_irk() {
             return Poll::Idle;
         }
         let Some(prand) = prand_from(random) else {
@@ -541,12 +573,22 @@ impl Privacy {
         if !is_resolvable(address) {
             return false;
         }
-        let Some(table) = self.local_table.as_ref() else {
-            return false;
-        };
         let prand = [address[3], address[4], address[5]];
         let hash = [address[0], address[1], address[2]];
-        ah_with(table, prand) == hash
+        #[cfg(not(feature = "small-ram"))]
+        {
+            let Some(table) = self.local_table.as_ref() else {
+                return false;
+            };
+            ah_with(table, prand) == hash
+        }
+        #[cfg(feature = "small-ram")]
+        {
+            if !self.has_local_irk() {
+                return false;
+            }
+            ah(&self.local_irk, prand) == hash
+        }
     }
 
     /// Resolve TargetA with the local IRK of the record paired with AdvA

@@ -930,7 +930,7 @@ fn resolving_list_commands_track_real_entries() {
     pollster::block_on(async {
         inject_cmd(0x202a, &[]);
         runner.serve_one().await;
-        expect_command_complete(0x202a, HCI_SUCCESS, &[8]);
+        expect_command_complete(0x202a, HCI_SUCCESS, &[MAX_RESOLVING_LIST as u8]);
 
         inject_cmd(0x2027, &add);
         runner.serve_one().await;
@@ -1210,7 +1210,7 @@ fn filter_accept_list_commands_report_real_status() {
     pollster::block_on(async {
         inject_cmd(0x200f, &[]);
         runner.serve_one().await;
-        expect_command_complete(0x200f, HCI_SUCCESS, &[8]);
+        expect_command_complete(0x200f, HCI_SUCCESS, &[MAX_FILTER_ACCEPT_LIST as u8]);
 
         inject_cmd(0x2011, &member);
         runner.serve_one().await;
@@ -1265,12 +1265,15 @@ fn filter_accept_list_rejects_bad_lengths_identities_and_overflow() {
         runner.serve_one().await;
         expect_command_complete(0x2012, HCI_SUCCESS, &[]);
 
-        for n in 0..8u8 {
+        for n in 0..MAX_FILTER_ACCEPT_LIST as u8 {
             inject_cmd(0x2011, &[0, n, 0, 0, 0, 0, 0]);
             runner.serve_one().await;
             expect_command_complete(0x2011, HCI_SUCCESS, &[]);
         }
-        inject_cmd(0x2011, &[0, 9, 0, 0, 0, 0, 0]);
+        inject_cmd(
+            0x2011,
+            &[0, MAX_FILTER_ACCEPT_LIST as u8 + 1, 0, 0, 0, 0, 0],
+        );
         runner.serve_one().await;
         expect_command_complete(0x2011, HCI_MEMORY_CAPACITY_EXCEEDED, &[]);
     });
@@ -1417,7 +1420,7 @@ fn fal_edits_are_disallowed_only_during_filtered_advertising() {
         // The size is still readable while advertising.
         inject_cmd(0x200f, &[]);
         runner.serve_one().await;
-        expect_command_complete(0x200f, HCI_SUCCESS, &[8]);
+        expect_command_complete(0x200f, HCI_SUCCESS, &[MAX_FILTER_ACCEPT_LIST as u8]);
 
         inject_cmd(0x200a, &[0]);
         runner.serve_one().await;
