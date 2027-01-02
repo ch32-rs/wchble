@@ -16,7 +16,7 @@ use wchble::ll::scan::{self, Pdu, PduType};
 use wchble::rf::family::ch573::{arm_end_ticks, tx_exit_ticks, Ch573Radio, RxPoll, LLE_BASE};
 use wchble::rf::regs::{self, lle};
 use wchble::rf::txrx::RX_DMA_MIN;
-use wchble::rf::{new_radio_with_dma, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
 use {panic_halt as _, portable_atomic as _};
 
@@ -119,6 +119,7 @@ const STAGE_INIT: u32 = 1;
 const STAGE_RUNNING: u32 = 2;
 const STAGE_DONE: u32 = 3;
 const STAGE_INIT_FAIL: u32 = 0xe1;
+const STAGE_STOP_FAIL: u32 = 0xee;
 
 fn put(i: usize, v: u32) {
     unsafe {
@@ -375,8 +376,8 @@ fn main() -> ! {
         };
         let deadline = done.wrapping_add(SCAN_REQ_OFFSET_US);
         let entry = clock.now_us();
-        // SAFETY: the counted listen is chained onto the request's air end;
-        // the buffers are static and the engine is stopped afterwards.
+        // SAFETY: keep the request and RX buffer in place through the
+        // counted listen or until a failed arm is confirmed idle.
         let result = unsafe {
             radio.tx_then_listen_counted(
                 &clock,
@@ -405,7 +406,10 @@ fn main() -> ! {
                 wchble::Error::Late => inc(LATE),
                 _ => inc(REQ_ERR),
             }
-            radio.shut();
+            if !radio.stop(&clock) {
+                put(STAGE, STAGE_STOP_FAIL);
+                park();
+            }
             clock.delay_us(STOP_DELAY_US);
             continue;
         }

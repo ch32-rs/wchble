@@ -12,6 +12,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use defmt::info;
 use defmt_rtt as _;
@@ -249,7 +253,7 @@ fn main() -> ! {
                 let kicks = tx_kick_count();
                 let n = build_adv(&mut rx[..]);
                 if radio.set_channel(37).is_ok() {
-                    match unsafe { radio.tx_basic(&clock, &rx[..n], 0, None) } {
+                    match radio.tx_or_park(&clock, &rx[..n], None) {
                         Ok(()) if tx_kick_count() != kicks => {
                             turn_us = t_rx.wrapping_sub(tx_kick_ticks())
                                 / clock.ticks_per_us.max(1);

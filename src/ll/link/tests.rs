@@ -5656,6 +5656,50 @@ fn unwritten_tx_acl_slot_leaves_pending_host_inactive() {
     assert!(slot.as_mut().is_none());
 }
 
+#[path = "../../../examples/ch58x-common/probe_tx.rs"]
+mod probe_tx;
+
+#[test]
+fn probe_tx_failed_stop_blocks_sequence_update_and_retry() {
+    use probe_tx::ProbeTx;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    for error in [crate::Error::Timeout, crate::Error::Busy] {
+        let clock = FakeClock::new(0);
+        let mut radio = FakeRadio::new(&clock, Rc::new(Cell::new(0)));
+        radio.set_stop_ok(false);
+        radio.tx_error = Some(error);
+        let mut frame = [0, 1, 0];
+        let halted = catch_unwind(AssertUnwindSafe(|| {
+            for seq in 1..=2 {
+                frame[2] = seq;
+                let _ = radio.tx_or_park(&clock, &frame, None);
+            }
+        }));
+        assert!(halted.is_err());
+        assert_eq!(radio.stops.get(), 1);
+        assert_eq!(frame[2], 1);
+        assert_eq!(radio.tx_channels.len(), 1);
+    }
+}
+
+#[test]
+fn probe_tx_only_needs_idle_confirmation_for_possible_dma() {
+    use crate::Error;
+    use probe_tx::ProbeTx;
+
+    let clock = FakeClock::new(0);
+    let mut radio = FakeRadio::new(&clock, Rc::new(Cell::new(0)));
+    for error in [Error::Timeout, Error::Busy, Error::Late] {
+        radio.tx_error = Some(error);
+        assert_eq!(radio.tx_or_park(&clock, &[0, 0], Some(500)), Err(error));
+    }
+    assert_eq!(radio.tx_or_park(&clock, &[0, 0], None), Ok(()));
+    assert_eq!(radio.stops.get(), 2);
+    assert_eq!(radio.sent.len(), 1);
+    assert_eq!(radio.tx_deadlines, [Some(500), Some(500), Some(500), None]);
+}
+
 #[path = "../../../examples/ch592-central/src/advertise.rs"]
 mod advertise;
 

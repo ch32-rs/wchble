@@ -22,7 +22,7 @@ use wchble::ll::dtm::{self, DtmMode};
 use wchble::rf::family::ch585::{Ch585Radio, BB_BASE, LLE_BASE};
 use wchble::rf::regs::{self, bb, bb_irq, lle};
 use wchble::rf::txrx::{DmaBuf, RX_DMA_MIN};
-use wchble::rf::{new_radio_with_dma, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
@@ -109,20 +109,13 @@ impl InstantUs for Clock {
     }
 }
 
-fn stop(radio: &mut Ch585Radio, clock: &Clock) -> bool {
-    radio.shut();
-    let start = clock.now_us();
-    while reg(LLE_BASE, lle::CMD) & 3 != 0 {
-        if clock.now_us().wrapping_sub(start) >= 100 {
-            inc(STOP_FAIL);
-            put(STAGE, STAGE_STOP_FAIL);
-            return false;
-        }
+fn stop(radio: &mut Ch585Radio, clock: &Clock) {
+    if !LinkRadio::stop(radio, clock) {
+        inc(STOP_FAIL);
+        put(STAGE, STAGE_STOP_FAIL);
+        // Keep the radio and DMA buffers in place until reset.
+        park();
     }
-    unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-    }
-    true
 }
 
 /// Send one HCI command and wait for its Command Complete. Returns `(ok, le_u16)`
@@ -192,7 +185,7 @@ fn rx_once(
     }
     if unsafe { radio.rx_basic(clock, &mut rx.0, RX_WINDOW_HALF_US) }.is_err() {
         inc(ARM_ERRORS);
-        let _ = stop(radio, clock);
+        stop(radio, clock);
         return None;
     }
     let armed = clock.now_us();
@@ -206,9 +199,7 @@ fn rx_once(
         core::hint::spin_loop();
     }
     let crc_ok = reg(BB_BASE, bb::IRQSTAT) & bb_irq::CRC_ERR == 0;
-    if !stop(radio, clock) {
-        park();
-    }
+    stop(radio, clock);
     if !completed {
         return None;
     }
@@ -261,9 +252,7 @@ fn main() -> ! {
         put(STAGE, STAGE_INIT_FAIL);
         park();
     }
-    if !stop(&mut radio, &clock) {
-        park();
-    }
+    stop(&mut radio, &clock);
     clock.delay_us(200_000);
 
     let mut soft = SoftRunner::new();
@@ -314,7 +303,7 @@ fn main() -> ! {
                     inc(TX_COUNT);
                 } else {
                     inc(ARM_ERRORS);
-                    let _ = stop(&mut radio, &clock);
+                    stop(&mut radio, &clock);
                 }
                 clock.delay_us(TX_GAP_US);
             }
@@ -338,9 +327,7 @@ fn main() -> ! {
     if soft.reset_pending() {
         // Reset supersedes Test End: retire the radio and the bridge so the
         // Runner can emit 0x0c03, then finish the finite run.
-        if !stop(&mut radio, &clock) {
-            park();
-        }
+        stop(&mut radio, &clock);
         soft.dtm_ack_stopped();
         soft.bridge.reset_finished();
         soft.pump_once();
@@ -350,9 +337,7 @@ fn main() -> ! {
             inc(COMMAND_FAIL);
         }
         put(TEST_END_COUNT, u32::from(end_count));
-        if !stop(&mut radio, &clock) {
-            park();
-        }
+        stop(&mut radio, &clock);
         // Test End keeps SoftRunner busy until the RF owner acks the stop.
         soft.dtm_ack_stopped();
         soft.pump_once();

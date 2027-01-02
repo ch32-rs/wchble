@@ -19,10 +19,9 @@ use wchble::hci::SoftRunner;
 use wchble::ll::adv::ExtAdvState;
 #[cfg(feature = "periodic")]
 use wchble::ll::sync::SyncInfo;
-use wchble::rf::family::ch585::{Ch585Radio, LLE_BASE};
-use wchble::rf::regs::{self, lle};
+use wchble::rf::family::ch585::Ch585Radio;
 use wchble::rf::txrx::{DmaBuf, RX_DMA_MIN};
-use wchble::rf::{new_radio_with_dma, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
@@ -93,9 +92,6 @@ fn get(i: usize) -> u32 {
 fn inc(i: usize) {
     put(i, get(i).wrapping_add(1));
 }
-fn reg(base: usize, offset: usize) -> u32 {
-    unsafe { regs::read(base, offset) }
-}
 fn park() -> ! {
     loop {
         core::hint::spin_loop();
@@ -122,20 +118,13 @@ impl InstantUs for Clock {
 }
 
 /// Shut the engine and wait for an acknowledged idle command.
-fn stop(radio: &mut Ch585Radio, clock: &Clock) -> bool {
-    radio.shut();
-    let start = clock.now_us();
-    while reg(LLE_BASE, lle::CMD) & 3 != 0 {
-        if clock.now_us().wrapping_sub(start) >= 100 {
-            inc(STOP_FAIL);
-            put(STAGE, STAGE_STOP_FAIL);
-            return false;
-        }
+fn stop(radio: &mut Ch585Radio, clock: &Clock) {
+    if !LinkRadio::stop(radio, clock) {
+        inc(STOP_FAIL);
+        put(STAGE, STAGE_STOP_FAIL);
+        // Keep the radio and DMA buffers in place until reset.
+        park();
     }
-    unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-    }
-    true
 }
 
 fn marker() -> [u8; 128] {
@@ -232,7 +221,7 @@ fn adv_round(
         if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, Some(primary_start)) }.is_err()
         {
             inc(TX_ERRORS);
-            let _ = stop(radio, clock);
+            stop(radio, clock);
             continue;
         }
         inc(PRIMARY_TX);
@@ -261,7 +250,7 @@ fn adv_round(
             Ok(()) => inc(AUX_TX),
             Err(_) => {
                 inc(TX_ERRORS);
-                let _ = stop(radio, clock);
+                stop(radio, clock);
             }
         }
         put(LAST_AUX_CHANNEL, u32::from(aux_channel));
@@ -309,7 +298,7 @@ fn adv_round(
                     }
                     Err(_) => {
                         inc(TX_ERRORS);
-                        let _ = stop(radio, clock);
+                        stop(radio, clock);
                     }
                 }
                 radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
@@ -358,9 +347,7 @@ fn main() -> ! {
     }
     radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
-    if !stop(&mut radio, &clock) {
-        park();
-    }
+    stop(&mut radio, &clock);
     clock.delay_us(500_000);
 
     let mut soft = SoftRunner::new();
@@ -453,9 +440,7 @@ fn main() -> ! {
             clock.delay_us(remain);
         }
     }
-    if !stop(&mut radio, &clock) {
-        park();
-    }
+    stop(&mut radio, &clock);
     put(RUN_US, clock.now_us().wrapping_sub(run_start));
     put(STAGE, STAGE_DONE);
     park();

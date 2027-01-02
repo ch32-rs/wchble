@@ -6,6 +6,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -128,10 +132,7 @@ async fn controller_task(
                         // One-shot airtime probe: a real 1M frame of this
                         // length takes ~250-380 us from start to TX_DONE.
                         let t0 = clock.now_us();
-                        // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops the
-                        // engine on error; `frame` only has to live for the call.
-                        let ok = unsafe { radio.tx_basic(clock, &pdu.0[..pdu_len], 0, None) }
-                            .is_ok();
+                        let ok = radio.tx_or_park(clock, &pdu.0[..pdu_len], None).is_ok();
                         println!(
                             "tx0 ch{} us={} ok={}",
                             ch,
@@ -140,7 +141,7 @@ async fn controller_task(
                         );
                         ok
                     } else {
-                        unsafe { radio.tx_basic(clock, &pdu.0[..pdu_len], 0, None) }.is_ok()
+                        radio.tx_or_park(clock, &pdu.0[..pdu_len], None).is_ok()
                     };
                     if ok {
                         TX_OK.fetch_add(1, Ordering::Relaxed);

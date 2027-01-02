@@ -7,6 +7,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use hal::rcc;
 use qingke_rt::entry;
@@ -16,7 +20,7 @@ use wchble::rf::family::ch573::{
 };
 use wchble::rf::regs;
 use wchble::rf::txrx::RX_DMA_MIN;
-use wchble::rf::{new_radio_with_dma, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::InstantUs;
 use {panic_halt as _, portable_atomic as _};
 
@@ -97,6 +101,7 @@ const STAGE_INIT: u32 = 1;
 const STAGE_RUNNING: u32 = 2;
 const STAGE_DONE: u32 = 3;
 const STAGE_INIT_FAIL: u32 = 0xe1;
+const STAGE_STOP_FAIL: u32 = 0xee;
 
 fn put(i: usize, v: u32) {
     unsafe {
@@ -273,11 +278,14 @@ fn main() -> ! {
 
         let mut tx_end = clock.now_us();
         if DO_ADV {
-            // SAFETY: the frame only has to live for the call; the chained arm
-            // leaves the engine listening on success.
+            // SAFETY: a failed TX or chained arm must reach idle before
+            // the next iteration can reuse either buffer.
             if unsafe { radio.tx_then_listen(&clock, &adv_buf[..adv_len], None, rx) }.is_err() {
                 inc(ADV_TX_ERR);
-                radio.shut();
+                if !radio.stop(&clock) {
+                    put(STAGE, STAGE_STOP_FAIL);
+                    park();
+                }
                 continue;
             }
             inc(ADV_TX_OK);
@@ -382,8 +390,7 @@ fn main() -> ! {
         let deadline = end.wrapping_add(RSP_OFFSET_US);
         let entry = clock.now_us();
         let kicks_before = tx_kick_count();
-        // SAFETY: same contract as the advertisement call above.
-        let result = unsafe { radio.tx_basic(&clock, &rsp_buf[..rsp_len], 0, Some(deadline)) };
+        let result = radio.tx_or_park(&clock, &rsp_buf[..rsp_len], Some(deadline));
         let ret = clock.now_us();
         let margin = deadline.wrapping_sub(entry);
         if margin < 0x8000_0000 {

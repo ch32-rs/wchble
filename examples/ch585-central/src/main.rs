@@ -1166,9 +1166,11 @@ fn tx_probe(radio: &mut Ch585Radio, clock: &Clock) {
             1 => (long, 1),
             _ => (&big.0 .0[..big_len], 2),
         };
-        // SAFETY: the probe frame outlives this call; `tx_basic` starts no DMA on `Late`
-        // and force-stops the engine on timeout.
+        // SAFETY: keep the probe frame and radio in place until idle.
         let result = unsafe { radio.tx_basic(clock, frame, 0, None) };
+        if matches!(result, Err(wchble::Error::Timeout | wchble::Error::Busy)) {
+            stop(radio, clock);
+        }
         unsafe {
             let stats = core::ptr::addr_of_mut!(PROBE_STATS).cast::<u32>();
             let slot = stats.add(kind);

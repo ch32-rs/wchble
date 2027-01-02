@@ -159,13 +159,13 @@ fn role_is_tx() -> bool {
     cfg!(feature = "role-tx")
 }
 
-fn stop(radio: &mut Ch32v208Radio, clock: &UsClock) -> bool {
-    let ok = LinkRadio::stop(radio, clock);
-    if !ok {
+fn stop(radio: &mut Ch32v208Radio, clock: &UsClock) {
+    if !LinkRadio::stop(radio, clock) {
         inc(STOP_FAIL);
         put(STAGE, STAGE_STOP_FAIL);
+        // Keep the radio and DMA buffers in place until reset.
+        park();
     }
-    ok
 }
 
 fn apply_radio(radio: &mut Ch32v208Radio, ble_channel: u8, phy: PhyMode) -> bool {
@@ -217,7 +217,7 @@ fn rx_once(radio: &mut Ch32v208Radio, clock: &UsClock, rx: &mut DmaBuf<RX_DMA_MI
     }
     if unsafe { radio.rx_basic(clock, &mut rx.0, RX_WINDOW_HALF_US) }.is_err() {
         inc(ARM_ERRORS);
-        let _ = stop(radio, clock);
+        stop(radio, clock);
         return None;
     }
     let armed = clock.now_us();
@@ -231,9 +231,7 @@ fn rx_once(radio: &mut Ch32v208Radio, clock: &UsClock, rx: &mut DmaBuf<RX_DMA_MI
         core::hint::spin_loop();
     }
     let crc_ok = reg(BB_BASE, bb::IRQSTAT) & bb_irq::CRC_ERR == 0;
-    if !stop(radio, clock) {
-        park();
-    }
+    stop(radio, clock);
     if !completed {
         return None;
     }
@@ -281,6 +279,8 @@ fn fixture(radio: &mut Ch32v208Radio, clock: &UsClock, rx: &mut DmaBuf<RX_DMA_MI
             let _ = radio.set_channel(ble_ch);
             if unsafe { radio.tx_basic(clock, &frame[..n], 0, None) }.is_ok() {
                 count = count.wrapping_add(1);
+            } else {
+                stop(radio, clock);
             }
             clock.delay_us(TX_GAP_US);
             if count % 256 == 0 {
@@ -368,9 +368,7 @@ fn main() -> ! {
         put(STAGE, STAGE_INIT_FAIL);
         park();
     }
-    if !stop(&mut radio, &clock) {
-        park();
-    }
+    stop(&mut radio, &clock);
     clock.delay_us(200_000);
 
     let mut soft = SoftRunner::new();
@@ -426,7 +424,7 @@ fn main() -> ! {
                     inc(TX_COUNT);
                 } else {
                     inc(ARM_ERRORS);
-                    let _ = stop(&mut radio, &clock);
+                    stop(&mut radio, &clock);
                 }
                 clock.delay_us(TX_GAP_US);
             }
@@ -453,9 +451,7 @@ fn main() -> ! {
     }
 
     if soft.reset_pending() {
-        if !stop(&mut radio, &clock) {
-            park();
-        }
+        stop(&mut radio, &clock);
         soft.dtm_ack_stopped();
         soft.bridge.reset_finished();
         soft.pump_once();
@@ -465,9 +461,7 @@ fn main() -> ! {
             inc(COMMAND_FAIL);
         }
         put(TEST_END_COUNT, u32::from(end_count));
-        if !stop(&mut radio, &clock) {
-            park();
-        }
+        stop(&mut radio, &clock);
         soft.dtm_ack_stopped();
         soft.pump_once();
     }

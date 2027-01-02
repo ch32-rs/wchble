@@ -522,7 +522,7 @@ fn x2_adv_round(
     adv_buf: &mut [u8],
     aux_buf: &mut [u8],
     #[cfg(feature = "x2-periodic-beacon")] sync_buf: &mut [u8],
-) {
+) -> Result<(), ()> {
     const PRIMARY_PREP_US: u32 = 300;
     const AUX_OFFSET_US: u32 = 600;
     // The primary advertising channel is always LE 1M; do not inherit the
@@ -546,7 +546,7 @@ fn x2_adv_round(
         }
         let aux_channel = ExtAdvState::aux_channel(*round);
         let Some(adv_len) = ext.build_adv_ext_ind(adv_buf, aux_channel) else {
-            return;
+            return Ok(());
         };
         // The previous iteration's AUX left the radio on the secondary PHY;
         // every primary advertising PDU is LE 1M.
@@ -559,7 +559,7 @@ fn x2_adv_round(
         // reports completion; on error `stop` confirms idle before reuse.
         if unsafe { radio.tx_basic(clock, &adv_buf[..adv_len], 0, Some(primary_start)) }.is_err() {
             x2_add(4);
-            let _ = radio.stop(clock);
+            radio.stop(clock).then_some(()).ok_or(())?;
             continue;
         }
         x2_add(2);
@@ -573,7 +573,7 @@ fn x2_adv_round(
         #[cfg(not(feature = "x2-periodic-beacon"))]
         let sync_info: Option<[u8; 18]> = None;
         let Some(aux_len) = ext.build_aux_adv_ind_with_sync(aux_buf, sync_info.as_ref()) else {
-            return;
+            return Ok(());
         };
         if radio.set_channel(aux_channel).is_err() {
             continue;
@@ -583,7 +583,7 @@ fn x2_adv_round(
             Ok(()) => x2_add(3),
             Err(_) => {
                 x2_add(5);
-                let _ = radio.stop(clock);
+                radio.stop(clock).then_some(()).ok_or(())?;
             }
         }
         #[cfg(feature = "x2-periodic-beacon")]
@@ -637,7 +637,7 @@ fn x2_adv_round(
                                         wchble::Error::Unsupported => 5,
                                     },
                                 );
-                                let _ = radio.stop(clock);
+                                radio.stop(clock).then_some(()).ok_or(())?;
                             }
                         }
                         radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
@@ -651,6 +651,7 @@ fn x2_adv_round(
     }
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
     *round = round.wrapping_add(1);
+    Ok(())
 }
 
 /// Test fixture entry: park in the beacon loop so the scanner has a peer.
@@ -696,7 +697,7 @@ async fn run_x2_beacon(radio: &'static mut Ch32v208Radio, clock: &'static FastCl
     let mut next = clock.now_us();
     x2_stat(0, 1);
     loop {
-        x2_adv_round(
+        if x2_adv_round(
             radio,
             clock,
             &ext,
@@ -707,7 +708,11 @@ async fn run_x2_beacon(radio: &'static mut Ch32v208Radio, clock: &'static FastCl
             &mut aux_buf.0,
             #[cfg(feature = "x2-periodic-beacon")]
             &mut sync_buf.0,
-        );
+        )
+        .is_err()
+        {
+            park(8).await;
+        }
         x2_add(1);
         // 160 ms start-to-start, matching the CH585 X2a image.
         next = next.wrapping_add(160_000);

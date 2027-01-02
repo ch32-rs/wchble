@@ -14,6 +14,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use core::fmt::Write;
 use hal::debug::SDIPrint;
@@ -139,9 +143,7 @@ fn tx_burst(radio: &mut Ch592Radio, clock: &UsClock, out: &mut SDIPrint, frame: 
             continue;
         }
         for i in 0u32..2 {
-            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops the
-            // engine on error; `frame` only has to live for the call.
-            match unsafe { radio.tx_basic(clock, frame, 0, None) } {
+            match radio.tx_or_park(clock, frame, None) {
                 Ok(()) => {
                     let _ = writeln!(out, "tx ch{} ok #{}", ch, i);
                 }
@@ -281,7 +283,7 @@ fn main() -> ! {
         radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
         for &ch in &[37u8, 38, 39] {
             if radio.set_channel(ch).is_ok() {
-                if let Err(e) = unsafe { radio.tx_basic(&clock, &frame[..n], 0, None) } {
+                if let Err(e) = radio.tx_or_park(&clock, &frame[..n], None) {
                     let _ = writeln!(out, "adv tx ch{} err {:?}", ch, e);
                 }
             }
@@ -291,7 +293,7 @@ fn main() -> ! {
         radio.set_aa_crc(0x7176_4129, 0x55_5555);
         if radio.set_channel(39).is_ok() {
             let rf_frame = [0x00u8, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
-            let _ = unsafe { radio.tx_basic(&clock, &rf_frame, 0, None) };
+            let _ = radio.tx_or_park(&clock, &rf_frame, None);
         }
 
         // Periodically prove the RX path on silicon while the loop runs.

@@ -3,6 +3,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../ch58x-common/probe_tx.rs"]
+mod probe_tx;
+use probe_tx::ProbeTx;
+
 use ch5xx_hal as hal;
 use core::ptr::addr_of_mut;
 use hal::rcc;
@@ -221,9 +225,7 @@ fn main() -> ! {
     loop {
         for channel in [37u8, 38, 39] {
             let _ = radio.set_channel(channel);
-            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or
-            // stops the engine on error; `frame` lives across the call.
-            let _ = unsafe { radio.tx_basic(&clock, &frame[..len], 0, None) };
+            let _ = radio.tx_or_park(&clock, &frame[..len], None);
             clock.delay_us(3_000);
         }
         unsafe {
