@@ -37,6 +37,7 @@ use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use portable_atomic as _;
 
 mod host;
+mod initiate;
 
 #[cfg(feature = "tx-probe")]
 #[path = "../../ch58x-common/tx_adv.rs"]
@@ -45,11 +46,9 @@ mod tx_adv;
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 /// The LLE fetch appears to read 32-byte blocks; keep CONNECT_IND on a
-/// 32-byte boundary so the block containing its tail is unambiguous. Two
-/// variants are prebuilt: offset 0 has ChSel=0, offset 64 has ChSel=1.
+/// 32-byte boundary so the block containing its tail is unambiguous.
 #[repr(align(32))]
-struct ConnIndBuf(DmaBuf<128>);
-const CONN_IND_CSEL_OFFSET: usize = 64;
+struct ConnIndBuf(DmaBuf<64>);
 static CONN_IND: StaticCell<ConnIndBuf> = StaticCell::new();
 static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 
@@ -276,8 +275,6 @@ struct Received {
     crc_ok: bool,
     /// This advertisement carried the address the initiator is waiting for.
     target_matched: bool,
-    /// ChSel bit of the target advertisement (CSA #2 support).
-    peer_chsel: bool,
     /// Completion time of an armed CONNECT_IND, present when this RX event was
     /// the target advertisement and the LLE accepted the TX arm.
     connect_done: Option<u32>,
@@ -292,7 +289,7 @@ fn receive_scan(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     until: u32,
     expires: u32,
-    initiator: Option<&Initiator>,
+    initiator: Option<&mut Initiator>,
     conn_buf: &mut ConnIndBuf,
 ) -> Option<Received> {
     unsafe {
@@ -347,7 +344,6 @@ fn receive_scan(
             end,
             crc_ok: false,
             target_matched: false,
-            peer_chsel: false,
             connect_done: None,
         });
     }
@@ -360,7 +356,6 @@ fn receive_scan(
             end,
             crc_ok: false,
             target_matched: false,
-            peer_chsel: false,
             connect_done: None,
         });
     }
@@ -370,21 +365,14 @@ fn receive_scan(
     // and lets the engine start the packet at hardware T_IFS. Nothing slow may
     // run between RX_DONE and this arm.
     let mut target_matched = false;
-    let mut peer_chsel = false;
     let mut connect_done = None;
     if let Some(init) = initiator {
-        let header = rx.0[0];
-        let adv_random = header & 0x40 != 0;
-        if header & 0x0f == 0
-            && adv_random == init.request.peer_random
-            && rx.0[2..8] == init.request.peer_addr
-        {
+        let ind = &mut conn_buf.0 .0[..init.ind_len];
+        if init.targets.select(&rx.0[..len], ind, &mut init.params) {
             target_matched = true;
-            peer_chsel = header & 0x20 != 0;
             inc(14);
             let arm_at = clock.now_us();
-            let ind = if peer_chsel { CONN_IND_CSEL_OFFSET } else { 0 };
-            match radio.initiate_tx(clock, &conn_buf.0 .0[ind..ind + init.ind_len]) {
+            match radio.initiate_tx(clock, ind) {
                 Ok(done) => {
                     inc(15);
                     connect_done = Some(done);
@@ -407,7 +395,6 @@ fn receive_scan(
         end,
         crc_ok: true,
         target_matched,
-        peer_chsel,
         connect_done,
     })
 }
@@ -468,7 +455,6 @@ fn receive_response(
             end,
             crc_ok: false,
             target_matched: false,
-            peer_chsel: false,
             connect_done: None,
         });
     }
@@ -479,7 +465,6 @@ fn receive_response(
             end,
             crc_ok: false,
             target_matched: false,
-            peer_chsel: false,
             connect_done: None,
         });
     }
@@ -488,27 +473,25 @@ fn receive_response(
         end,
         crc_ok: true,
         target_matched: false,
-        peer_chsel: false,
         connect_done: None,
     })
 }
 
 struct Initiator {
-    request: wchble::hci::runner::CreateConnRequest,
+    generation: u32,
+    targets: initiate::Targets,
     params: ConnectParams,
     ind_len: usize,
     deadline_us: u32,
 }
 
-/// Build CONNECT_IND once, when the Host's create-connection command is
-/// processed. The target AdvA is already known from the HCI request, so the
-/// hot path only has to transmit the prepared DMA bytes.
+/// Prepare the invariant fields before RX. Policy 1 chooses the peer on air.
 fn prepare_initiator(
     soft: &mut SoftRunner,
     conn_buf: &mut ConnIndBuf,
     request: wchble::hci::runner::CreateConnRequest,
 ) -> Option<Initiator> {
-    let mut params = ConnectParams {
+    let params = ConnectParams {
         peer_addr: request.peer_addr,
         peer_random: request.peer_random,
         chsel: false,
@@ -530,21 +513,6 @@ fn prepare_initiator(
         soft.clear_pending_connect();
         return None;
     };
-    // Second variant with ChSel=1; picked in the receive window based on the
-    // target advertisement's own ChSel bit.
-    params.chsel = true;
-    if params.build_connect_ind(
-        &mut conn_buf.0 .0[CONN_IND_CSEL_OFFSET..],
-        own_addr,
-        own_random,
-    ) != Some(ind_len)
-    {
-        inc(17);
-        let _ = soft.bridge.connection_failed(0x12);
-        soft.clear_pending_connect();
-        return None;
-    }
-    params.chsel = false;
     unsafe {
         let debug = core::ptr::addr_of_mut!(IND_DEBUG).cast::<u32>();
         debug.add(0).write_volatile(u32::from(params.channel_map[0]));
@@ -553,7 +521,8 @@ fn prepare_initiator(
         debug.add(3).write_volatile(ind_len as u32);
     }
     Some(Initiator {
-        request,
+        generation: soft.pending_connect_generation(),
+        targets: initiate::Targets::new(soft, &request),
         params,
         ind_len,
         deadline_us: 0,
@@ -1076,7 +1045,6 @@ fn start_connection(
     clock: &Clock,
     soft: &mut SoftRunner,
     initiator: &Initiator,
-    peer_chsel: bool,
     adv_end_us: u32,
     connect_done_us: u32,
 ) -> Session {
@@ -1092,8 +1060,7 @@ fn start_connection(
     );
     stop(radio, clock);
     soft.clear_pending_connect();
-    let mut params = initiator.params;
-    params.chsel = peer_chsel;
+    let params = initiator.params;
     radio.set_aa_crc(params.access_addr, params.crc_init);
     put(51, u32::from(params.interval));
     put(
@@ -1352,7 +1319,12 @@ fn main() -> ! {
 
         // Initiator bookkeeping before touching the scanner again.
         if let Some(request) = soft.pending_connect() {
-            if initiator.is_none() {
+            // A cancel and retry can both arrive between scan windows.
+            if initiator
+                .as_ref()
+                .is_none_or(|i| i.generation != soft.pending_connect_generation())
+            {
+                initiator = None;
                 if let Some(mut prepared) = prepare_initiator(&mut soft, conn_buf, request) {
                     prepared.deadline_us =
                         clock.now_us().wrapping_add(INITIATOR_TIMEOUT_US);
@@ -1401,7 +1373,7 @@ fn main() -> ! {
             rx,
             until,
             expires,
-            initiator.as_ref(),
+            initiator.as_mut(),
             conn_buf,
         ) {
             if packet.crc_ok && packet.len >= 8 {
@@ -1426,7 +1398,6 @@ fn main() -> ! {
                         &clock,
                         &mut soft,
                         init,
-                        packet.peer_chsel,
                         packet.end,
                         connect_done,
                     );

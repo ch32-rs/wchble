@@ -2501,6 +2501,96 @@ fn scan_reports_exclude_adv_a_and_encode_rssi() {
     assert_eq!(payload[24], (-42i8) as u8);
 }
 
+#[path = "../../../examples/ch585-central/src/initiate.rs"]
+mod ch585_initiate;
+
+#[test]
+fn ch585_standalone_initiator_selects_the_on_air_peer() {
+    use crate::ll::conn::ConnectParams;
+
+    let _guard = test_lock();
+    let mut runner = SoftRunner::new();
+    let own = [0xc1; 6];
+    let ignored = [0xc2; 6];
+    let public = [0x11; 6];
+    let random = [0xc3; 6];
+    runner.set_random_addr(own);
+    let mut command = create_params(ignored);
+    command[4] = 1;
+    let adv = |header, addr: [u8; 6]| {
+        let mut frame = [header, 6, 0, 0, 0, 0, 0, 0];
+        frame[2..].copy_from_slice(&addr);
+        frame
+    };
+    let mut params = ConnectParams {
+        peer_addr: ignored,
+        peer_random: true,
+        chsel: false,
+        access_addr: 0x1234_5678,
+        crc_init: 0x0055_5555,
+        win_size: 8,
+        win_offset: 0,
+        interval: 24,
+        latency: 0,
+        timeout: 200,
+        channel_map: [0xff, 0xff, 0xff, 0xff, 0x1f],
+        hop: 5,
+        sca: 0,
+    };
+    let mut ind = [0; 36];
+    assert_eq!(params.build_connect_ind(&mut ind, own, true), Some(36));
+    let template = ind;
+    let original = params;
+
+    // With an empty list even an exact Peer_Address match must be ignored.
+    assert_eq!(runner.create_connection(&command), HCI_SUCCESS);
+    let targets = ch585_initiate::Targets::new(&runner, &runner.pending_connect().unwrap());
+    assert!(!targets.select(&adv(0x40, ignored), &mut ind, &mut params));
+    runner.clear_pending_connect();
+
+    // Leave a gap before both members to exercise indexed list snapshots.
+    runner.privacy.fal_add(1, ignored).unwrap();
+    runner.privacy.fal_add(0, public).unwrap();
+    runner.privacy.fal_add(1, random).unwrap();
+    runner.privacy.fal_remove(1, ignored).unwrap();
+    assert_eq!(runner.create_connection(&command), HCI_SUCCESS);
+    let targets = ch585_initiate::Targets::new(&runner, &runner.pending_connect().unwrap());
+    for frame in [
+        adv(0x40, ignored),
+        adv(0x40, public),
+        adv(0, random),
+        adv(0x42, random),
+    ] {
+        assert!(!targets.select(&frame, &mut ind, &mut params));
+    }
+    assert!(!targets.select(&adv(0x40, random)[..7], &mut ind, &mut params));
+    assert_eq!(ind, template);
+    assert_eq!(params, original);
+
+    // Reuse the same DMA buffer after a missed TX, changing both address bits.
+    for (header, addr, is_random) in [(0x60, random, true), (0, public, false)] {
+        assert!(targets.select(&adv(header, addr), &mut ind, &mut params));
+        assert_eq!(params.peer_addr, addr);
+        assert_eq!(params.peer_random, is_random);
+        assert_eq!(params.chsel, header & 0x20 != 0);
+        let received = ConnectParams::parse(&ind, true, addr, is_random).unwrap();
+        assert_eq!(received.peer_addr, own);
+        assert!(received.peer_random);
+        assert_eq!(received.chsel, params.chsel);
+    }
+
+    // Policy 0 still selects only the explicit peer, regardless of the list.
+    runner.clear_pending_connect();
+    command[4] = 0;
+    assert_eq!(runner.create_connection(&command), HCI_SUCCESS);
+    let targets = ch585_initiate::Targets::new(&runner, &runner.pending_connect().unwrap());
+    assert!(!targets.select(&adv(0x40, random), &mut ind, &mut params));
+    assert!(!targets.select(&adv(0, ignored), &mut ind, &mut params));
+    assert!(targets.select(&adv(0x40, ignored), &mut ind, &mut params));
+    assert_eq!(ind, template);
+    assert_eq!(params, original);
+}
+
 #[test]
 fn create_connection_status_and_cancel_failure_event() {
     let _guard = test_lock();
