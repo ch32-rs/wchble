@@ -137,11 +137,10 @@ impl<const N: usize> RunnerState<N> {
         connect_done: u32,
         local_features: [u8; 8],
     ) -> PendingConnection {
-        let peer_identity = self.initiator.as_ref().and_then(|init| {
-            init.resolved.iter().find_map(|&(rpa, kind, identity)| {
-                (params.peer_random && params.peer_addr == rpa).then_some((kind, identity))
-            })
-        });
+        let peer_identity = self
+            .initiator
+            .as_ref()
+            .and_then(|init| init.resolved_identity(params.peer_random, params.peer_addr));
         self.initiator = None;
         self.scan_window_elapsed_us = 0;
         PendingConnection {
@@ -330,30 +329,32 @@ struct Initiator {
 }
 
 impl Initiator {
+    #[inline(always)]
+    fn accepts_peer(&self, soft: &SoftRunner, kind: u8, addr: [u8; 6]) -> bool {
+        if self.request.use_accept_list {
+            soft.filter_accept_contains(kind, addr)
+        } else {
+            kind == u8::from(self.request.peer_random) && addr == self.request.peer_addr
+        }
+    }
+
+    // Only accepted identities enter this request's cache. The filter accept
+    // list cannot change during filtered initiation.
+    #[inline(always)]
+    fn resolved_identity(&self, random: bool, addr: [u8; 6]) -> Option<(u8, [u8; 6])> {
+        if !random {
+            return None;
+        }
+        self.resolved
+            .iter()
+            .find_map(|&(rpa, kind, identity)| (addr == rpa).then_some((kind, identity)))
+    }
+
+    #[inline(always)]
     fn adv_matches(&self, soft: &SoftRunner, adv_random: bool, adv_addr: [u8; 6]) -> bool {
         let kind = u8::from(adv_random);
-        if self.request.use_accept_list {
-            if !soft.blocks_identity(kind, adv_addr) && soft.filter_accept_contains(kind, adv_addr)
-            {
-                return true;
-            }
-            adv_random
-                && self.resolved.iter().any(|&(rpa, id_kind, identity)| {
-                    rpa == adv_addr && soft.filter_accept_contains(id_kind & 1, identity)
-                })
-        } else if adv_random == self.request.peer_random
-            && adv_addr == self.request.peer_addr
-            && !soft.blocks_identity(kind, adv_addr)
-        {
-            true
-        } else {
-            adv_random
-                && self.resolved.iter().any(|&(rpa, id_kind, identity)| {
-                    rpa == adv_addr
-                        && (id_kind & 1 != 0) == self.request.peer_random
-                        && identity == self.request.peer_addr
-                })
-        }
+        (self.accepts_peer(soft, kind, adv_addr) && !soft.blocks_identity(kind, adv_addr))
+            || self.resolved_identity(adv_random, adv_addr).is_some()
     }
 
     fn target_matches(
@@ -1565,12 +1566,17 @@ where
                         && !init.adv_matches(soft, adv_random, adv_addr)
                     {
                         if let Some((id_kind, identity)) = soft.resolve_peer(adv_addr, true) {
-                            init.resolved.insert((adv_addr, id_kind, identity));
+                            // Unrelated resolved advertisers must not evict
+                            // the peer we are waiting to hear a second time.
+                            if init.accepts_peer(soft, id_kind, identity) {
+                                init.resolved.insert((adv_addr, id_kind, identity));
+                            }
                         }
                     }
                     if let Some(target) = target_addr {
                         if target_random
                             && is_resolvable(target)
+                            && init.adv_matches(soft, adv_random, adv_addr)
                             && !init.target_matches(
                                 own_random,
                                 own_addr,
@@ -5528,9 +5534,15 @@ mod tests {
             let soft = runner.soft_mut();
             setup_cmd(soft, 0x2001, &0x21fu64.to_le_bytes());
             setup_cmd(soft, 0x2005, &OWN_ADDR);
-            for (k, irk) in [(kind, 0x21), (kind ^ 1, 0x42)] {
+            for (k, address, irk) in [
+                (kind, PEER_A, 0x21),
+                (kind ^ 1, PEER_A, 0x42),
+                (0, [0x43; 6], 0x43),
+                (0, [0x44; 6], 0x44),
+                (0, [0x45; 6], 0x45),
+            ] {
                 let mut rl = vec![k];
-                rl.extend_from_slice(&PEER_A);
+                rl.extend_from_slice(&address);
                 rl.extend_from_slice(&[irk; 16]);
                 rl.extend_from_slice(&[0; 16]);
                 setup_cmd(soft, 0x2027, &rl);
@@ -5558,7 +5570,17 @@ mod tests {
             let clock = FakeClock::new(0);
             let mut radio = FakeRadio::new(&clock, Rc::new(Cell::new(0)));
             radio.set_primed(true);
-            for addr in [other, other, current, other, current] {
+            // Four other resolvable peers between the target advertisements
+            // must not evict the only resolution this direct request needs.
+            for addr in [
+                current,
+                other,
+                other,
+                rpa_from(&[0x43; 16], [1, 3, 0x45]),
+                rpa_from(&[0x44; 16], [1, 4, 0x45]),
+                rpa_from(&[0x45; 16], [1, 5, 0x45]),
+                current,
+            ] {
                 radio.push(FakeRadio::frame(adv_ind(addr, true)));
             }
             radio.push(FakeRadio::frame(vec![0x01, 0x00]));
