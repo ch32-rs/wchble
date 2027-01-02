@@ -584,7 +584,16 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     {
                         state.initiator = None;
                     }
-                    if state.initiator.is_none() {
+                    if !resetting && links.len() >= N {
+                        state.initiator = None;
+                        state.scan_window_elapsed_us = 0;
+                        state.next_scan = None;
+                        if let Some((id, _)) = state.bg_work.take() {
+                            let _ = links.remove_background(id);
+                        }
+                        soft.clear_pending_connect();
+                        let _ = soft.connection_failed(0x09);
+                    } else if state.initiator.is_none() {
                         if let Some((id, _)) = state.bg_work.take() {
                             let _ = links.remove_background(id);
                         }
@@ -815,6 +824,9 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                             state.scan_window_elapsed_us = 0;
                             state.next_scan = None;
                             state.need_host_idle = false;
+                            if let Some((id, _)) = state.bg_work.take() {
+                                let _ = links.remove_background(id);
+                            }
                         }
                         Control::Reset => {
                             let _ = links.complete(ticket, outcome);
@@ -963,6 +975,9 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     state.scan_window_elapsed_us = 0;
                     state.next_scan = None;
                     state.need_host_idle = false;
+                    if let Some((id, _)) = state.bg_work.take() {
+                        let _ = links.remove_background(id);
+                    }
                 }
                 Decision::Busy { .. } => {
                     let now = clock.now_us();
@@ -5286,5 +5301,203 @@ mod tests {
         for policy in [0, 1] {
             alternating_rpa_peers(policy, true);
         }
+    }
+
+    #[test]
+    fn create_connection_when_n_slots_full_fails_immediately_with_limit_exceeded() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+        create_conn(runner.soft_mut(), 0, PEER_A);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+        radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while transport::try_receive_controller_packet().is_some() {}
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(40_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert!(runner.soft().bridge_slot(0).is_connected());
+        let connect_inds_before = radio
+            .sent
+            .iter()
+            .filter(|f| f.len() == CONNECT_IND_LEN)
+            .count();
+        assert_eq!(connect_inds_before, 1);
+
+        // Single-link HCI rejects at command dispatch. With a spare HCI
+        // slot, this one-link runner must promptly report 0x09 after a
+        // successful Command Status, before the initiator can time out.
+        create_conn(runner.soft_mut(), 0, PEER_B);
+        radio.push(FakeRadio::frame(adv_ind(PEER_B, true)));
+
+        let mut cmd_statuses = Vec::new();
+        let mut conn_statuses = Vec::new();
+        let mut drain_events = || {
+            while let Some(pkt) = transport::try_receive_controller_packet() {
+                let b = pkt.payload();
+                if pkt.kind != PacketKind::Event {
+                    continue;
+                }
+                if b[0] == 0x0f && b[4] == 0x0d && b[5] == 0x20 {
+                    cmd_statuses.push(b[2]);
+                } else if b[0] == 0x3e && b[2] == 0x01 {
+                    conn_statuses.push(b[3]);
+                }
+            }
+        };
+        drain_events();
+
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| drain_events(),
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(10_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+
+        if MAX_LINKS == 1 {
+            assert_eq!(cmd_statuses, vec![0x0c]);
+            assert!(conn_statuses.is_empty());
+        } else {
+            assert_eq!(cmd_statuses, vec![0x00]);
+            assert_eq!(conn_statuses, vec![0x09]);
+        }
+        assert!(runner.soft().pending_connect().is_none());
+        let connect_inds_after = radio
+            .sent
+            .iter()
+            .filter(|f| f.len() == CONNECT_IND_LEN)
+            .count();
+        assert_eq!(connect_inds_after, 1);
+    }
+
+    // Passive scanning alongside a live link requires a free HCI slot.
+    #[cfg(not(single_link))]
+    #[test]
+    fn closing_link_clears_stale_background_scan_work() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+        create_conn(runner.soft_mut(), 0, PEER_A);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+        radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while transport::try_receive_controller_packet().is_some() {}
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(40_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert!(runner.soft().bridge_slot(0).is_connected());
+
+        // Create Connection disables scanning. Start it after establishment.
+        setup_cmd(
+            runner.soft_mut(),
+            0x200b,
+            &[0, 0x20, 0x00, 0x20, 0x00, 1, 0],
+        );
+        setup_cmd(runner.soft_mut(), 0x200c, &[1, 0]);
+        assert!(runner.soft().scan_state().enabled);
+        runner.resources.state.scan_generation = runner.soft().scan_enable_generation();
+
+        // At the supervision deadline the scheduler will close the link before
+        // dispatching the queued scan. Model a window whose end lies beyond
+        // the next run budget. Reusing it would prevent any new scan from fitting.
+        clock.advance(500_000);
+        let now = clock.now();
+        let rx_us = 14_000;
+        let window = BackgroundWindow {
+            kind: BackgroundKind::Scanning,
+            start_us: now,
+            end_us: now.wrapping_add(rx_us + SCAN_CAPTURE_TIMEOUT_US + 200),
+            exit_us: SCAN_EXIT_US,
+            priority: 0,
+        };
+        // SAFETY: init_in_place initialized the link table above.
+        let links = unsafe { runner.resources.links.assume_init_mut() };
+        let id = links.insert_background(window, now).unwrap();
+        runner.resources.state.bg_work = Some((id, rx_us));
+        radio.push(FakeRadio::frame(adv_ind(PEER_B, true)));
+
+        let mut saw_report = false;
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x02 {
+                                    saw_report = true;
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(10_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert!(!runner.soft().bridge_slot(0).is_connected());
+        assert!(
+            saw_report,
+            "expected a fresh passive scan after link closure"
+        );
     }
 }
