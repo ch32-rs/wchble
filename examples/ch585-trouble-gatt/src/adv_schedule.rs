@@ -1,7 +1,28 @@
 //! Legacy ADV_IND timing for the CH585 GATT radio loops.
 #[cfg(test)]
 use crate as wchble;
+use wchble::ll::sched::{BackgroundKind, BackgroundWindow};
 use wchble::ll::{adv::AdvState, conn::time_reached};
+
+pub const CP_SCAN_CAPTURE_US: u32 = 700;
+pub const CP_SWITCH_GUARD_US: u32 = 300;
+const CP_MIN_SCAN_US: u32 = 6_000;
+
+fn cp_listen_us(slots: u16) -> u32 {
+    (u32::from(slots) * 625).max(CP_MIN_SCAN_US)
+}
+
+/// A late grant or slow setup consumes part of the scan window. Never extend
+/// listening beyond either the requested duration or the capture cutoff.
+pub fn cp_scan_until(now: u32, slots: u16, end_us: u32) -> u32 {
+    let requested = now.wrapping_add(cp_listen_us(slots));
+    let cutoff = end_us.wrapping_sub(CP_SCAN_CAPTURE_US);
+    if time_reached(requested, cutoff) {
+        cutoff
+    } else {
+        requested
+    }
+}
 
 pub struct AdvSchedule {
     pub next_us: u32,
@@ -26,6 +47,48 @@ impl AdvSchedule {
         } else {
             None
         }
+    }
+
+    /// Keep the next advertising start free for TX. A deferred scan stays
+    /// due, so it can run immediately after the advertising fragment.
+    pub fn cp_window(
+        &self,
+        now: u32,
+        advertising: bool,
+        scan_due: bool,
+        scan_slots: u16,
+    ) -> Option<BackgroundWindow> {
+        if advertising && time_reached(now, self.next_us) {
+            return Some(BackgroundWindow {
+                kind: BackgroundKind::Advertising,
+                start_us: now,
+                end_us: now.wrapping_add(900),
+                exit_us: 160,
+                priority: 0,
+            });
+        }
+        if !scan_due {
+            return None;
+        }
+
+        const SETUP_US: u32 = 100;
+        const EXIT_US: u32 = 160;
+        let mut listen = cp_listen_us(scan_slots);
+        if advertising {
+            let remaining = self.next_us.wrapping_sub(now);
+            let overhead = SETUP_US + CP_SCAN_CAPTURE_US + EXIT_US + CP_SWITCH_GUARD_US;
+            listen = listen.min(remaining.saturating_sub(overhead));
+            if listen < CP_MIN_SCAN_US {
+                return None;
+            }
+        }
+        Some(BackgroundWindow {
+            kind: BackgroundKind::Scanning,
+            start_us: now,
+            end_us: now.wrapping_add(SETUP_US + listen + CP_SCAN_CAPTURE_US),
+            exit_us: EXIT_US,
+            priority: 0,
+        })
     }
 
     /// A missed CP scan must leave the pending advertising deadline intact,
@@ -69,10 +132,7 @@ mod tests {
     use super::*;
     use crate::crypto::Aes128;
     use crate::ll::link::{tests::params, Session, SessionLink};
-    use crate::ll::sched::{
-        BackgroundKind, BackgroundWindow, Decision, EventOutcome, LinkTable, ScheduledLink,
-        MAX_LINKS,
-    };
+    use crate::ll::sched::{Decision, EventOutcome, LinkTable, ScheduledLink, MAX_LINKS};
 
     #[test]
     fn delay_includes_both_endpoints_across_wrap() {
@@ -210,6 +270,67 @@ mod tests {
                 links.select(prepare, 100_000),
                 Decision::Run { .. }
             ));
+        }
+    }
+
+    #[test]
+    fn cp_scan_respects_the_advertising_deadline_across_wrap() {
+        // A 15 ms scan at 166 ms would overrun the 160 + 8 ms target.
+        for target in [168_000u32, 500] {
+            let mut schedule = AdvSchedule::new(target);
+            let near = target.wrapping_sub(2_000);
+            assert!(schedule.cp_window(near, true, true, 24).is_none());
+            let scan = schedule.cp_window(near, false, true, 24).unwrap();
+            assert_eq!(scan.kind, BackgroundKind::Scanning);
+            assert_eq!(scan.end_us.wrapping_sub(near), 15_800);
+
+            assert_eq!(
+                cp_scan_until(near, 24, scan.end_us),
+                near.wrapping_add(15_000)
+            );
+
+            let early = target.wrapping_sub(10_000);
+            let scan = schedule.cp_window(early, true, true, 24).unwrap();
+            assert_eq!(scan.kind, BackgroundKind::Scanning);
+            assert_eq!(
+                scan.end_us.wrapping_add(scan.exit_us + CP_SWITCH_GUARD_US),
+                target
+            );
+            let mut links = LinkTable::<SessionLink<Aes128>, MAX_LINKS>::new(CP_SWITCH_GUARD_US);
+            links.insert_background(scan, early).unwrap();
+            let finish = target.wrapping_add(50_000);
+            let Decision::RunBackground { ticket, .. } = links.select(early, finish) else {
+                panic!("expected a shortened scan");
+            };
+            links.begin_background(ticket, early).unwrap();
+            let delayed = early.wrapping_add(500);
+            assert_eq!(
+                cp_scan_until(delayed, 24, ticket.end_us()).wrapping_add(CP_SCAN_CAPTURE_US),
+                ticket.end_us()
+            );
+            links
+                .complete_background(
+                    ticket,
+                    EventOutcome::Done {
+                        consumed_event: false,
+                        idle_at_us: ticket.hard_end_us(),
+                    },
+                )
+                .unwrap();
+
+            let adv = schedule.cp_window(target, true, true, 24).unwrap();
+            assert_eq!(adv.kind, BackgroundKind::Advertising);
+            links.insert_background(adv, target).unwrap();
+            assert!(matches!(
+                links.select(target, finish),
+                Decision::RunBackground { .. }
+            ));
+            schedule.begin_fragment(&AdvState::default(), target, &mut 0);
+            let retry = schedule
+                .cp_window(target.wrapping_add(1_100), true, true, 24)
+                .unwrap();
+            assert_eq!(retry.kind, BackgroundKind::Scanning);
+            assert_eq!(retry.end_us.wrapping_sub(retry.start_us), 15_800);
         }
     }
 

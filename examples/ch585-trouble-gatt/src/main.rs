@@ -49,6 +49,8 @@ compile_error!("`multi-link` drives three plain Central links; HOGP runs one HID
 
 pub mod adv_schedule;
 use adv_schedule::AdvSchedule;
+#[cfg(feature = "cp")]
+use adv_schedule::{cp_scan_until, CP_SCAN_CAPTURE_US, CP_SWITCH_GUARD_US};
 #[cfg(feature = "x2-ext-adv")]
 mod beacon;
 #[cfg(feature = "secure")]
@@ -1741,8 +1743,6 @@ struct CpScanPacket {
     connect_done: Option<u32>,
 }
 
-#[cfg(feature = "cp")]
-const CP_SCAN_WINDOW_US: u32 = 6_000;
 /// A1 evidence: policy-1 initiator activity.
 ///
 /// 0 magic, 1 prepares, 2 accept-list length, 3 connectable advertisements
@@ -1781,8 +1781,6 @@ fn init_inc(index: usize) {
     };
     init_put(index, current.wrapping_add(1));
 }
-#[cfg(feature = "cp")]
-const CP_SCAN_CAPTURE_US: u32 = 700;
 #[cfg(feature = "cp")]
 const CP_INITIATOR_TIMEOUT_US: u32 = 6_000_000;
 #[cfg(feature = "cp")]
@@ -2104,7 +2102,7 @@ fn cp_scan_fragment<F: Future>(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     conn_buf: &mut CpConnInd,
     scan_channel: u8,
-    window_us: u32,
+    end_us: u32,
     used: &[u32],
     initiator: &mut Option<CpInitiator>,
     mut app: Pin<&mut F>,
@@ -2145,8 +2143,7 @@ fn cp_scan_fragment<F: Future>(
         }
     }
     radio.set_channel(scan_channel).unwrap();
-    let now = clock.now_us();
-    let until = now.wrapping_add(window_us);
+    let until = cp_scan_until(clock.now_us(), soft.scan_state().window_slots, end_us);
     let expires = earlier(finish, until.wrapping_add(CP_SCAN_CAPTURE_US));
     let mut out = CpScan::Idle;
     if let Some(packet) = cp_receive_scan(
@@ -2233,21 +2230,13 @@ fn cp_loop<F: Future>(
     use wchble::ll::link::central::CentralLink;
     use wchble::ll::link::cp::CpLink;
     use wchble::ll::sched::{
-        BackgroundKind, BackgroundWindow, CompleteResult, Decision, EventOutcome, LinkId,
+        BackgroundKind, CompleteResult, Decision, EventOutcome, LinkId,
         LinkTable, WorkId,
     };
-    // Advertising fragment bound, scan window plus its capture tail, and the
-    // gap admitted after a switch.
-    const ADV_SPAN_US: u32 = 900;
-    const ADV_EXIT_US: u32 = 160;
-    const SCAN_EXIT_US: u32 = 160;
-    const SWITCH_GUARD_US: u32 = 300;
-
-    let mut links: LinkTable<CpLink<Ch585Aes>, MAX_LINKS> = LinkTable::new(SWITCH_GUARD_US);
+    let mut links: LinkTable<CpLink<Ch585Aes>, MAX_LINKS> = LinkTable::new(CP_SWITCH_GUARD_US);
     let mut live: [Option<(LinkId, u32)>; MAX_LINKS] = [None; MAX_LINKS];
     let mut bg_work: Option<WorkId> = None;
     let mut bg_is_scan = false;
-    let mut scan_bias = false;
     let mut adv_channel = 0u8;
     let mut scan_channel = 0u8;
     // Advertising and scanning keep separate due times: an advertising
@@ -2264,40 +2253,10 @@ fn cp_loop<F: Future>(
                 || initiator.is_some();
             let want_adv = soft.ll.adv.enabled && links.len() < MAX_LINKS;
             let scan_due = want_scan && reached(now, next_scan);
-            let adv_due = want_adv && adv_schedule.window_start(now, 0).is_some();
-            let scan = match (adv_due, scan_due) {
-                (_, false) => false,
-                (false, true) => true,
-                (true, true) => {
-                    scan_bias = !scan_bias;
-                    scan_bias
-                }
-            };
-            if scan_due || adv_due {
-                let start_us = now;
-                let window = if scan {
-                    // Honor the Host's scan window/interval: one 6 ms window
-                    // per pass leaves too little air time to find a peer.
-                    let span = u32::from(scan_state.window_slots)
-                        .saturating_mul(625)
-                        .max(CP_SCAN_WINDOW_US)
-                        .saturating_add(CP_SCAN_CAPTURE_US + 100);
-                    BackgroundWindow {
-                        kind: BackgroundKind::Scanning,
-                        start_us,
-                        end_us: start_us.wrapping_add(span),
-                        exit_us: SCAN_EXIT_US,
-                        priority: 0,
-                    }
-                } else {
-                    BackgroundWindow {
-                        kind: BackgroundKind::Advertising,
-                        start_us,
-                        end_us: start_us.wrapping_add(ADV_SPAN_US),
-                        exit_us: ADV_EXIT_US,
-                        priority: 0,
-                    }
-                };
+            if let Some(window) =
+                adv_schedule.cp_window(now, want_adv, scan_due, scan_state.window_slots)
+            {
+                let scan = window.kind == BackgroundKind::Scanning;
                 match links.insert_background(window, now) {
                     Ok(id) => {
                         bg_work = Some(id);
@@ -2390,9 +2349,6 @@ fn cp_loop<F: Future>(
                 let mut connected = None;
                 if bg_is_scan {
                     let channel = cp_scan_channel(&mut scan_channel);
-                    let scan_window_us = u32::from(soft.scan_state().window_slots)
-                        .saturating_mul(625)
-                        .max(CP_SCAN_WINDOW_US);
                     if let CpScan::Connect(params, end) = cp_scan_fragment(
                         radio,
                         clock,
@@ -2400,7 +2356,7 @@ fn cp_loop<F: Future>(
                         rx,
                         conn_buf,
                         channel,
-                        scan_window_us,
+                        ticket.end_us(),
                         &core::array::from_fn::<u32, MAX_LINKS, _>(|i| {
                             live[i].map_or(0, |(_, aa)| aa)
                         }),
