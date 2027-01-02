@@ -264,16 +264,29 @@ impl CentralConfig {
     }
 }
 
+const RESOLVED_RPA_CACHE: usize = 4;
+
 struct Initiator {
     generation: u32,
     request: CreateConnRequest,
     params: ConnectParams,
     deadline_us: u32,
-    resolved: Option<([u8; 6], u8, [u8; 6])>,
+    resolved: [Option<([u8; 6], u8, [u8; 6])>; RESOLVED_RPA_CACHE],
+    resolved_next: u8,
     directed_resolved: Option<([u8; 6], [u8; 6])>,
 }
 
 impl Initiator {
+    fn cache_resolved(&mut self, rpa: [u8; 6], id_kind: u8, identity: [u8; 6]) {
+        let entry = (rpa, id_kind, identity);
+        if self.resolved.contains(&Some(entry)) {
+            return;
+        }
+        let idx = usize::from(self.resolved_next) % RESOLVED_RPA_CACHE;
+        self.resolved[idx] = Some(entry);
+        self.resolved_next = ((idx + 1) % RESOLVED_RPA_CACHE) as u8;
+    }
+
     fn adv_matches(&self, soft: &SoftRunner, adv_random: bool, adv_addr: [u8; 6]) -> bool {
         let kind = u8::from(adv_random);
         if self.request.use_accept_list {
@@ -282,7 +295,7 @@ impl Initiator {
                 return true;
             }
             adv_random
-                && self.resolved.is_some_and(|(rpa, id_kind, identity)| {
+                && self.resolved.iter().flatten().any(|&(rpa, id_kind, identity)| {
                     rpa == adv_addr && soft.filter_accept_contains(id_kind & 1, identity)
                 })
         } else if adv_random == self.request.peer_random
@@ -292,7 +305,7 @@ impl Initiator {
             true
         } else {
             adv_random
-                && self.resolved.is_some_and(|(rpa, id_kind, identity)| {
+                && self.resolved.iter().flatten().any(|&(rpa, id_kind, identity)| {
                     rpa == adv_addr
                         && (id_kind & 1 != 0) == self.request.peer_random
                         && identity == self.request.peer_addr
@@ -1402,7 +1415,8 @@ fn prepare_initiator<const N: usize>(
         request,
         params,
         deadline_us: now.wrapping_add(config.initiator_timeout_us),
-        resolved: None,
+        resolved: [None; RESOLVED_RPA_CACHE],
+        resolved_next: 0,
         directed_resolved: None,
     })
 }
@@ -1502,7 +1516,7 @@ where
                         && !init.adv_matches(soft, adv_random, adv_addr)
                     {
                         if let Some((id_kind, identity)) = soft.resolve_peer(adv_addr, true) {
-                            init.resolved = Some((adv_addr, id_kind, identity));
+                            init.cache_resolved(adv_addr, id_kind, identity);
                         }
                     }
                     if let Some(target) = target_addr {
@@ -5101,5 +5115,90 @@ mod tests {
                 "slow backend connect_ind_exit_us must prevent overrunning a surviving link"
             );
         }
+    }
+
+    #[test]
+    fn policy_1_connects_when_two_rpa_peers_alternate() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        let irk_a = [0x21u8; 16];
+        let irk_b = [0x42u8; 16];
+        let rpa_a = rpa_from(&irk_a, [0x11, 0x22, 0x73]);
+        let rpa_b = rpa_from(&irk_b, [0x44, 0x55, 0x66]);
+
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+
+        let mut rl_a = vec![1];
+        rl_a.extend_from_slice(&PEER_A);
+        rl_a.extend_from_slice(&irk_a);
+        rl_a.extend_from_slice(&[0u8; 16]);
+        setup_cmd(runner.soft_mut(), 0x2027, &rl_a);
+
+        let mut rl_b = vec![1];
+        rl_b.extend_from_slice(&PEER_B);
+        rl_b.extend_from_slice(&irk_b);
+        rl_b.extend_from_slice(&[0u8; 16]);
+        setup_cmd(runner.soft_mut(), 0x2027, &rl_b);
+        setup_cmd(runner.soft_mut(), 0x202d, &[1]);
+
+        let mut fal_a = vec![1];
+        fal_a.extend_from_slice(&PEER_A);
+        setup_cmd(runner.soft_mut(), 0x2011, &fal_a);
+        let mut fal_b = vec![1];
+        fal_b.extend_from_slice(&PEER_B);
+        setup_cmd(runner.soft_mut(), 0x2011, &fal_b);
+
+        // Policy 1: accept any peer in the Filter Accept List.
+        create_conn(runner.soft_mut(), 1, [0; 6]);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+        // Strictly alternating RPAs from A, B, A would thrash a 1-slot cache;
+        // a multi-entry cache retains A's resolution across B's advertisement
+        // and connects on the second A advertisement.
+        radio.push(FakeRadio::frame(adv_ind(rpa_a, true)));
+        radio.push(FakeRadio::frame(adv_ind(rpa_b, true)));
+        radio.push(FakeRadio::frame(adv_ind(rpa_a, true)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+
+        let mut completes = Vec::new();
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x01 {
+                                    completes.push(b[3]);
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(40_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert_eq!(completes, vec![0x00]);
+        assert!(runner.soft().bridge_slot(0).is_connected());
+        let connect_inds: Vec<_> = radio
+            .sent
+            .iter()
+            .filter(|f| f.len() == CONNECT_IND_LEN)
+            .collect();
+        assert_eq!(connect_inds.len(), 1);
+        assert_eq!(&connect_inds[0][8..14], &rpa_a);
     }
 }
