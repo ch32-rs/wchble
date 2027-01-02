@@ -281,7 +281,8 @@ pub(super) async fn controller(
                 match control {
                     Control::Continue => {}
                     Control::Closed(reason) if reason == LOCAL_CLOSE => {
-                        links.remove(ticket.id()).unwrap();
+                        // Drop in place to avoid a full CpLink temporary on the task stack.
+                        links.discard(ticket.id()).unwrap();
                     }
                     Control::Closed(reason) => {
                         put(stat::LL_REASON, u32::from(reason));

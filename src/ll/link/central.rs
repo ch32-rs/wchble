@@ -194,13 +194,32 @@ impl<E: AesEngine> CentralLink<E> {
         if self.start.owns_link() {
             self.start.abort();
             self.enc = None;
-            self.pending_ltk = None;
+            self.clear_pending_ltk();
             self.pending_enc_tx = None;
             self.deferred_rx.pending = false;
             self.rx_encrypted = false;
             self.arm_rx_on_send = false;
             self.pending_host = None;
         }
+    }
+
+    fn clear_pending_ltk(&mut self) {
+        if let Some(ltk) = self.pending_ltk.as_mut() {
+            zeroize_key(ltk);
+        }
+        self.pending_ltk = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending_ltk(&self) -> bool {
+        self.pending_ltk.is_some()
+    }
+
+    fn clear_pending_enable(&mut self) {
+        if let Some(req) = self.pending_enable.as_mut() {
+            zeroize_key(&mut req.ltk);
+        }
+        self.pending_enable = None;
     }
 
     /// True once if the last [`step`] ran a connection event body.
@@ -722,8 +741,12 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
     // the LTK provided in HCI LE_Enable_Encryption (Core 5.4 Vol 4 Part E §7.8.24).
     if l.enc_rsp_seen && l.enc.is_none() {
         l.enc_rsp_seen = false;
-        let prepared = l.pending_ltk.take().and_then(|ltk| {
-            let session = l.start.session(&ltk).ok()?;
+        let session = l
+            .pending_ltk
+            .as_ref()
+            .and_then(|ltk| l.start.session(ltk).ok());
+        l.clear_pending_ltk();
+        let prepared = session.and_then(|session| {
             let engine = host.new_aes(session.key());
             let mut enc = Encryption::new(session, crate::ll::enc::EncRole::Central, engine);
             l.start.prepare_start_rsp(&mut enc).ok()?;
@@ -743,20 +766,19 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
     if l.pending_enable.is_none() {
         l.pending_enable = host.take_encryption_request();
     }
-    if let Some(request) = l.pending_enable {
+    if let Some(request) = l.pending_enable.as_ref() {
         if !l.complete_sent {
-            l.pending_enable = None;
+            l.clear_pending_enable();
             l.enc_change = Some((0x0c, 0));
         } else if l.enc_active() {
             // Already encrypted with the Host's key; pause/resume is not
             // implemented, so report the link as encrypted.
-            l.pending_enable = None;
+            l.clear_pending_enable();
             l.enc_change = Some((0, 1));
         } else if !l.enc_supported() {
-            l.pending_enable = None;
+            l.clear_pending_enable();
             l.enc_change = Some((0x11, 0));
         } else if l.start.is_idle() && l.link_idle() {
-            l.pending_enable = None;
             host.fill_random(&mut l.enc_random);
             let mut skdm = [0; 8];
             skdm.copy_from_slice(&l.enc_random[..8]);
@@ -764,13 +786,16 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
             ivm.copy_from_slice(&l.enc_random[8..]);
             match l.start.begin(request.rand, request.ediv, skdm, ivm) {
                 Ok(pdu) => {
+                    // Copy directly between the two slots, then wipe the source.
                     l.pending_ltk = Some(request.ltk);
+                    l.clear_pending_enable();
                     l.link.queue(3, pdu.as_bytes()).expect("LL_ENC_REQ fits");
                     l.control.control_queued(0x03, now);
                     host.sec_inc(SEC_ENC_REQ);
                 }
                 Err(_) => {
-                    l.pending_ltk = None;
+                    l.clear_pending_enable();
+                    l.clear_pending_ltk();
                     host.sec_error(0x1e);
                     l.enc_change = Some((0x1e, 0));
                     l.request_terminate(0x1e, now);
@@ -1382,7 +1407,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                 } else {
                                     host.sec_error(0x1e);
                                     l.start.abort();
-                                    l.pending_ltk = None;
+                                    l.clear_pending_ltk();
                                     l.enc_change = Some((0x1e, 0));
                                     l.request_terminate(0x1e, packet.end);
                                 }
@@ -1487,5 +1512,22 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     match l.expiration(host, clock.now_us()) {
         Some(reason) => EventEnd::Close(reason),
         None => EventEnd::Continue,
+    }
+}
+
+pub(super) fn zeroize_key(key: &mut [u8; 16]) {
+    for byte in key.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    super::tests::record_ltk_wipe(key);
+}
+
+impl<E: AesEngine> Drop for CentralLink<E> {
+    fn drop(&mut self) {
+        self.clear_pending_ltk();
+        self.clear_pending_enable();
     }
 }

@@ -2386,7 +2386,7 @@ fn cp_loop<F: Future>(
                     }
                     wchble::ll::link::Control::Closed(_) => {
                         let _ = links.complete(ticket, outcome);
-                        let _ = links.remove(ticket.id());
+                        let _ = links.discard(ticket.id());
                         live[usize::from(slot)] = None;
                         put(2, 2);
                         next_scan = clock.now_us();
@@ -2558,7 +2558,7 @@ fn cp_loop<F: Future>(
             }
             Decision::Close { id, reason, .. } => {
                 stop(radio, clock);
-                let _ = links.remove(id);
+                let _ = links.discard(id);
                 live[usize::from(id.slot())] = None;
                 soft.close_link_slot(id.slot(), reason);
                 #[cfg(feature = "secure")]
@@ -2569,7 +2569,7 @@ fn cp_loop<F: Future>(
             }
             Decision::Invalid { id, .. } => {
                 stop(radio, clock);
-                let _ = links.remove(id);
+                let _ = links.discard(id);
                 live[usize::from(id.slot())] = None;
                 soft.close_link_slot(id.slot(), 0x3e);
                 #[cfg(feature = "secure")]
