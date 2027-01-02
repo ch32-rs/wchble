@@ -4,40 +4,92 @@ use crate as wchble;
 use wchble::hci::{runner::CreateConnRequest, SoftRunner};
 use wchble::ll::{conn::ConnectParams, privacy::MAX_FILTER_ACCEPT_LIST};
 
-pub struct Targets([Option<(u8, [u8; 6])>; MAX_FILTER_ACCEPT_LIST]);
+struct Target {
+    kind: u8,
+    address: [u8; 6],
+    allow_raw: bool,
+    rpa: Option<[u8; 6]>,
+}
+
+pub struct Targets([Option<Target>; MAX_FILTER_ACCEPT_LIST]);
 
 impl Targets {
-    // The controller disallows list edits during filtered initiation. Snapshot
-    // all slots (including holes) before RX to keep the TX arm path RAM-only.
+    // The accept list is frozen during filtered initiation. Keep network-mode
+    // identities for resolution even when their raw address is forbidden.
     pub fn new(soft: &SoftRunner, request: &CreateConnRequest) -> Self {
-        let mut targets = [None; MAX_FILTER_ACCEPT_LIST];
-        if request.use_accept_list {
-            for (i, slot) in targets.iter_mut().enumerate() {
-                *slot = soft
-                    .filter_accept_entry(i)
-                    .filter(|&(kind, addr)| !soft.blocks_identity(kind, addr));
-            }
-        } else {
-            targets[0] = Some((u8::from(request.peer_random), request.peer_addr));
+        let mut targets = Self(core::array::from_fn(|i| {
+            let (kind, address) = if request.use_accept_list {
+                soft.filter_accept_entry(i)?
+            } else if i == 0 {
+                (u8::from(request.peer_random), request.peer_addr)
+            } else {
+                return None;
+            };
+            Some(Target {
+                kind,
+                address,
+                allow_raw: false,
+                rpa: None,
+            })
+        }));
+        targets.refresh_privacy(soft);
+        targets
+    }
+
+    // The Host can switch privacy mode between RX windows. Check it before
+    // listening so the turnaround never reads the resolving list.
+    pub fn refresh_privacy(&mut self, soft: &SoftRunner) {
+        for target in self.0.iter_mut().flatten() {
+            target.allow_raw = !soft.blocks_identity(target.kind, target.address);
         }
-        Self(targets)
+    }
+
+    #[inline(always)]
+    fn advertiser(adv: &[u8]) -> Option<(bool, [u8; 6])> {
+        if !(8..=39).contains(&adv.len()) || adv[0] & 0x0f != 0 {
+            return None;
+        }
+        Some((adv[0] & 0x40 != 0, adv[2..8].try_into().ok()?))
+    }
+
+    // Resolve only after RX has stopped. A later ADV_IND can then be
+    // answered in T_IFS with a RAM lookup, even with interleaved advertisers.
+    pub fn observe(&mut self, soft: &mut SoftRunner, adv: &[u8]) {
+        let Some((true, addr)) = Self::advertiser(adv) else {
+            return;
+        };
+        if let Some((kind, identity)) = soft.resolve_peer(addr, true) {
+            for target in self.0.iter_mut().flatten() {
+                if target.kind == kind && target.address == identity {
+                    target.rpa = Some(addr);
+                }
+            }
+        }
+    }
+
+    // Iterator adapters can emit calls into Flash on this target. Keep
+    // the whole comparison in the RAM-resident RX-to-TX path.
+    #[inline(always)]
+    fn matches(&self, random: bool, addr: [u8; 6]) -> bool {
+        for slot in &self.0 {
+            let Some(target) = slot else { continue };
+            if (target.allow_raw && target.kind == u8::from(random) && target.address == addr)
+                || (random && target.rpa == Some(addr))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     // Patch the prebuilt CONNECT_IND and the session from the same advertiser.
     // A previous TX arm may have failed, so replace both RxAdd and ChSel.
     #[inline(always)]
     pub fn select(&self, adv: &[u8], ind: &mut [u8], params: &mut ConnectParams) -> bool {
-        if !(8..=39).contains(&adv.len()) || adv[0] & 0x0f != 0 {
+        let Some((random, addr)) = Self::advertiser(adv) else {
             return false;
-        }
-        let random = adv[0] & 0x40 != 0;
-        let addr = [adv[2], adv[3], adv[4], adv[5], adv[6], adv[7]];
-        if !self
-            .0
-            .iter()
-            .flatten()
-            .any(|&(kind, a)| kind == u8::from(random) && a == addr)
-        {
+        };
+        if !self.matches(random, addr) {
             return false;
         }
         params.peer_addr = addr;

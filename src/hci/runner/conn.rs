@@ -268,7 +268,7 @@ impl SoftRunner {
         let timeout = le16(19);
         // §7.8.12: policy 1 ignores both Peer_Address_Type and Peer_Address.
         if filter_policy > 1
-            || (filter_policy == 0 && peer_kind > 1)
+            || (filter_policy == 0 && peer_kind > 3)
             || own_kind > 1
             || !(0x0004..=0x4000).contains(&scan_interval)
             || !(0x0004..=0x4000).contains(&scan_window)
@@ -293,7 +293,10 @@ impl SoftRunner {
         self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.pending_connect = Some(CreateConnRequest {
             peer_addr,
-            peer_random: peer_kind == 1,
+            // Core Vol 4 Part E §7.8.12 also permits identity types from
+            // legacy Hosts. Match the identity by its public/random bit and
+            // apply the resolving list's privacy mode at advertisement time.
+            peer_random: peer_kind & 1 != 0,
             own_random: own_kind == 1,
             use_accept_list: filter_policy == 1,
             scan_interval_slots: scan_interval,

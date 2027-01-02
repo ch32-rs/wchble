@@ -1332,6 +1332,8 @@ fn main() -> ! {
                     inc(13);
                     put(2, STAGE_CONNECTING);
                 }
+            } else if let Some(init) = initiator.as_mut() {
+                init.targets.refresh_privacy(&soft);
             }
         } else {
             initiator = None;
@@ -1389,6 +1391,8 @@ fn main() -> ! {
                 if packet.target_matched {
                     inc(12);
                     put(62, get(62) | (1 << (channel - 37)));
+                } else if let Some(init) = initiator.as_mut() {
+                    init.targets.observe(&mut soft, &rx.0[..packet.len]);
                 }
                 if let (Some(init), Some(connect_done)) =
                     (initiator.as_ref(), packet.connect_done)

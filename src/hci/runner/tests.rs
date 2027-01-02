@@ -2505,6 +2505,110 @@ fn scan_reports_exclude_adv_a_and_encode_rssi() {
 mod ch585_initiate;
 
 #[test]
+fn ch585_initiates_from_a_resolved_report_after_rpa_rotation() {
+    use crate::ll::privacy::rpa_from;
+
+    let _guard = test_lock();
+    for kind in [0, 1] {
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        let own = [0xc1; 6];
+        runner.set_random_addr(own);
+        let identity = [0xc2; 6];
+        let irk = [0x23; 16];
+        let before = rpa_from(&irk, [1, 2, 0x43]);
+        let current = rpa_from(&irk, [4, 5, 0x46]);
+        let other_irk = [0x31; 16];
+        let other = rpa_from(&other_irk, [7, 8, 0x49]);
+        let adv = |address: [u8; 6]| {
+            let mut frame = [0x40, 6, 0, 0, 0, 0, 0, 0];
+            frame[2..].copy_from_slice(&address);
+            frame
+        };
+
+        let mut entry = [0; 39];
+        entry[0] = kind;
+        entry[1..7].copy_from_slice(&identity);
+        entry[7..23].copy_from_slice(&irk);
+        // Another known peer has the same address bytes but the opposite type.
+        let mut unrelated = entry;
+        unrelated[0] = kind ^ 1;
+        unrelated[7..23].copy_from_slice(&other_irk);
+        for (opcode, data) in [
+            (0x2027, &entry[..]),
+            (0x2027, &unrelated),
+            (0x202d, &[1]),
+            (0x200b, &scan_params()),
+            (0x200c, &[1, 0]),
+        ] {
+            inject_cmd(opcode, data);
+            pollster::block_on(runner.serve_one());
+            expect_command_complete(opcode, HCI_SUCCESS, &[]);
+        }
+
+        assert!(runner.push_adv_report(&ll_scan::Pdu::parse(&adv(before), true).unwrap(), -41));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let report = packet.payload();
+        assert_eq!(report[2], 0x02);
+        assert_eq!(report[5], kind + 2);
+        assert_eq!(&report[6..12], &identity);
+        inject_cmd(0x200c, &[0, 0]);
+        pollster::block_on(runner.serve_one());
+        expect_command_complete(0x200c, HCI_SUCCESS, &[]);
+
+        let mut command = create_params(report[6..12].try_into().unwrap());
+        command[5] = report[5];
+        inject_cmd(0x200d, &command);
+        pollster::block_on(runner.serve_one());
+        expect_command_status(0x200d, HCI_SUCCESS);
+        let request = runner.pending_connect().unwrap();
+        assert_eq!(request.peer_random, kind == 1);
+        assert_eq!(request.peer_addr, identity);
+
+        let mut targets = ch585_initiate::Targets::new(&runner, &request);
+        let mut params = crate::ll::link::tests::params();
+        params.peer_addr = request.peer_addr;
+        params.peer_random = request.peer_random;
+        let mut ind = [0; 36];
+        params.build_connect_ind(&mut ind, own, true).unwrap();
+        let mut raw = adv(identity);
+        raw[0] = kind << 6;
+        assert!(!targets.select(&raw, &mut ind, &mut params));
+        for address in [current, other] {
+            assert!(!targets.select(&adv(address), &mut ind, &mut params));
+            targets.observe(&mut runner, &adv(address));
+        }
+        let mut public = adv(current);
+        public[0] = 0;
+        assert!(!targets.select(&public, &mut ind, &mut params));
+        assert!(!targets.select(&adv(other), &mut ind, &mut params));
+        assert!(!targets.select(&adv(before), &mut ind, &mut params));
+        assert!(targets.select(&adv(current), &mut ind, &mut params));
+        assert_eq!(&ind[8..14], &current);
+        assert_ne!(ind[0] & 0x80, 0);
+        assert_eq!(params.peer_addr, current);
+        assert!(params.peer_random);
+
+        // A further rotation replaces the per-peer cache, even on a retry
+        // that reuses the same CONNECT_IND buffer.
+        let next = rpa_from(&irk, [10, 11, 0x4c]);
+        targets.observe(&mut runner, &adv(next));
+        assert!(!targets.select(&adv(current), &mut ind, &mut params));
+        assert!(targets.select(&adv(next), &mut ind, &mut params));
+        assert_eq!(&ind[8..14], &next);
+
+        // Device privacy mode allows raw identities again. No new request
+        // is needed to observe a Host privacy-mode update between windows.
+        runner.privacy.set_mode(kind, identity, 1).unwrap();
+        targets.refresh_privacy(&runner);
+        assert!(targets.select(&raw, &mut ind, &mut params));
+        assert_eq!(&ind[8..14], &identity);
+        assert_eq!(params.peer_random, kind == 1);
+    }
+}
+
+#[test]
 fn ch585_standalone_initiator_selects_the_on_air_peer() {
     use crate::ll::conn::ConnectParams;
 
@@ -2902,7 +3006,7 @@ fn create_connection_only_validates_peer_type_for_direct_initiation() {
     let mut runner = SoftRunner::new();
     runner.set_random_addr([0xc1; 6]);
     let mut params = create_params([0xc2; 6]);
-    for peer_type in [0x02, 0x03, 0xff] {
+    for peer_type in [0x04, 0xff] {
         params[5] = peer_type;
         params[4] = 0;
         inject_cmd(0x200d, &params);
